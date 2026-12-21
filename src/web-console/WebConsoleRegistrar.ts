@@ -2,7 +2,7 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { connectedSessionHistory } from './modules/runtime-sessions/ConnectedSessionHistory.js';
 import type { IAuthProvider } from '../auth/IAuthProvider.js';
 import { createCompanionRouter } from './modules/companion/CompanionRouter.js';
-import { CompanionAuthChallengeStore } from './modules/companion/CompanionAuthChallengeStore.js';
+import { CompanionAuthChallengeStore, CompanionChallengeRetentionStore } from './modules/companion/CompanionAuthChallengeStore.js';
 import { AuthChallenges } from './modules/companion/AuthChallenges.js';
 import { qrLoginRouter } from './modules/companion/AuthChallengeRouter.js';
 import { CompanionDeviceStore } from './modules/companion/CompanionDeviceStore.js';
@@ -1335,6 +1335,7 @@ export class WebConsoleRegistrar {
         approvalAuditStore: retentionStore('approvalAuditEvents'),
         sessionActivationStore: retentionStore('sessionActivationEvents'),
         dangerZoneBlockStore: retentionStore('dangerZoneBlocks'),
+        companionChallengeStore: database ? new CompanionChallengeRetentionStore(database) : undefined,
       },
       intervalMs: this.options.cleanupIntervalMs,
       now: this.options.now,

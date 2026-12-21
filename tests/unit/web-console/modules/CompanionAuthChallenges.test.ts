@@ -1,15 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
+import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import request from 'supertest';
 import { InMemoryRateLimitStore } from '../../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
-import { env } from '../../../../src/config/env.js';
+import { env, envSchema } from '../../../../src/config/env.js';
+import type { DatabaseInstance } from '../../../../src/database/connection.js';
 import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 import { createStreamableHttpApp } from '../../../../src/server/createStreamableHttpApp.js';
 import { createCompanionRouter } from '../../../../src/web-console/modules/companion/CompanionRouter.js';
 import { qrLoginRouter } from '../../../../src/web-console/modules/companion/AuthChallengeRouter.js';
 import { AuthChallenges } from '../../../../src/web-console/modules/companion/AuthChallenges.js';
 import { apnsPayload, type ApnsPushDispatcher } from '../../../../src/web-console/modules/companion/ApnsPushDispatcher.js';
-import type { Challenge, ChallengeStore } from '../../../../src/web-console/modules/companion/CompanionAuthChallengeStore.js';
+import { CompanionChallengeRetentionStore, type Challenge, type ChallengeStore } from '../../../../src/web-console/modules/companion/CompanionAuthChallengeStore.js';
 
 const original = env.DOLLHOUSE_COMPANION_API_ENABLED;
 const qr = '/api/v1/auth/qr-login/challenges';
@@ -87,8 +90,8 @@ function fixture() {
     const signature = sign('sha256', bytes, { key: pair.privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url');
     return { device_id: device, key_id: kid, confirmation_method: 'biometric', signature, number_choice: choice };
   }
-  const trigger = () => challenges.createPushMfaChallenge(user, 'Browser', 'Boston, MA');
-  return { user, rows, push, client, challenges, create, inspect, poll, post, proof, trigger,
+  const trigger = () => challenges.createPushMfaChallenge(user, 'Browser', 'US');
+  return { user, rows, push, app, client, challenges, create, inspect, poll, post, proof, trigger,
     switchUser: () => { principal = randomUUID(); } };
 }
 
@@ -136,6 +139,33 @@ describe('Companion signed authentication challenges', () => {
     await f.inspect(id).expect(404);
   });
 
+  it('accepts country metadata only from an opted-in trusted peer', async () => {
+    const f = fixture();
+    const optIn = jest.replaceProperty(env, 'DOLLHOUSE_COMPANION_TRUST_CF_IPCOUNTRY', false);
+    const location = async (value: string) => {
+      const { body } = await f.create().set('CF-IPCountry', value).expect(200);
+      return (await f.inspect(body.challenge_id).expect(200)).body.approximate_location;
+    };
+    f.app.set('trust proxy', 'loopback');
+    expect(await location('GB')).toBe('Unknown');
+    optIn.replaceValue(true);
+    f.app.set('trust proxy', '10.0.0.0/8');
+    expect(await location('GB')).toBe('Unknown');
+    f.app.set('trust proxy', 'loopback');
+    expect(await location('gb')).toBe('GB');
+    for (const value of ['XX', 'T1', 'CA, US', '192.0.2.5', '2001:db8::1', 'ÜS']) {
+      expect(await location(value)).toBe('Unknown');
+    }
+  });
+
+  it('never persists free-form locations or IP addresses on push challenges', async () => {
+    const f = fixture();
+    for (const value of ['192.0.2.5', '2001:db8::1', 'U\u200bS']) {
+      const result = await f.challenges.createPushMfaChallenge(f.user, 'Browser', value);
+      expect(f.rows.get(result!.challenge_id)?.approximateLocation).toBe('Unknown');
+    }
+  });
+
   it('checks exact canonical fields, unpadded raw P1363 bytes, device binding and idempotency', async () => {
     const f = fixture();
     const { body: { challenge_id: id } } = await f.create();
@@ -166,6 +196,7 @@ describe('Companion signed authentication challenges', () => {
         alert: { title: 'Dollhouse', body: 'Sign-in verification requested' } },
     });
     const { body } = await f.inspect(id).expect(200);
+    expect(body.approximate_location).toBe('US');
     expect(body).not.toHaveProperty('expected_number');
     expect(body).not.toHaveProperty('poll_token');
     const choices: string[] = body.number_choices;
@@ -193,7 +224,6 @@ describe('Companion signed authentication challenges', () => {
   it('denies a signed wrong choice exactly once and audits each failed proof without logging the proof', async () => {
     const f = fixture();
     const { challenge_id: id, expected_number: answer } = (await f.trigger())!;
-    const log = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
     const wrong = f.rows.get(id)!.numberChoices!.find(n => n !== answer)!;
     const key = randomUUID();
     const input = f.proof(id, 'approve', wrong);
@@ -206,7 +236,8 @@ describe('Companion signed authentication challenges', () => {
     await f.post(id, 'approve', key).send(input).expect(409, { code: 'already_resolved' });
     await f.post(id, 'deny', key).send(f.proof(id, 'deny')).expect(409, { code: 'already_resolved' });
     expect(await f.challenges.consumePushMfaChallenge(f.user, id)).toBe(false);
-    const failures = log.mock.calls.map(([event]) => event).filter(event => event.source === 'CompanionAuthChallenges');
+    const failures = SecurityMonitor.getEventsByType('VERIFICATION_FAILED')
+      .filter(event => event.metadata?.challenge_id === id);
     expect(failures.map(event => event.metadata)).toEqual(
       ['device_not_enrolled', 'invalid_signature', 'invalid_number_choice'].map(code =>
         ({ user_id: f.user, challenge_id: id, code })),
@@ -224,24 +255,36 @@ describe('Companion signed authentication challenges', () => {
   it('requires a signed denial, audits reports once and hides push requests from other users', async () => {
     const f = fixture();
     const { challenge_id: id } = (await f.trigger())!;
-    const log = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
     const key = randomUUID();
     const deny = () => f.post(id, 'deny', key);
     await deny().send(f.proof(id)).expect(403);
     const input = { ...f.proof(id, 'deny'), report_unrecognized: true };
     await deny().send(input).expect(200, { challenge_id: id, status: 'denied' });
     await deny().send(input).expect(200);
-    expect(log).toHaveBeenCalledWith(expect.objectContaining({
-      source: 'CompanionAuthChallenges', severity: 'HIGH', metadata: expect.objectContaining({ report_unrecognized: true }),
-    }));
-    expect(log.mock.calls.filter(([event]) =>
-      event.source === 'CompanionAuthChallenges' && event.type === 'OPERATION_COMPLETED')).toHaveLength(1);
+    const denials = SecurityMonitor.getEventsByType('OPERATION_COMPLETED')
+      .filter(event => event.metadata?.challenge_id === id && event.details === 'Companion challenge denied');
+    expect(denials).toMatchObject([{
+      source: 'CompanionAuthChallenges', severity: 'HIGH', metadata: { user_id: f.user, report_unrecognized: true },
+    }]);
     expect(f.rows.get(id)?.reportUnrecognized).toBe(true);
     const next = (await f.trigger())!;
     f.switchUser();
     await f.inspect(next.challenge_id).expect(404, { code: 'challenge_not_found' });
     await f.post(next.challenge_id).send(f.proof(next.challenge_id, 'approve', next.expected_number)).expect(404);
     await deny().send(input).expect(404);
+  });
+
+  it('selects only rows past the one-hour expiry grace period in a bounded, nonblocking batch', async () => {
+    const execute = jest.fn<(query: SQL) => Promise<unknown>>()
+      .mockResolvedValueOnce([{ canBypassRls: true }]).mockResolvedValueOnce([]).mockResolvedValueOnce({ count: 2 });
+    const db = { transaction: async (work: (tx: unknown) => Promise<unknown>) => work({ execute }) } as unknown as DatabaseInstance;
+    const store = new CompanionChallengeRetentionStore(db);
+    expect(await store.sweepExpired(new Date('2026-01-01T01:00:00Z'))).toBe(2);
+    const query = new PgDialect().sqlToQuery(execute.mock.calls[2][0]);
+    expect(query.params).toEqual(['2026-01-01T00:00:00.000Z', 500]);
+    expect(query.sql).toContain('WHERE expires_at < $1');
+    expect(query.sql).toContain('LIMIT $2');
+    expect(query.sql).toContain('FOR UPDATE SKIP LOCKED');
   });
 
   it('expires outstanding signatures and unredeemed approvals', async () => {
@@ -255,6 +298,32 @@ describe('Companion signed authentication challenges', () => {
     const result = await f.poll(body.challenge_id).set(header, body.poll_token).expect(200);
     expect(result.body.status).toBe('expired');
     expect(result.body).not.toHaveProperty('user_id');
+  });
+
+  it('defaults to ten pushes per hour and rejects invalid ceilings', () => {
+    const limit = envSchema.shape.DOLLHOUSE_COMPANION_PUSH_MFA_PER_HOUR;
+    expect(limit.parse(undefined)).toBe(10);
+    expect(limit.parse('2')).toBe(2);
+    for (const raw of ['0', '-1', '1.5', '61', 'unlimited']) expect(limit.safeParse(raw).success).toBe(false);
+  });
+
+  it('enforces a rolling hourly push limit per user across bursts and concurrent requests', async () => {
+    jest.replaceProperty(env, 'DOLLHOUSE_COMPANION_PUSH_MFA_PER_HOUR', 4);
+    const start = Date.now();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(start);
+    const f = fixture();
+    expect(await f.trigger()).not.toBeNull();
+    now.mockReturnValue(start + 60_000);
+    for (let i = 0; i < 3; i++) expect(await f.trigger()).not.toBeNull();
+    now.mockReturnValue(start + 3_599_999);
+    expect(await f.trigger()).toBeNull();
+    expect(f.rows.size).toBe(4);
+    expect(f.push.dispatch).toHaveBeenCalledTimes(4);
+    expect(await f.challenges.createPushMfaChallenge(randomUUID(), 'Browser')).not.toBeNull();
+    now.mockReturnValue(start + 3_600_000);
+    const attempts = await Promise.all([f.trigger(), f.trigger()]);
+    expect(attempts.filter(Boolean)).toHaveLength(1);
+    expect(f.push.dispatch).toHaveBeenCalledTimes(6);
   });
 
   it('rejects foreign browser origins and limits both QR creation and push delivery', async () => {

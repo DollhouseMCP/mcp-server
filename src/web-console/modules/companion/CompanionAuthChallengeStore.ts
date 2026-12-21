@@ -91,3 +91,35 @@ export class CompanionAuthChallengeStore {
 
 export type ChallengeStore = Pick<CompanionAuthChallengeStore,
   'insert' | 'inspect' | 'decide' | 'findQr' | 'consumeQr' | 'consumePush'>;
+
+const GRACE_MS = 60 * 60 * 1000;
+const BATCH_SIZE = 500;
+const MAX_BATCHES = 10;
+
+/** Expiry is time-based even when a challenge never left the pending state. */
+export class CompanionChallengeRetentionStore {
+  constructor(private readonly system: DatabaseInstance) {}
+
+  async sweepExpired(before = new Date()): Promise<number> {
+    const cutoff = new Date(before.getTime() - GRACE_MS).toISOString();
+    let removed = 0;
+    // Include anonymous QR rows and all owners. Commit each batch separately
+    // and skip rows locked by another replica or an account deletion.
+    for (let batch = 0; batch < MAX_BATCHES; batch++) {
+      const result = await withSystemContext(this.system, tx => tx.execute(sql`
+        WITH expired AS (
+          SELECT challenge_id FROM ${challenges}
+          WHERE expires_at < ${cutoff}::timestamptz
+          ORDER BY expires_at
+          LIMIT ${BATCH_SIZE}
+          FOR UPDATE SKIP LOCKED
+        )
+        DELETE FROM ${challenges} AS target
+        USING expired WHERE target.challenge_id = expired.challenge_id
+      `));
+      removed += result.count;
+      if (result.count < BATCH_SIZE) break;
+    }
+    return removed;
+  }
+}

@@ -61,6 +61,9 @@ describe('SecurityMonitor', () => {
         getSessionContext: jest.fn(() => ({
           userId: 'request-user',
           sessionId: 'request-session',
+          tenantId: null,
+          transport: 'http' as const,
+          createdAt: Date.now(),
         })),
       };
       const attributionProvider = jest.fn(() => contextTracker);
@@ -424,6 +427,34 @@ describe('SecurityMonitor', () => {
   });
 
   describe('Event deduplication', () => {
+    it('retains each Companion audit record across users in the same deduplication window', () => {
+      const users = ['alice', 'bob'];
+      for (const user of users) {
+        const source = 'CompanionAuthChallenges';
+        SecurityMonitor.logSecurityEvent({
+          source, type: 'VERIFICATION_FAILED', severity: 'MEDIUM', details: 'Companion challenge verification failed',
+          metadata: { user_id: user, challenge_id: user + '-burn', code: 'invalid_number_choice' },
+        });
+        SecurityMonitor.logSecurityEvent({
+          source, type: 'OPERATION_COMPLETED', severity: 'HIGH', details: 'Companion challenge denied',
+          metadata: { user_id: user, challenge_id: user + '-deny', report_unrecognized: true },
+        });
+        for (const details of ['Companion signing key enrolled', 'Companion signing key rotated']) {
+          SecurityMonitor.logSecurityEvent({
+            source: 'CompanionDeviceStore', type: 'OPERATION_COMPLETED', severity: 'LOW', details,
+            metadata: { user_id: user, device_id: user + '-device' },
+          });
+        }
+      }
+      const events = SecurityMonitor.getRecentEvents();
+      expect(events.map(event => [event.details, event.metadata])).toEqual(users.flatMap(user => [
+        ['Companion challenge verification failed', { user_id: user, challenge_id: user + '-burn', code: 'invalid_number_choice' }],
+        ['Companion challenge denied', { user_id: user, challenge_id: user + '-deny', report_unrecognized: true }],
+        ['Companion signing key enrolled', { user_id: user, device_id: user + '-device' }],
+        ['Companion signing key rotated', { user_id: user, device_id: user + '-device' }],
+      ]));
+    });
+
     it('should suppress repeated identical events', () => {
       const event = {
         type: 'CONTENT_INJECTION_ATTEMPT' as const,

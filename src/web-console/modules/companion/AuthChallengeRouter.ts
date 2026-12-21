@@ -1,10 +1,11 @@
-import { Router, json, type ErrorRequestHandler } from 'express';
+import { Router, json, type ErrorRequestHandler, type Request } from 'express';
 import { z } from 'zod';
 import { normalizeIp } from '../../../auth/embedded-as/rateLimit.js';
+import { env } from '../../../config/env.js';
 import { UnicodeValidator } from '../../../security/validators/unicodeValidator.js';
 import { rejectRequest, reserveRequest, secureTransport, type CompanionAuthOptions } from './CompanionAuthMiddleware.js';
 import { challengeIdSchema, signingKeyId } from './authChallengeCrypto.js';
-import type { AuthChallenges } from './AuthChallenges.js';
+import { coarseLocation, type AuthChallenges } from './AuthChallenges.js';
 
 // Reject altered protocol values to preserve signed bytes and opaque identifiers.
 function canonical(value: string): boolean {
@@ -56,6 +57,18 @@ function requesterSummary(rawAgent = '') {
   return system ? browser + ' on ' + system : browser;
 }
 
+// Trust for forwarding addresses alone does not guarantee that a proxy
+// overwrites client-supplied geolocation headers. Require both assurances.
+export function trustedChallengeCountry(req: Request): string {
+  const peer = req.socket.remoteAddress;
+  const trusts = req.app.get('trust proxy fn');
+  if (!env.DOLLHOUSE_COMPANION_TRUST_CF_IPCOUNTRY || !peer || typeof trusts !== 'function' || !trusts(peer, 0)) {
+    return 'Unknown';
+  }
+  const country = req.get('CF-IPCountry');
+  return country?.length === 2 && canonical(country) ? coarseLocation(country) : 'Unknown';
+}
+
 export function qrLoginRouter(challenges: AuthChallenges | undefined, windows: CompanionAuthOptions['windows']): Router {
   const router = Router();
   router.use(async (req, res, next) => {
@@ -72,7 +85,7 @@ export function qrLoginRouter(challenges: AuthChallenges | undefined, windows: C
   });
   if (challenges) {
     router.post('/', async (req, res) => {
-      res.json(await challenges.createQr(requesterSummary(req.get('User-Agent'))));
+      res.json(await challenges.createQr(requesterSummary(req.get('User-Agent')), trustedChallengeCountry(req)));
     });
     router.get('/:id/status', async (req, res) => {
       const token = req.get('X-QR-Poll-Token');

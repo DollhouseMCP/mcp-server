@@ -15,6 +15,7 @@ export interface ConsoleStoreCleanupStores {
   readonly approvalAuditStore?: SweepStore;
   readonly sessionActivationStore?: SweepStore;
   readonly dangerZoneBlockStore?: SweepStore;
+  readonly companionChallengeStore?: SweepStore;
   // account_factors is intentionally excluded; disabled factor rows remain for status history and audit context.
 }
 
@@ -48,7 +49,8 @@ type ConsoleStoreCleanupStoreName =
   | 'sessionActivityEvents'
   | 'approvalAuditEvents'
   | 'sessionActivationEvents'
-  | 'dangerZoneBlocks';
+  | 'dangerZoneBlocks'
+  | 'companionAuthChallenges';
 
 type SweepStore = Pick<IConsoleSessionStore, 'sweepExpired'>;
 type RuntimePresenceSweepStore = Pick<IRuntimeSessionControlStore, 'sweepStalePresence'>;
@@ -94,6 +96,7 @@ export class ConsoleStoreCleanupScheduler {
       approvalAuditEvents: 0,
       sessionActivationEvents: 0,
       dangerZoneBlocks: 0,
+      companionAuthChallenges: 0,
     };
     const errors: ConsoleStoreCleanupError[] = [];
 
@@ -105,6 +108,7 @@ export class ConsoleStoreCleanupScheduler {
       removed.approvalAuditEvents = await this.sweep('approvalAuditEvents', this.stores.approvalAuditStore, before, errors);
       removed.sessionActivationEvents = await this.sweep('sessionActivationEvents', this.stores.sessionActivationStore, before, errors);
       removed.dangerZoneBlocks = await this.sweep('dangerZoneBlocks', this.stores.dangerZoneBlockStore, before, errors);
+      removed.companionAuthChallenges = await this.sweep('companionAuthChallenges', this.stores.companionChallengeStore, before, errors);
       if (this.stores.runtimeSessionControlStore) {
         removed.runtimeSessionPresence = await this.sweepRuntimePresence(
           this.stores.runtimeSessionControlStore,

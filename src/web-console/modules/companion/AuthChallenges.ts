@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { env } from '../../../config/env.js';
 import { SecurityMonitor } from '../../../security/securityMonitor.js';
 import { isUniqueViolation } from '../../stores/ConsoleStoreValidation.js';
 import { reserveRequest, type CompanionAuthOptions } from './CompanionAuthMiddleware.js';
@@ -24,6 +25,13 @@ function failure(status: number, code: string): Result {
 
 function visible(row: Challenge | undefined, userId: string, origin: string): row is Challenge {
   return row?.origin === origin && (row.userId === userId || (row.kind === 'qr_login' && row.userId === null));
+}
+
+// Both QR and push persist only a country code, never a supplied address.
+export function coarseLocation(country: string): string {
+  if (!/^[A-Za-z]{2}$/u.test(country)) return 'Unknown';
+  const code = country.toUpperCase();
+  return code === 'XX' ? 'Unknown' : code;
 }
 
 function expired(row: Challenge): boolean {
@@ -101,16 +109,16 @@ export class AuthChallenges {
     const createdAt = new Date();
     return {
       challengeId: randomBytes(24).toString('base64url'), kind, status: 'pending', userId: null,
-      origin: this.origin, requesterSummary, approximateLocation, createdAt,
+      origin: this.origin, requesterSummary, approximateLocation: coarseLocation(approximateLocation), createdAt,
       expiresAt: new Date(createdAt.getTime() + 90_000), resolvedAt: null,
       approvedByDeviceId: null, approvedByKeyId: null, confirmationMethod: null, reportUnrecognized: false,
       pollTokenHash: null, expectedNumber: null, numberChoices: null, idempotencyKey: null,
     };
   }
 
-  async createQr(summary: string) {
+  async createQr(summary: string, location = 'Unknown') {
     const token = randomBytes(32).toString('base64url');
-    const row = this.create('qr_login', summary, 'Unknown');
+    const row = this.create('qr_login', summary, location);
     await this.store.insert({ ...row, pollTokenHash: pollDigest(token).toString('hex') });
     return { challenge_id: row.challengeId, qr_url: this.origin + '/qr-login?challenge=' + row.challengeId + '&v=1',
       poll_token: token, expires_at: row.expiresAt.toISOString() };
@@ -118,7 +126,9 @@ export class AuthChallenges {
 
   /** Only the initiating MFA transaction receives the number for display. */
   async createPushMfaChallenge(userId: string, summary: string, location = 'Unknown') {
-    if (!await reserveRequest(this.windows, userId, 'companion:push-mfa', 3)) return null;
+    if (!await reserveRequest(this.windows, userId, 'companion:push-mfa', 3, env.DOLLHOUSE_COMPANION_PUSH_MFA_PER_HOUR)) {
+      return null;
+    }
     const row = { ...this.create('push_mfa', summary, location), userId, ...numberMatch() };
     await this.store.insert(row);
     audit(userId, row.challengeId, 'Push MFA requested');
@@ -145,7 +155,7 @@ export class AuthChallenges {
     return { status: 200, body: {
       challenge_id: id, kind: row.kind, origin: row.origin,
       status: mobileStatus(row),
-      requester_summary: row.requesterSummary, approximate_location: row.approximateLocation,
+      requester_summary: row.requesterSummary, approximate_location: coarseLocation(row.approximateLocation),
       created_at: row.createdAt.toISOString(), expires_at: row.expiresAt.toISOString(),
       ...(row.kind === 'push_mfa' ? { number_choices: row.numberChoices } : {}),
     } };

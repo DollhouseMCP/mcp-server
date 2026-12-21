@@ -32,6 +32,14 @@ Send the mobile access token in `Authorization: Bearer <access-token>` on every 
 
 Apply migration 0076 and configure an HTTPS public base URL. To enroll or rotate a key, include both `device_signing_key_id` (8–128 ASCII letters, digits or `._-`) and `device_signing_public_key` in device registration. Send only the public P-256 JWK fields `kty`, `crv`, `x` and `y`. Omit both fields to refresh an active registration without changing its key. Revocation clears the key.
 
+### Location and retention
+
+`approximate_location` defaults to `Unknown`. Enable `DOLLHOUSE_COMPANION_TRUST_CF_IPCOUNTRY=true` only when every trusted ingress strips client-supplied `CF-IPCountry` values and sets the header from a trusted source. Restrict `DOLLHOUSE_TRUSTED_PROXIES` to those peers. The QR route checks the immediate socket peer against Express proxy trust. Only a two-letter ASCII country code is stored, in uppercase. Missing, malformed and unknown codes (`XX`, `T1`) fall back to `Unknown`. Never forward an IP address or use location as an authentication factor.
+
+The hosted console cleanup task runs hourly by default. It removes up to ten batches of 500 challenges per run, oldest first, once expiry is more than an hour in the past. This grace period supports retries and status checks. It never extends approval validity. Cleanup includes anonymous QR rows and all decision states, skips locked rows and resumes on the next run.
+
+Account deletion uses the system database through `PostgresConsoleAccountAdminStore` or `PostgresAccountAdminMutationTransactionRunner`. Both enter `withSystemContext`, which verifies `SUPERUSER` or `BYPASSRLS` before clearing the tenant setting. Hard deletion cascades to owned challenges and devices. When the user row is retained as a tombstone, `purgeUserScopedData` deletes both by user ID in that same transaction. Anonymous QR rows expire through scheduled cleanup.
+
 ### QR login
 
 1. The initiating browser or CLI calls `POST /api/v1/auth/qr-login/challenges`. Render only `qr_url`. Keep `poll_token` private to the initiating transaction and out of URLs, logs and QR images.
@@ -40,7 +48,13 @@ Apply migration 0076 and configure an HTTPS public base URL. To enroll or rotate
 
 ### Push MFA
 
-The web console composition exposes `companionChallenges.createPushMfaChallenge(userId, summary, location)` for a login transaction that has already verified the first factor. Save the returned challenge ID in that transaction and display `expected_number` only there. A null result indicates throttling or unavailable delivery. Offer independent fallback factors. Complete the factor only when `consumePushMfaChallenge(userId, id)` succeeds for that transaction. Each approval can be consumed once.
+The web console composition exposes `companionChallenges.createPushMfaChallenge(userId, summary, location)` for a login transaction that has already verified the first factor. Pass `trustedChallengeCountry(req)` from `AuthChallengeRouter` or omit location. Save the returned challenge ID in that transaction and display `expected_number` only there. A null result indicates throttling or unavailable delivery. Offer independent fallback factors. Complete the factor only when `consumePushMfaChallenge(userId, id)` succeeds for that transaction. Each approval can be consumed once.
+
+Each user can request three pushes per rolling minute and ten per rolling hour by default. Set `DOLLHOUSE_COMPANION_PUSH_MFA_PER_HOUR` to an integer from 1 to 60 to tune the hourly limit. Both limits share one reservation in the rate-limit store. Throttled requests create no row and send no push. Delivery failures still count.
+
+### Hosted login follow-up (#3560)
+
+The hosted sign-in UI and Embedded AS do not yet start these challenges. Bind QR and push to the initiating browser interaction before enabling them. The Embedded AS must resolve the authenticated subject, enforce consent and existing TOTP or recovery requirements, and record authentication time. Continue through `ConsoleBffAuthModule.completeLogin` for state and PKCE verification, enabled-principal checks, and session and CSRF cookie issuance. A consumed QR response alone cannot establish the OAuth subject or satisfy those checks.
 
 ### Mobile decision
 
