@@ -1039,30 +1039,30 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
     // Validate and sanitize all inputs - throws on validation failure
     const validatedInputs = this.validatePersonaInputs(name, description, effectiveInstructions, triggersString);
 
-    // Check for duplicate - throw instead of returning result object. The name is certified through
-    // the shared selector; the target file is probed too, so a create never overwrites another persona.
-    await this.assertNameAvailable(validatedInputs.sanitizedName, await this.exists(validatedInputs.filename));
+    const persona = await this.saveNewElement(validatedInputs.sanitizedName, async options => {
+      // Build metadata overrides from remaining data fields
+      const { name: _n, description: _d, content: _c, instructions: _i, triggers: _t, ...metadataOverrides } = data;
 
-    // Build metadata overrides from remaining data fields
-    const { name: _n, description: _d, content: _c, instructions: _i, triggers: _t, ...metadataOverrides } = data;
+      // Build metadata with defaults and optional overrides
+      const metadata = this.buildPersonaMetadata(validatedInputs, metadataOverrides as Partial<PersonaMetadata>);
 
-    // Build metadata with defaults and optional overrides
-    const metadata = this.buildPersonaMetadata(validatedInputs, metadataOverrides as Partial<PersonaMetadata>);
+      // Create persona element with dual fields
+      const persona = this.createElement(metadata, validatedInputs.instructions);
+      persona.content = effectiveContent;
+      persona.filename = validatedInputs.filename;
+      persona.unique_id = metadata.unique_id ?? validatedInputs.uniqueId;
+      persona.id = persona.unique_id;
 
-    // Create persona element with dual fields
-    const persona = this.createElement(metadata, validatedInputs.instructions);
-    persona.content = effectiveContent;
-    persona.filename = validatedInputs.filename;
-    persona.unique_id = metadata.unique_id ?? validatedInputs.uniqueId;
-    persona.id = persona.unique_id;
-
-    await this.validatePreparedRequest(persona, persona.filename, 'metadata.');
-    await super.save(persona, persona.filename);
+      await this.validatePreparedRequest(persona, persona.filename, 'metadata.');
+      await this.save(persona, persona.filename, options);
+      return persona;
+    });
     // Note: reload() intentionally NOT called here (Issue #491).
     // save() already caches the element correctly. reload() would clear the
     // cache and rebuild with different IDs, making the persona invisible.
     // reload() is only needed after edit/delete where files may be renamed/removed.
 
+    const { metadata } = persona;
     // SECURITY: Log persona creation event
     SecurityMonitor.logSecurityEvent({
       type: 'ELEMENT_CREATED',

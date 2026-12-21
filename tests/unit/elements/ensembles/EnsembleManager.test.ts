@@ -196,15 +196,7 @@ describe('EnsembleManager', () => {
       expect(ensemble.metadata.activationStrategy).toBe('sequential');
       expect(ensemble.metadata.elements).toHaveLength(1);
 
-      // CRITICAL: Verify file was saved to disk
-      expect(fileLockManager.atomicWriteFile).toHaveBeenCalled();
-      const writeCall = atomicWriteFileMock(fileLockManager).mock.calls[0];
-      const [actualPath, content] = writeCall as [string, string];
-
-      // Verify the filename
-      expect(actualPath).toMatch(/test-ensemble\.md$/);
-
-      // Verify content
+      const content = await fs.readFile(path.join(portfolioPath, 'ensembles', 'test-ensemble.md'), 'utf-8');
       expect(content).toContain('name: Test Ensemble');
     });
 
@@ -390,8 +382,7 @@ describe('EnsembleManager', () => {
         ensembleManager.create({ name: 'My Ensemble', description: 'Duplicate ensemble' })
       ).rejects.toThrow(/already exists/);
 
-      // Should NOT have attempted file write
-      expect(fileLockManager.atomicWriteFile).not.toHaveBeenCalled();
+      await expect(fs.stat(path.join(portfolioPath, 'ensembles', 'my-ensemble.md'))).rejects.toMatchObject({ code: 'ENOENT' });
     });
   });
 
@@ -572,7 +563,7 @@ This is ensemble documentation.
       const fullPath = path.join(portfolioPath, 'ensembles', filePath);
 
       // Mock successful save
-      atomicWriteFileMock(fileLockManager).mockImplementationOnce(() => Promise.resolve());
+      atomicWriteFileMock(fileLockManager).mockResolvedValueOnce({ mtimeMs: 1, sizeBytes: 123 });
 
       await ensembleManager.save(ensemble, filePath);
 
@@ -1330,12 +1321,7 @@ elements:
 
       expect(ensemble.metadata.name).toBe('Body Test');
 
-      // Verify the written content includes a markdown body
-      const writeCall = atomicWriteFileMock(fileLockManager).mock.calls.at(
-        -1
-      );
-      const [, content] = writeCall as [string, string];
-
+      const content = await fs.readFile(path.join(portfolioPath, 'ensembles', 'body-test.md'), 'utf-8');
       // File should have content after the closing ---
       const closingDelimiter = content.indexOf('\n---\n');
       expect(closingDelimiter).toBeGreaterThan(0);
@@ -1457,7 +1443,7 @@ elements:
     async function receiptFixture(failed = false) {
       const ensemble = new Ensemble({name: 'outer'}, [{element_name: 'member-x', element_type: 'skills',
         role: 'primary', priority: 50, activation: 'always'}], createTestMetadataService());
-      jest.spyOn(ensembleManager, 'scanAndEvict').mockResolvedValue(undefined);
+      jest.spyOn(ensembleManager as unknown as { scanAndEvict(): Promise<void> }, 'scanAndEvict').mockResolvedValue(undefined);
       jest.spyOn(ensembleManager, 'findByName').mockResolvedValue(ensemble);
       jest.spyOn(ensembleManager, 'storageReferenceOf').mockReturnValue('outer.md');
       const skills = {
@@ -1466,7 +1452,7 @@ elements:
         findByName: jest.fn(async (_name: string) => ({metadata: {name: 'member-x'}})),
         storageReferenceOf: jest.fn((_item: {metadata: {name: string}}) => 'member-x.md'),
         activateSkill: jest.fn(async () => ({success: !failed, message: failed ? 'Member refused' : 'Activated'})),
-        deactivateSkill: jest.fn(async () => ({success: true, message: 'Deactivated'})),
+        deactivateSkill: jest.fn(async (_name: string) => ({success: true, message: 'Deactivated'})),
       };
       Object.assign(skills, {
         resolveForEnsemble: (name: string) => skills.findByName(name),
@@ -1499,7 +1485,7 @@ elements:
         element_name: 'inner', element_type: 'ensemble', role: 'primary', priority: 50, activation: 'always',
       }], createTestMetadataService());
       const inner = new Ensemble({name: 'inner'}, [], createTestMetadataService());
-      const refresh = jest.spyOn(ensembleManager, 'scanAndEvict').mockResolvedValue(undefined);
+      const refresh = jest.spyOn(ensembleManager as unknown as { scanAndEvict(): Promise<void> }, 'scanAndEvict').mockResolvedValue(undefined);
       const find = jest.spyOn(ensembleManager, 'findByName').mockResolvedValue(owner);
       const reindex = jest.spyOn(ensembleManager, 'refreshForFreshness').mockResolvedValue(undefined);
       const snapshot = jest.spyOn(ensembleManager, 'findPolicySnapshot').mockResolvedValue(inner);

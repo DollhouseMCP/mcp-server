@@ -114,29 +114,29 @@ export class SkillManager extends BaseElementManager<Skill> {
     // Use inherited getElementFilename() for consistent filename normalization
     const filename = this.getElementFilename(sanitizedName);
 
-    // FIX: Issue #20 - Check for duplicate before creating
-    await this.assertNameAvailable(sanitizedName);
+    const skill = await this.saveNewElement(sanitizedName, async options => {
+      const { content, instructions, ...metadata } = data;
+      // Creation always assigns a fresh identity; only loading restores one.
+      delete metadata.unique_id;
+      // Dual-field: instructions = behavioral directives, content = reference material
+      // For skills, instructions is the primary field (how to apply the skill)
+      const effectiveInstructions = instructions || content || '';
+      const effectiveContent = instructions ? (content || '') : '';
+      const skill = new Skill(
+        {
+          ...metadata,
+          name: sanitizedName,
+          description: data.description || ''
+        },
+        effectiveInstructions,
+        this.metadataService,
+        effectiveContent
+      );
 
-    const { content, instructions, ...metadata } = data;
-    // Creation always assigns a fresh identity; only loading restores one.
-    delete metadata.unique_id;
-    // Dual-field: instructions = behavioral directives, content = reference material
-    // For skills, instructions is the primary field (how to apply the skill)
-    const effectiveInstructions = instructions || content || '';
-    const effectiveContent = instructions ? (content || '') : '';
-    const skill = new Skill(
-      {
-        ...metadata,
-        name: sanitizedName,
-        description: data.description || ''
-      },
-      effectiveInstructions,
-      this.metadataService,
-      effectiveContent
-    );
-
-    await this.validatePreparedRequest(skill, filename, 'metadata.');
-    await this.save(skill, filename);
+      await this.validatePreparedRequest(skill, filename, 'metadata.');
+      await this.save(skill, filename, options);
+      return skill;
+    });
     // Note: No reload() here — save() caches the element correctly.
     // See Issue #491 for why PersonaManager's reload-after-create was removed.
 

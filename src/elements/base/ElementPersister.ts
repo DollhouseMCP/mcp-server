@@ -1,3 +1,4 @@
+import { ElementCreateConflict } from '../../storage/ElementCreateConflict.js';
 import { notifyElementPublished } from './notifyElementPublished.js';
 /**
  * ElementPersister - Save, delete, exists, and content-validation logic.
@@ -305,12 +306,13 @@ export class ElementPersister<T extends IElement> {
   }
 
   private async occupiedFileError(reference: string): Promise<NodeJS.ErrnoException> {
-    let occupant: string;
-    let cause: unknown;
-    try { occupant = (await this.loader.loadDefinition(reference)).metadata.name; }
-    catch (error) { occupant = `unreadable definition at ${reference}`; cause = error; }
-    return Object.assign(new Error(`${this.host.getElementLabelCapitalized()} '${occupant}' already exists at '${reference}'`,
-      { cause }), { code: 'EEXIST', occupantName: occupant });
+    let storedName: string | undefined;
+    let unreadable;
+    try { storedName = (await this.loader.loadDefinition(reference)).metadata.name; }
+    catch (cause) { unreadable = { occupantName: `unreadable definition at ${reference}`, cause }; }
+    const occupant = storedName ?? unreadable?.occupantName;
+    return new ElementCreateConflict(`${this.host.getElementLabelCapitalized()} '${occupant}' already exists at '${reference}'`,
+      storedName, unreadable);
   }
 
   private async assertFileDeletionIdentity(target: ElementDeletionTarget<T>, reference: string): Promise<void> {

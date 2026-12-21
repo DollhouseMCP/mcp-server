@@ -31,7 +31,7 @@ import {
   STORAGE_LAYER_CONFIG
 } from '../../config/performance-constants.js';
 import { isWritableStorageLayer, type ElementSaveOptions, type SaveAttemptWitness, type UnindexedEntry } from '../../storage/IStorageLayer.js';
-import { ELEMENT_FILE_EXTENSIONS, acceptedExtensions, canonicalElementName } from '../../storage/ElementNameKeys.js';
+import { ELEMENT_FILE_EXTENSIONS, acceptedExtensions, canonicalElementName, storedElementName } from '../../storage/ElementNameKeys.js';
 import { markContentRejection } from '../../security/contentRejection.js';
 import { callerNamesOf, certifyNamedCandidate } from '../base/ElementNameEvidence.js';
 import { PackageResourceLocator } from '../../paths/PackageResourceLocator.js';
@@ -105,6 +105,10 @@ function isCorruptedBackupName(name: string): boolean {
 function extractOriginalName(corruptedName: string): string {
   // Remove .backup-YYYY-MM-DD-HH-mm-ss-SSS and any -vN suffix
   return corruptedName.replace(/\.backup-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}-\d{3}(-v\d+)?$/, '');
+}
+
+function legacySaveName(name: string): string | undefined {
+  return isCorruptedBackupName(name) ? extractOriginalName(name) : undefined;
 }
 
 // Internal interface for parsed YAML structure
@@ -612,7 +616,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
    * @param fileName Optional custom filename
    * @returns Full path to memory file
    */
-  private async generateMemoryPath(element: Memory, memoryType?: MemoryType, fileName?: string): Promise<string> {
+  private async generateMemoryPath(element: Memory, memoryType?: MemoryType, fileName?: string, options?: ElementSaveOptions): Promise<string> {
     const type = memoryType || MemoryType.USER;
     let targetDir: string;
 
@@ -643,7 +647,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
 
     // Issue #49: Check if file exists and move to backup if so (instead of version suffixes)
     const targetPath = path.join(targetDir, baseName);
-    if (await this.fileOperations.exists(targetPath)) {
+    if (!options?.exclusive && await this.fileOperations.exists(targetPath)) {
       await this.moveToUserBackup(targetPath);
     }
     return targetPath;
@@ -992,8 +996,8 @@ export class MemoryManager extends BaseElementManager<Memory> {
   private repairLegacySaveName(element: Memory, emitAudit = true): void {
     // Issue #39: Auto-repair corrupted backup names before saving
     const memoryName = element.metadata.name;
-    if (isCorruptedBackupName(memoryName)) {
-      const originalName = extractOriginalName(memoryName);
+    const originalName = legacySaveName(memoryName);
+    if (originalName !== undefined) {
       logger.warn(
         `[MemoryManager] Issue #39: Detected corrupted backup name '${memoryName}', ` +
         `auto-repairing to '${originalName}'`
@@ -1049,7 +1053,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     // 3) newly generated date/type-based path for first-time saves
     // Keeping #2 ahead of #3 prevents loaded memories from being copied into a new
     // date folder on each save (Issue #699).
-    const resolvedRelativePath = await this.resolveMemorySavePath(element, filePath);
+    const resolvedRelativePath = await this.resolveMemorySavePath(element, filePath, options);
 
     // Delegate to base class — gains: file lock, transaction, events, DB/file branching.
     // Validation: our validateSerializedContent override handles memory-specific checks
@@ -1393,7 +1397,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
    * Resolve the target save path for a memory element.
    * Returns a relative path within memoriesDir suitable for super.save().
    */
-  private async resolveMemorySavePath(element: Memory, filePath?: string): Promise<string> {
+  private async resolveMemorySavePath(element: Memory, filePath?: string, options?: ElementSaveOptions): Promise<string> {
     // DB mode: the storage layer is indexed by UUID, not filesystem path.
     // Pass UUIDs (or the element's persisted UUID) straight through without
     // running them through validateAndResolvePath — that helper enforces the
@@ -1424,7 +1428,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     // First-time save — generate a new date/type-based path
     const memoryMeta = element.metadata as MemoryMetadata;
     const memoryType = memoryMeta.memoryType || MemoryType.USER;
-    const fullPath = await this.generateMemoryPath(element, memoryType);
+    const fullPath = await this.generateMemoryPath(element, memoryType, undefined, options);
     return storageReferenceFromPath(path.relative(this.memoriesDir, fullPath));
   }
 
@@ -2436,33 +2440,47 @@ export class MemoryManager extends BaseElementManager<Memory> {
       logger.warn(`Memory creation warnings: ${validationResult.warnings.join(', ')}`);
     }
 
-    // Check for duplicate (moved from createElement handler)
-    if (metadata.name !== undefined) await this.assertNameAvailable(metadata.name);
-
-    // Separate content and instructions from metadata fields
-    // Creation always assigns a fresh identity; only loading restores one.
-    const { content, instructions, ...metadataFields } = metadata;
-    delete metadataFields.unique_id;
-
-    // Create instance
-    const memory = new Memory(metadataFields, this.metadataService, this, this._retentionPolicyService);
-
-    // Set instructions if provided (v2.0 dual-field: memory-level directives)
-    if (instructions) {
-      memory.instructions = instructions;
+    const requested = storedElementName(metadata.name, ElementType.MEMORY);
+    // Resolve stacked backup suffixes before either save path can repair the name again.
+    let name = requested;
+    for (let repaired = legacySaveName(name); repaired !== undefined && repaired !== name; repaired = legacySaveName(name)) {
+      name = storedElementName(repaired, ElementType.MEMORY);
     }
+    const memory = await this.saveNewElement(name, async options => {
+      // Separate content and instructions from metadata fields
+      // Creation always assigns a fresh identity; only loading restores one.
+      const { content, instructions, ...metadataFields } = metadata;
+      delete metadataFields.unique_id;
+      metadataFields.name = name;
 
-    // Add initial entry if content provided (moved from createElement handler)
-    if (content) {
-      await memory.addEntry(content);
-    }
+      // Create instance
+      const memory = new Memory(metadataFields, this.metadataService, this, this._retentionPolicyService);
 
-    // Save (moved from createElement handler)
-    await this.validatePreparedRequest(memory, '', 'metadata.');
-    await this.save(memory);
+      // Set instructions if provided (v2.0 dual-field: memory-level directives)
+      if (instructions) {
+        memory.instructions = instructions;
+      }
+
+      // Add initial entry if content provided (moved from createElement handler)
+      if (content) {
+        await memory.addEntry(content);
+      }
+
+      // Save (moved from createElement handler)
+      await this.validatePreparedRequest(memory, '', 'metadata.');
+      await this.save(memory, undefined, options);
+      return memory;
+    });
     // Note: No reload() here — save() caches the element correctly.
     // See Issue #491 for why PersonaManager's reload-after-create was removed.
 
+    if (requested !== name) this.recordLegacyNameRepair(requested, name);
+    SecurityMonitor.logSecurityEvent({
+      type: MEMORY_SECURITY_EVENTS.MEMORY_CREATED,
+      severity: 'LOW',
+      source: 'MemoryManager.create',
+      details: `Memory created: ${memory.metadata.name} with ${(memory.metadata as MemoryMetadata).storageBackend} backend`
+    });
     logger.info(`Memory created: ${memory.metadata.name}`);
     return memory;
   }

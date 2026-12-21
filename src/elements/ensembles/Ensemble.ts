@@ -232,19 +232,6 @@ export class Ensemble extends BaseElement implements IElement {
     if (elements && elements.length > 0) {
       this.loadElementsFromMetadata(elements);
     }
-
-    // SECURITY: Log ensemble creation
-    SecurityMonitor.logSecurityEvent({
-      type: 'ELEMENT_CREATED',
-      severity: 'LOW',
-      source: 'Ensemble.constructor',
-      details: `Ensemble created: ${this.metadata.name}`,
-      additionalData: {
-        elementCount: this.elements.length,
-        activationStrategy: this.metadata.activationStrategy,
-        conflictResolution: this.metadata.conflictResolution
-      }
-    });
   }
 
   // ==================== ARRAY HELPER METHODS ====================
