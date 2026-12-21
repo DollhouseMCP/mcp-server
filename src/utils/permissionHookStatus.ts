@@ -151,6 +151,10 @@ export async function reconcilePermissionHookStatus(
   const autoRepair = Boolean(options.autoRepair && !await legacyHookLeaderWarning(homeDir));
   const baseStatus = readHostSpecificHookStatus(homeDir, normalizedHost);
 
+  // The shared bridge can exist for other clients. Only an explicit custom
+  // install leaves a marker that authorizes repairing its wrapper.
+  if (normalizedHost === 'custom' && !baseStatus.scriptPath) return baseStatus;
+
   if (!supportsManagedHookAssets(normalizedHost)) {
     return baseStatus;
   }

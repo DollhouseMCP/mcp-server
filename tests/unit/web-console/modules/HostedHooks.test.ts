@@ -11,6 +11,7 @@ import { ApprovalService } from '../../../../src/web-console/modules/approvals/A
 import { ConfirmationSessionApprovalStore } from '../../../../src/web-console/modules/approvals/ApprovalStore.js';
 import { GhOwnershipResolver } from '../../../../src/handlers/mcp-aql/policies/OwnershipLookup.js';
 import { parseHostedHookInput } from '../../../../src/web-console/modules/hooks/HostedHookRouter.js';
+import { parseHookDeviceOptions } from '../../../../src/web-console/modules/hooks/HookDeviceProtocol.js';
 import { FileConfirmationStore } from '../../../../src/state/FileConfirmationStore.js';
 import type { ConsoleRequest } from '../../../../src/web-console/platform/ConsolePlatformTypes.js';
 
@@ -33,7 +34,22 @@ describe('hosted verified hook authority and durable approvals', () => {
     expect(await f.store.verify('Bearer ' + a.token)).toBeNull();
     f.store.disabled.add(b.bound.userId); expect(await f.store.verify('Bearer ' + b.token)).toBeNull();
   });
-  it.each(['claude_code', 'codex', 'cursor', 'vscode', 'gemini', 'windsurf', 'antigravity'])('%s evaluates its verified host session', async host => {
+  it('canonicalizes custom setup and keeps free-form labels out of the credential and evaluation platform', () => {
+    const platforms = ['custom', 'generic'];
+    expect(parseHookDeviceOptions({ platforms, deviceLabel: ' Café ' })).toEqual({
+      platforms: ['custom'], deviceLabel: 'Café', highRiskOnly: false,
+    });
+    for (const deviceLabel of [' ', 'a'.repeat(121), 'x\ry', 'foo\u202ebar']) {
+      expect(() => parseHookDeviceOptions({ platforms, deviceLabel })).toThrow();
+    }
+    expect(() => parseHookDeviceOptions({ platforms, highRiskOnly: true })).toThrow();
+    for (const platform of ['generic', 'unlisted tool', 'custom\n']) {
+      expect(() => parseHookCredentialInput({ hostPlatform: platform })).toThrow();
+      expect(parseHostedHookInput({ ...input, platform }, 'custom')).toBeNull();
+    }
+    expect(parseHostedHookInput({ ...input, tool_name: 'x\u202ey' }, 'custom')).toBeNull();
+  });
+  it.each(['claude_code', 'codex', 'cursor', 'vscode', 'gemini', 'windsurf', 'antigravity', 'custom'])('%s evaluates its verified host session', async host => {
     const a = await f.issue(undefined, host); await f.connect(a.bound.userId, host);
     const r = await f.service.evaluate(a.bound, input, false); expect(r.status).toBe(200);
     if (host === 'windsurf') expect(r.body.allowed).toBe(false);

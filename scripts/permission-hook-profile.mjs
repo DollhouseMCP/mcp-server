@@ -11,9 +11,10 @@ const TOKEN = /^[A-Za-z0-9._~+/-]+=*$/u;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const MAX_PROFILE_BYTES = 16 * 1024;
 export const HOOK_PLATFORMS = Object.freeze({ claude_code: 'claude-code', codex: 'codex', cursor: 'cursor',
-  vscode: 'vscode', gemini: 'gemini-cli', windsurf: 'windsurf', antigravity: 'antigravity' });
+  vscode: 'vscode', gemini: 'gemini-cli', windsurf: 'windsurf', antigravity: 'antigravity', custom: 'custom' });
 
 export function resolveHookPlatformAlias(platform) {
+  if (platform === 'generic') return 'custom';
   return platform === 'grok-build' || platform === 'grok' ? 'cursor' : platform;
 }
 

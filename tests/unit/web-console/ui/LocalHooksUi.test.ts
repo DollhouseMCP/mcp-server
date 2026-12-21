@@ -112,7 +112,7 @@ describe('Connect Local Hooks private owner workflow', () => {
     const defaultGet = get.getMockImplementation()!;
     get.mockImplementation(path => path.startsWith('/me/hooks/device/')
       ? Promise.resolve({ status: 200, body: { userCode: 'ABCD-2345', status: 'pending',
-        deviceLabel: label, platforms: ['claude_code', 'codex', 'cursor'], highRiskOnly: false } })
+        deviceLabel: label, platforms: ['claude_code', 'codex', 'cursor', 'custom'], highRiskOnly: false } })
       : defaultGet(path));
     const root = await render();
     const card = root.querySelector<HTMLElement>('[data-hook-approval]')!;
@@ -123,7 +123,9 @@ describe('Connect Local Hooks private owner workflow', () => {
     expect(document.activeElement).toBe(card.querySelector('h4'));
     expect(card.textContent).toContain(label);
     expect(card.querySelector('img')).toBeNull();
-    expect(Array.from(card.querySelectorAll('li')).map(li => li.textContent)).toEqual(['Claude Code', 'Codex CLI', 'Grok Build (Cursor)']);
+    expect(Array.from(card.querySelectorAll('li')).map(li => li.textContent)).toEqual([
+      'Claude Code', 'Codex CLI', 'Grok Build (Cursor)', 'Custom (Standard PreToolUse)',
+    ]);
     expect(get).toHaveBeenCalledWith('/me/hooks/device/ABCD-2345');
     expect(post).not.toHaveBeenCalled();
     post.mockResolvedValueOnce({ status: 200, body: { status: 'approved' } });
@@ -254,6 +256,32 @@ describe('Connect Local Hooks private owner workflow', () => {
     baselineToggle.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
     expect(baselineType.disabled).toBe(true);
     expect(baselineName.disabled).toBe(true);
+  });
+
+  it('manages custom manual setup, redacted decisions and revocation with plain text labels', async () => {
+    const custom = { ...credential, hostPlatform: 'custom', revokedAt: '' };
+    const label = 'Custom (Standard PreToolUse)';
+    const toolName = '<img src=x onerror=alert(1)>';
+    get.mockImplementation(async path => ({ status: 200, body: path.endsWith('decisions')
+      ? { decisions: [{ toolName, installationId: custom.installationId, decision: 'ask' }] }
+      : { installations: [custom], sessions: [] } }));
+    post.mockResolvedValueOnce({ status: 201, body: { credential: custom, token: profile.token, profile } });
+    const root = await render();
+    const select = root.querySelector<HTMLSelectElement>('[name="hostPlatform"]')!;
+    select.value = 'custom';
+    expect(select.selectedOptions[0].textContent).toBe(label);
+    expect(root.querySelector('[data-hook-installations] strong')?.textContent).toBe(label);
+    expect(root.querySelector('[data-hook-decisions]')?.textContent).toContain(label);
+    expect(root.querySelector('[data-hook-decisions] strong')?.textContent).toBe(toolName);
+    expect(root.querySelector('img')).toBeNull();
+    await submit(root);
+    expect(root.querySelector('[data-hook-secret] code')?.textContent).toContain("--platform 'custom'");
+    expect(root.textContent).not.toContain(profile.token);
+    del.mockImplementationOnce(async () => { custom.revokedAt = '2026-01-01'; return { status: 204 }; });
+    root.querySelector<HTMLButtonElement>('[data-hook-action="revoke"]')!.click();
+    await settle();
+    expect(root.querySelector('[data-hook-inactive] strong')?.textContent).toBe(label);
+    expect(root.querySelector('[data-hook-secret] input')).toBeNull();
   });
 
   it('includes the high-risk matcher only for supported tools when selected', async () => {

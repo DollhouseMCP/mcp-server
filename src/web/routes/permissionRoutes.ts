@@ -11,6 +11,7 @@ import express, { Router, type Response, type Request } from 'express';
 import { homedir } from 'node:os';
 import { PermissionHookCredentials, type HookCredentialVerifier, type VerifiedHookCredential } from '../../utils/permissionHookCredentials.js';
 import { LocalHookSessionDirectory } from '../../utils/localPermissionHookSessions.js';
+import { HOOK_PLATFORM_LABELS } from '../../utils/hookPlatforms.js';
 import {
   evaluateHookSessions, selectHookSessions, HookInstallationLimiter,
   type HookEvaluationInput, type HookPolicyResult, type HookSessionDirectory,
@@ -204,7 +205,7 @@ function buildDecisionDetails(
   const details: PermissionDecisionDetail[] = [];
 
   if (platform) {
-    details.push({ label: 'Platform', value: platform, monospace: true });
+    details.push({ label: 'Platform', value: platform === 'custom' ? HOOK_PLATFORM_LABELS.custom : platform, monospace: true });
   }
 
   if (toolName === 'Bash' && typeof input.command === 'string' && input.command !== '') {

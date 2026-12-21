@@ -10,7 +10,7 @@ import { evaluateHostedHookPolicy, type HostedHookPolicyReader } from './HostedH
 import type { HostedHookApprovals } from './HostedHookApprovals.js';
 import type { HookRateLimiter } from './HookRateLimiter.js';
 
-const NATIVE_ASK_HOSTS = new Set(['claude_code', 'vscode', 'cursor', 'antigravity']);
+const NATIVE_ASK_HOSTS = new Set(['claude_code', 'vscode', 'cursor', 'antigravity', 'custom']);
 type Outcome = { status: number; body: Record<string, unknown> };
 export class HostedHookService {
   constructor(readonly options: {

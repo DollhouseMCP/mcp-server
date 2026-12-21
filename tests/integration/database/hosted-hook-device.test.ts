@@ -15,6 +15,8 @@ import { AeadSecretEncryptionService } from '../../../src/web-console/security/S
 import { createHookDeviceRouter } from '../../../src/web-console/modules/hooks/HookDeviceRouter.js';
 import { hashHookDeviceCode } from '../../../src/web-console/modules/hooks/HookDeviceProtocol.js';
 import { createHookConsoleModule } from '../../../src/web-console/modules/hooks/HookConsoleModule.js';
+import { PostgresApprovalAuditQuery } from '../../../src/web-console/modules/audit/PostgresProductionAuditQueries.js';
+import { parseListQuery } from '../../../src/web-console/modules/audit/AuditBrowse.js';
 import { PostgresHookDeviceStore } from '../../../src/web-console/modules/hooks/PostgresHookDeviceStore.js';
 import { PostgresHookStore } from '../../../src/web-console/modules/hooks/PostgresHookStore.js';
 import { parseHookCredentialInput } from '../../../src/web-console/modules/hooks/HookTypes.js';
@@ -106,6 +108,29 @@ describe('Hosted hook device authorization with PostgreSQL', () => {
     expect(response.headers['cache-control']).toBe('no-store');
     return response.body as { userCode: string; deviceCode: string; verificationUrl: string; expiresIn: number; interval: number };
   }
+
+  it('issues all eight platforms together and exposes only metadata for custom decisions', async () => {
+    if (!available) return;
+    const device = await start(['claude_code', 'cursor', 'codex', 'windsurf', 'vscode', 'gemini', 'antigravity', 'generic', 'custom']);
+    await request(primary).post(approvePath).set(browser).send({ userCode: device.userCode }).expect(200);
+    const poll = await request(replica).post(pollPath).send({ deviceCode: device.deviceCode }).expect(200);
+    expect(poll.body.installations).toHaveLength(8);
+    const { token, installationId } = poll.body.installations.find((item: { platform: string }) => item.platform === 'custom');
+    const credential = await credentials.verify('Bearer ' + token);
+    expect(credential).toMatchObject({ userId: user, hostPlatform: 'custom', installationId });
+    const id = randomUUID();
+    await credentials.audit({ id, userId: user, credentialId: credential!.id, installationId,
+      toolName: 'Bash', inputHash: 'PRIVATE_HASH', decision: 'ask', reasonCode: 'policy', sessionIds: ['one'], createdAt: new Date() });
+    const query = new PostgresApprovalAuditQuery(getTestAdminDb());
+    const filter = parseListQuery({ query: { decision_source: 'hook:custom', result: 'ask' } } as never, 'approvals');
+    const event = await query.getApprovalAudit('hook-' + id);
+    expect(event).toMatchObject({ decision_source: 'hook:custom', tool_name: 'Bash', result: 'ask', operation: 'evaluate_permission' });
+    expect((await query.listApprovalAudit(filter)).items).toContainEqual(event);
+    expect(JSON.stringify(event)).not.toContain('PRIVATE_HASH');
+    expect(await credentials.revoke(other, credential!.id)).toBe(false);
+    expect(await credentials.revoke(user, credential!.id)).toBe(true);
+    expect(await credentials.verify('Bearer ' + token)).toBeNull();
+  });
 
   it('authorizes both Grok aliases as one canonical cursor installation', async () => {
     if (!available) return;

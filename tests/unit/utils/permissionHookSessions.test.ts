@@ -87,6 +87,9 @@ describe('verified hook selection and strictest union', () => {
   });
   it('accepts only exact trusted platform names or explicit owner configuration', () => {
     expect(verifiedHookHost('antigravity-client')).toBe('antigravity');
+    expect(verifiedHookHost('generic')).toBe('custom');
+    expect(verifiedHookHost('custom\n')).toBeNull();
+    expect(verifiedHookHost('custom-tool')).toBeNull();
     expect(verifiedHookHost('Antigravity-CLI')).toBe('antigravity');
     for (const client of ['not-antigravity-cli', 'antigravity-mcp-client', 'google-antigravity', 'codex-cli', 'copilot']) {
       expect(verifiedHookHost(client)).toBeNull();

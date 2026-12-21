@@ -644,11 +644,13 @@ async function installManualPermissionHookAssets(
   sourceScriptPath?: string,
 ): Promise<InstallPermissionHookResult> {
   const { scriptPath } = await installHookAssetsForHost(normalizedClient, homeDir, sourceScriptPath);
+  // The standard wrapper is the entire integration target. It has no host settings file.
+  const configured = normalizedClient === 'custom';
   const markerPath = await writeHookMarker(homeDir, {
     host: normalizedClient,
     scriptPath,
     settingsPath: undefined,
-    configured: false,
+    configured,
     assetsPrepared: true,
     installedAt,
   });
@@ -656,12 +658,13 @@ async function installManualPermissionHookAssets(
   return {
     supported: true,
     installed: true,
-    configured: false,
+    configured,
     assetsPrepared: true,
     host: normalizedClient,
     scriptPath,
     markerPath,
-    message: `Installed Dollhouse permission hook assets for ${normalizedClient}. Finish the client-specific hook registration manually.`,
+    message: configured ? 'Installed the standard PreToolUse wrapper. Register this command in your host.'
+      : `Installed Dollhouse permission hook assets for ${normalizedClient}. Finish the client-specific hook registration manually.`,
   };
 }
 

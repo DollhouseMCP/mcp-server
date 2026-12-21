@@ -1,8 +1,7 @@
 import { get, post, patch, del } from './api.js';
-import { escapeHtml } from './ui-utils.js';
+import { element } from './console-data-list.js';
 import { hookApprovalMarkup, hookPairingFormMarkup, initHookDeviceApproval } from './hook-device.js';
 
-const HOSTS = ['claude_code', 'codex', 'cursor', 'vscode', 'gemini', 'windsurf', 'antigravity'];
 const HOST_LABELS = {
   claude_code: 'Claude Code',
   codex: 'Codex CLI',
@@ -11,6 +10,7 @@ const HOST_LABELS = {
   gemini: 'Gemini CLI',
   windsurf: 'Windsurf',
   antigravity: 'Antigravity',
+  custom: 'Custom (Standard PreToolUse)',
 };
 const BASELINE_TYPES = [
   ['skills', 'Skills'],
@@ -39,22 +39,22 @@ function extractHookError(response, fallback) {
 }
 
 function hostLabel(platform) {
-  return HOST_LABELS[platform] || platform;
+  return Object.hasOwn(HOST_LABELS, platform) ? HOST_LABELS[platform] : platform;
+}
+
+function option(value, label) {
+  const node = element('option', '', label);
+  node.value = value;
+  return node;
 }
 
 function buildCreateFormMarkup() {
-  const hostOptions = HOSTS
-    .map(h => `<option value="${escapeHtml(h)}">${escapeHtml(hostLabel(h))}</option>`)
-    .join('');
-  const baselineTypeOptions = BASELINE_TYPES
-    .map(([value, label]) => `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`)
-    .join('');
 
   return `<form class="connect-hooks-form" data-hook-create>
       <div class="connect-hooks-primary">
         <label class="connect-hooks-field">
           <span>AI coding tool</span>
-          <select name="hostPlatform">${hostOptions}</select>
+          <select name="hostPlatform"></select>
         </label>
         <button class="btn btn-primary" type="submit" aria-describedby="connect-hooks-setup-note">Generate Setup Token &amp; Command</button>
       </div>
@@ -85,7 +85,7 @@ function buildCreateFormMarkup() {
           <div class="connect-hooks-grid" data-hook-baseline-fields>
             <label class="connect-hooks-field">
               <span>Baseline element type</span>
-              <select name="baselineType" disabled>${baselineTypeOptions}</select>
+              <select name="baselineType" disabled></select>
               <small class="connect-hooks-hint">Choose the portfolio category for your fallback rules.</small>
             </label>
             <label class="connect-hooks-field">
@@ -106,36 +106,83 @@ function buildCreateFormMarkup() {
     </form>`;
 }
 
-function installationRowStart(c, status) {
-  return '<section class="connect-hooks-row" data-hook-row="' + escapeHtml(c.id) + '">' +
-    '<div class="connect-hooks-row-head"><strong>' + escapeHtml(hostLabel(c.hostPlatform)) + '</strong><span class="connect-hooks-badge connect-hooks-badge--' + status.toLowerCase() + '">' + status + '</span></div>' +
-    '<p class="connect-hooks-meta">Installation <code>' + escapeHtml(c.installationId) + '</code> · expires ' + escapeHtml(c.expiresAt) + ' · last used ' + escapeHtml(c.lastUsedAt || 'never') + '</p>';
+function installationRow(c, status) {
+  const row = element('section', 'connect-hooks-row');
+  row.dataset.hookRow = c.id;
+  const head = element('div', 'connect-hooks-row-head');
+  head.append(element('strong', '', hostLabel(c.hostPlatform)),
+    element('span', 'connect-hooks-badge connect-hooks-badge--' + status.toLowerCase(), status));
+  const meta = element('p', 'connect-hooks-meta', 'Installation ');
+  meta.append(element('code', '', c.installationId), ' · expires ' + c.expiresAt + ' · last used ' + (c.lastUsedAt || 'never'));
+  row.append(head, meta);
+  return row;
 }
 
-function buildInactiveRowMarkup(c, status) {
-  const revoked = c.revokedAt ? ` · revoked ${escapeHtml(c.revokedAt)}` : '';
-  return `${installationRowStart(c, status)}
-    <p class="connect-hooks-meta">Created ${escapeHtml(c.createdAt)}${revoked}</p>
-    <div class="connect-hooks-row-actions">
-      <button class="btn btn-ghost connect-hooks-revoke" type="button" data-hook-action="purge">Delete</button>
-    </div></section>`;
+function actionButton(action, label) {
+  const destructive = action === 'revoke' || action === 'purge';
+  const node = element('button', destructive ? 'btn btn-ghost connect-hooks-revoke' : 'btn btn-ghost', label);
+  node.type = 'button';
+  node.dataset.hookAction = action;
+  return node;
 }
 
-function buildInstallationRowMarkup(c, sessions) {
-  const disconnectedPin = c.pinnedSessionId && !sessions.some(s => s.session_id === c.pinnedSessionId)
-    ? '<option selected value="' + escapeHtml(c.pinnedSessionId) + '">Disconnected pin · ' + escapeHtml(c.pinnedSessionId) + '</option>'
-    : '';
-  const sessionOptions = sessions
-    .map(s => '<option value="' + escapeHtml(s.session_id) + '"' + (s.session_id === c.pinnedSessionId ? ' selected' : '') + '>' + escapeHtml((s.client_info?.name || 'MCP') + ' · ' + s.session_id) + '</option>')
-    .join('');
+function inactiveRow(c, status) {
+  const row = installationRow(c, status);
+  const revoked = c.revokedAt ? ' · revoked ' + c.revokedAt : '';
+  const actions = element('div', 'connect-hooks-row-actions');
+  actions.append(actionButton('purge', 'Delete'));
+  row.append(element('p', 'connect-hooks-meta', `Created ${c.createdAt}${revoked}`), actions);
+  return row;
+}
 
-  return installationRowStart(c, 'Active') +
-    '<p class="connect-hooks-meta">Binding: <code>' + escapeHtml(c.pinnedSessionId || c.bindingMode) + '</code></p>' +
-    '<div class="connect-hooks-controls">' +
-    '<label class="connect-hooks-field"><span>Session pin</span><select data-hook-pin aria-label="Pin to an owned session"><option value="">Unpinned: follow multi-session rule</option>' + disconnectedPin + sessionOptions + '</select><small class="connect-hooks-hint">Lock this hook to one specific open session, or leave unpinned to follow the rule on the right.</small></label>' +
-    '<label class="connect-hooks-field"><span>When unpinned</span><select data-hook-mode><option value="host-strictest-union">Strictest union</option><option value="strict-single"' + (c.bindingMode === 'strict-single' ? ' selected' : '') + '>Exactly one session</option></select><small class="connect-hooks-hint">Strictest union merges all open sessions for this host; Exactly one session blocks if more than one is active.</small></label>' +
-    '</div>' +
-    '<div class="connect-hooks-row-actions"><button class="btn btn-ghost" type="button" data-hook-action="bind">Save pin / unpin</button><button class="btn btn-ghost" type="button" data-hook-action="rotate">Rotate token (30 days)</button><button class="btn btn-ghost connect-hooks-revoke" type="button" data-hook-action="revoke">Revoke token</button></div></section>';
+function selectField(label, input, hint) {
+  const field = element('label', 'connect-hooks-field');
+  field.append(element('span', '', label), input, element('small', 'connect-hooks-hint', hint));
+  return field;
+}
+
+function sessionPin(id, sessions) {
+  const pin = element('select');
+  pin.dataset.hookPin = '';
+  pin.setAttribute('aria-label', 'Pin to an owned session');
+  pin.append(option('', 'Unpinned: follow multi-session rule'));
+  if (id && !sessions.some(s => s.session_id === id)) pin.append(option(id, 'Disconnected pin · ' + id));
+  for (const session of sessions) {
+    pin.append(option(session.session_id, (session.client_info?.name || 'MCP') + ' · ' + session.session_id));
+  }
+  pin.value = id || '';
+  return pin;
+}
+
+function activeRow(c, sessions) {
+  const row = installationRow(c, 'Active');
+  const binding = element('p', 'connect-hooks-meta', 'Binding: ');
+  binding.append(element('code', '', c.pinnedSessionId || c.bindingMode));
+  const controls = element('div', 'connect-hooks-controls');
+  const mode = element('select');
+  mode.dataset.hookMode = '';
+  mode.append(option('host-strictest-union', 'Strictest union'), option('strict-single', 'Exactly one session'));
+  if (c.bindingMode === 'strict-single') mode.value = c.bindingMode;
+  controls.append(selectField('Session pin', sessionPin(c.pinnedSessionId, sessions),
+    'Lock this hook to one specific open session, or leave unpinned to follow the rule on the right.'),
+  selectField('When unpinned', mode, 'Strictest union merges all open sessions for this host. Exactly one session blocks if more than one is active.'));
+  const actions = element('div', 'connect-hooks-row-actions');
+  actions.append(actionButton('bind', 'Save pin / unpin'), actionButton('rotate', 'Rotate token (30 days)'), actionButton('revoke', 'Revoke token'));
+  row.append(binding, controls, actions);
+  return row;
+}
+
+function renderDecisions(root, decisions, installations) {
+  const hosts = new Map(installations.map(c => [c.installationId, hostLabel(c.hostPlatform)]));
+  const rows = decisions.map(d => {
+    const row = element('p', 'connect-hooks-decision', d.createdAt + ' · ');
+    const host = hosts.get(d.installationId);
+    if (host) row.append(host + ' · ');
+    row.append(element('strong', '', d.toolName), ' · ' + d.decision + ' · ' + d.reasonCode + ' · HMAC ' + d.inputHash);
+    return row;
+  });
+  if (!rows.length) rows.push(element('p', 'connect-hooks-empty', 'No recorded hook decisions.'));
+  root.querySelector('[data-hook-decisions]').replaceChildren(...rows);
 }
 
 function renderInstallations(root, installations, sessions) {
@@ -143,21 +190,21 @@ function renderInstallations(root, installations, sessions) {
   const now = Date.now();
   for (const credential of installations) {
     const status = credentialStatus(credential, now);
-    if (status === 'Active') active.push(buildInstallationRowMarkup(credential, sessions));
-    else inactive.push(buildInactiveRowMarkup(credential, status));
+    if (status === 'Active') active.push(activeRow(credential, sessions));
+    else inactive.push(inactiveRow(credential, status));
   }
-  root.querySelector('[data-hook-installations]').innerHTML = active.join('') ||
-    '<p class="connect-hooks-empty">No hook installations are authorized yet.</p>';
+  if (!active.length) active.push(element('p', 'connect-hooks-empty', 'No hook installations are authorized yet.'));
+  root.querySelector('[data-hook-installations]').replaceChildren(...active);
   const drawer = root.querySelector('[data-hook-inactive]');
   drawer.hidden = inactive.length === 0;
   if (drawer.hidden) drawer.open = false;
   drawer.querySelector('summary').textContent = 'Revoked & expired installations (' + inactive.length + ')';
-  drawer.querySelector('.connect-hooks-list').innerHTML = inactive.join('');
+  drawer.querySelector('.connect-hooks-list').replaceChildren(...inactive);
 }
 
 export function hookInstallerCommand(profile, platform, origin, highRisk = false) {
   const endpoint = new URL(profile.endpoint);
-  if (!HOSTS.includes(platform) || endpoint.href !== origin + '/hooks/v1/evaluate' ||
+  if (typeof platform !== 'string' || !Object.hasOwn(HOST_LABELS, platform) || endpoint.href !== origin + '/hooks/v1/evaluate' ||
       (endpoint.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname)) ||
       typeof profile.installationId !== 'string' || profile.installationId.length !== 36 ||
       !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(profile.installationId)) throw new Error('Unsafe hook setup target');
@@ -183,7 +230,8 @@ export function nativeHttpSettings(profile, highRisk = false) {
 
 /** No local/session storage, secret-bearing command, or automatic clipboard write. */
 export async function initLocalHooks(root, { toast = () => {} } = {}) {
-  root.innerHTML = `<div class="connect-hooks-head">
+  // Only fixed UI markup enters this fragment. All values are assigned through DOM properties.
+  root.replaceChildren(document.createRange().createContextualFragment(`<div class="connect-hooks-head">
       <h3>Local Hooks</h3>
       <p class="connect-status-note">Guard local shell commands and file edits in your AI coding tool using your hosted DollhouseMCP rules — free and unlimited on every plan.</p>
     </div>
@@ -192,6 +240,7 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
       <h4 id="hook-quickstart-heading">Step 1 — Quick setup (recommended)</h4>
       <p class="connect-hooks-step-description">Run this in your terminal on the computer where you use Claude Code, Codex, Cursor, VS Code, or Gemini CLI. It detects your AI tools, prints a one-time pairing code, and opens this page automatically. Approve the request in your browser to finish normal setup.</p>
       <div class="connect-hooks-token-row" data-hook-setup-command></div>
+      <p class="connect-hooks-hint">For other tools, add <code>--platform custom --device-label "My tool"</code> and register the printed PreToolUse command in your tool.</p>
     </section>
     <section class="connect-hooks-pairing" aria-labelledby="hook-pairing-heading">
       <h4 id="hook-pairing-heading">Step 2 — Enter a pairing code manually (optional)</h4>
@@ -226,8 +275,10 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
       </summary>
       ${buildCreateFormMarkup()}
       <div class="connect-hooks-secret" data-hook-secret hidden aria-live="polite"></div>
-    </details>`;
+    </details>`));
   const form = root.querySelector('[data-hook-create]');
+  form.elements.hostPlatform.append(...Object.entries(HOST_LABELS).map(([value, label]) => option(value, label)));
+  form.elements.baselineType.append(...BASELINE_TYPES.map(([value, label]) => option(value, label)));
   const baselineToggle = form.querySelector('input[name="baseline"]');
   const baselineTypeInput = form.querySelector('select[name="baselineType"]');
   const baselineNameInput = form.querySelector('input[name="baselineName"]');
@@ -296,7 +347,8 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
   function showIssued(result, highRisk) {
     const profile = result.profile;
     const command = hookInstallerCommand(profile, result.credential.hostPlatform, globalThis.location.origin, highRisk);
-    box.innerHTML = '<h4>Save this token now. It is shown only once.</h4><p>Run the install command, then paste the token into the private installer prompt.</p>';
+    box.replaceChildren(element('h4', '', 'Save this token now. It is shown only once.'),
+      element('p', '', 'Run the install command, then paste the token into the private installer prompt.'));
     const tokenRow = document.createElement('div'); tokenRow.className = 'connect-hooks-token-row';
     const token = document.createElement('input'); token.type = 'password'; token.readOnly = true;
     token.autocomplete = 'off'; token.setAttribute('aria-label', 'New one-time Hook Token'); token.value = result.token;
@@ -336,7 +388,7 @@ export async function initLocalHooks(root, { toast = () => {} } = {}) {
       sessions = connected.status === 200 ? connected.body.sessions ?? [] : [];
       renderInstallations(root, installations, sessions);
       if (feed.status !== 200) { error(extractHookError(feed, 'Could not load hook decisions')); return; }
-      root.querySelector('[data-hook-decisions]').innerHTML = feed.body.decisions.map(d => '<p class="connect-hooks-decision">' + escapeHtml(d.createdAt) + ' · <strong>' + escapeHtml(d.toolName) + '</strong> · ' + escapeHtml(d.decision) + ' · ' + escapeHtml(d.reasonCode) + ' · HMAC ' + escapeHtml(d.inputHash) + '</p>').join('') || '<p class="connect-hooks-empty">No recorded hook decisions.</p>';
+      renderDecisions(root, feed.body.decisions, installations);
     } catch (error_) {
       if (id === refreshId) error(clientHookError(error_, 'Could not load Local Hooks', 'Use Refresh to try again.'));
     }

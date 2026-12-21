@@ -1,5 +1,5 @@
 import { get, post } from './api.js';
-import { escapeHtml } from './ui-utils.js';
+import { element } from './console-data-list.js';
 
 export function normalizeSetupCode(raw) {
   const code = raw?.trim();
@@ -122,14 +122,21 @@ export async function initHookDeviceApproval(root, { hostLabel, onApproved, form
 }
 
 function renderApproval(card, request, hostLabel) {
-  card.innerHTML = `
-    <h4 id="hook-device-heading" tabindex="-1">Approve Hooks on ${escapeHtml(request.deviceLabel || 'this device')}</h4>
-    <p>Confirm this code matches the one displayed in your terminal.</p>
-    <p>Pairing code <code class="connect-hooks-user-code">${escapeHtml(request.userCode)}</code></p>
-    <ul class="connect-hooks-device-tools">${request.platforms.map(platform => '<li>' + escapeHtml(hostLabel(platform)) + '</li>').join('')}</ul>
-    ${request.highRiskOnly ? '<p>Only high-risk tool calls will be checked.</p>' : ''}
-    <div class="connect-hooks-row-actions">
-      <button class="btn btn-primary" type="button" data-hook-device-approve>Approve Hooks on This Device</button>
-      <button class="btn btn-ghost" type="button" data-hook-device-deny>Deny</button>
-    </div>`;
+  const heading = element('h4', '', 'Approve Hooks on ' + (request.deviceLabel || 'this device'));
+  heading.id = 'hook-device-heading';
+  heading.tabIndex = -1;
+  const code = element('p', '', 'Pairing code ');
+  code.append(element('code', 'connect-hooks-user-code', request.userCode));
+  const tools = element('ul', 'connect-hooks-device-tools');
+  for (const platform of request.platforms) tools.append(element('li', '', hostLabel(platform)));
+  card.replaceChildren(heading, element('p', '', 'Confirm this code matches the one displayed in your terminal.'), code, tools);
+  if (request.highRiskOnly) card.append(element('p', '', 'Only high-risk tool calls will be checked.'));
+  const actions = element('div', 'connect-hooks-row-actions');
+  const approve = element('button', 'btn btn-primary', 'Approve Hooks on This Device');
+  const deny = element('button', 'btn btn-ghost', 'Deny');
+  approve.type = deny.type = 'button';
+  approve.dataset.hookDeviceApprove = '';
+  deny.dataset.hookDeviceDeny = '';
+  actions.append(approve, deny);
+  card.append(actions);
 }

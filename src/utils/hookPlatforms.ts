@@ -9,6 +9,7 @@ export const HOOK_PLATFORM_LABELS = {
   windsurf: 'Windsurf',
   gemini: 'Gemini CLI',
   antigravity: 'Antigravity',
+  custom: 'Custom (Standard PreToolUse)',
 } as const;
 
 export type HookPlatform = keyof typeof HOOK_PLATFORM_LABELS;
@@ -24,7 +25,7 @@ const aliases = new Map<string, HookPlatform>([
 ]);
 
 export function normalizeHookPlatform(value: unknown): HookPlatform | null {
-  if (typeof value !== 'string') return null;
-  const name = resolveHookPlatformAlias(value.trim().toLowerCase());
+  if (typeof value !== 'string' || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) return null;
+  const name = resolveHookPlatformAlias(value.normalize('NFC').trim().toLowerCase());
   return Object.hasOwn(HOOK_PLATFORM_LABELS, name) ? name as HookPlatform : aliases.get(name) ?? null;
 }
