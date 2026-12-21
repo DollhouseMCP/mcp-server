@@ -62,7 +62,7 @@ function predicates(feed: AuditFeed, browse: AuditBrowse): SQL {
 
 // Lookup happens after LIMIT, once per displayed event using the sequence
 // index. Its chain neighbour can be outside the filter or on another page.
-const predecessor = sql`LEFT JOIN LATERAL (
+export const adminPredecessorJoin = sql`LEFT JOIN LATERAL (
     SELECT sequence_id AS prior_sequence, chain_hmac AS prior_hmac
     FROM admin_audit_events WHERE sequence_id < p.sequence_id
     ORDER BY sequence_id DESC LIMIT 1
@@ -91,7 +91,7 @@ export async function browsePostgres<Row, Item>(
       ORDER BY ${order}
       LIMIT ${query.limit + 1} OFFSET ${(browse.page - 1) * query.limit}
     ) p
-    ${feed === 'admin' ? predecessor : sql.empty()}
+    ${feed === 'admin' ? adminPredecessorJoin : sql.empty()}
     ORDER BY ${order}
   `)) as unknown as (Row & { high_water: string })[];
   const result = browsePage(rows, query, browse, browse.snapshot ?? Number(rows[0]?.high_water ?? 0));
