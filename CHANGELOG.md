@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Web console
+
+- Prevent cached responses from leaving Profile & settings empty. If profile or appearance settings fail to load, retry that section without reopening the dialog. (#3572)
+
 ### Stdio shutdown
 
 - Finish pending JSON-RPC replies and flush stdout when a client closes stdin immediately after sending a request. (#3496, #3516)

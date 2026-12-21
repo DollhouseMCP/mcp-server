@@ -157,6 +157,7 @@ function middlewareForRoute(input: {
     params: false, query: false, body: 'keys', jsonBodyMaxNodes: input.route.jsonBodyMaxNodes,
   });
   return [
+    preventConsoleCaching,
     normalizeRequestTarget,
     ...(input.route.responseKind === 'sse' ? [createConsoleStreamRequestProtectionMiddleware(input.route, input.options)] : []),
     input.authenticate,
@@ -174,10 +175,21 @@ function middlewareForRoute(input: {
   ];
 }
 
+const preventConsoleCaching: RequestHandler = (req, res, next) => {
+  // Handler headers and SSE can still override this default.
+  res.setHeader('Cache-Control', 'no-store');
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    // Express checks req.fresh in res.json() even with no-store. Ignore read
+    // validators so it sends the body, keeping ETags and If-Match for writes.
+    delete req.headers['if-none-match'];
+    delete req.headers['if-modified-since'];
+  }
+  next();
+};
+
 function createConsoleJsonBoundary(limit: number): RequestHandler {
   const parse = json({ limit, inflate: false, strict: true });
   return (req, res, next): void => {
-    res.setHeader('Cache-Control', 'no-store');
     parse(req, res, error => {
       if (!error) { next(); return; }
       const status = error.status === 413 || error.status === 415 ? error.status : 400;
