@@ -341,7 +341,7 @@ export class FileActivationStateStore implements IActivationStateStore {
   private normalizePersistedActivationsForSnapshot(
     activations: PersistedActivationState['activations']
   ): Record<string, PersistedActivation[]> {
-    return normalizePersistedActivationMap(activations);
+    return normalizePersistedActivationMap(activations, 'snapshot');
   }
 
   // ── Private persistence methods ───────────────────────────────────

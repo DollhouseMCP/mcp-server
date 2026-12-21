@@ -23,6 +23,7 @@ import { DollhouseContainer } from '../../../src/di/Container.js';
 import { MCPAQLHandler } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
 import type { IActivationStateStore } from '../../../src/state/IActivationStateStore.js';
 import { FileActivationStateStore } from '../../../src/state/FileActivationStateStore.js';
+import { pathTraversalPayloads } from '../../fixtures/security/activation-payloads.js';
 import { createPortfolioTestEnvironment, preConfirmAllOperations, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
 import { MemoryManager } from '../../../src/elements/memories/MemoryManager.js';
 import { BackupService } from '../../../src/services/BackupService.js';
@@ -133,8 +134,8 @@ describe('Activation Persistence Integration (Issue #598)', () => {
         : type === 'ensemble' ? container.resolve<EnsembleManager>('EnsembleManager')
           : type === 'memory' ? container.resolve<MemoryManager>('MemoryManager')
             : container.resolve<AgentManager>('AgentManager');
-    // '..' is still accepted live, but must never be saved for replay.
-    expect(activationStore.getActivations(type)).toHaveLength(alias === '..' ? 0 : 1);
+    // Both dot segments are accepted live, but neither is safe to replay.
+    expect(activationStore.getActivations(type)).toHaveLength(alias === '.' || alias === '..' ? 0 : 1);
     expect(manager['getActivationSet']().size).toBe(1);
     return { handler, manager };
   }
@@ -326,7 +327,7 @@ describe('Activation Persistence Integration (Issue #598)', () => {
     jest.spyOn(consumer as unknown as { getSessionActivationStore(): IActivationStateStore }, 'getSessionActivationStore').mockReturnValue(activationStore);
     for (const name of ['.', '..']) {
       const { handler, manager } = await createActive(type, name);
-      expect(activationStore.getActivations(type).map(record => record.name)).toEqual(name === '..' ? [] : [name]);
+      expect(activationStore.getActivations(type)).toEqual([]);
       const file = path.join(env.testDir, `${type}s`, manager['getElementFilename'](name));
       const original = await fs.readFile(file, 'utf8');
       await fs.writeFile(file, '---\nname: [invalid\n---');
@@ -405,18 +406,24 @@ describe('Activation Persistence Integration (Issue #598)', () => {
     const stateDir = path.join(env.testDir, 'legacy-state');
     await fs.mkdir(stateDir);
     const file = path.join(stateDir, 'activations-legacy.json');
-    const names = ['../../../etc/passwd', 'healthy-persona', '..\\windows\\system32', '%2e%2E%2fetc', 'bad\0name'];
+    const names = [...pathTraversalPayloads, '..\\windows\\system32', '%2e%2E%2fetc', 'bad\0name'];
     const activatedAt = new Date().toISOString();
+    const healthy = [{ name: 'healthy-persona', activatedAt }];
+    const invalid = [
+      ...names.map(name => ({ name, activatedAt })),
+      { ...healthy[0], filename: '../escape.md' },
+      { ...healthy[0], identity: { kind: 'file', value: '../escape.md' } },
+    ];
     const original = JSON.stringify({
       version: 1, sessionId: 'legacy', lastUpdated: activatedAt,
-      activations: { persona: names.map(name => ({ name, activatedAt })) },
+      activations: { persona: [...invalid, ...healthy] },
     });
     await fs.writeFile(file, original);
     const legacy = new FileActivationStateStore(container.resolve('FileOperationsService'), stateDir, 'legacy');
     const errors = jest.spyOn(logger, 'error');
     const warnings = jest.spyOn(logger, 'warn');
+    const debug = jest.spyOn(logger, 'debug');
     await legacy.initialize();
-    const healthy = [{ name: 'healthy-persona', activatedAt }];
     expect(legacy.getActivations('persona')).toEqual(healthy);
     const snapshots = jest.spyOn(activationStore, 'listPersistedActivationStates')
       .mockImplementation(async session => {
@@ -429,6 +436,8 @@ describe('Activation Persistence Integration (Issue #598)', () => {
       expect(report).toMatchObject({ complete: true, failures: [] });
     }
     expect(snapshots).toHaveBeenCalledTimes(3);
+    expect(debug.mock.calls.filter(([message]) => message === 'Skipped invalid persisted activations'))
+      .toEqual([['Skipped invalid persisted activations', { dropped: invalid.length }]]);
     expect(errors.mock.calls.map(([message]) => message)).not.toContain('Path access denied');
     expect(warnings.mock.calls.map(([message]) => message)).not.toContain('Path traversal attempt detected');
     expect(await fs.readFile(file, 'utf8')).toBe(original);

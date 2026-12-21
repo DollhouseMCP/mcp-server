@@ -1,9 +1,41 @@
 import { describe, expect, it } from '@jest/globals';
-import { removeActivationRecords, upsertActivationRecord } from '../../../src/state/activation-record-utils.js';
+import {
+  normalizeActivationInput, normalizePersistedActivation, removeActivationRecords, upsertActivationRecord,
+} from '../../../src/state/activation-record-utils.js';
 import type { PersistedActivation } from '../../../src/state/IActivationStateStore.js';
 
 const activation = (extra: Partial<PersistedActivation>): PersistedActivation =>
   ({ name: 'Shared', activatedAt: '2026-10-21T00:00:00Z', ...extra });
+
+describe('activation lookup keys', () => {
+  it.each([
+    '', '  ', '.', '..', '../bad.md', 'sub/file.md', 'sub\\file.md', 'C:bad.md', '/etc/passwd',
+    '%2E%2E%2Fbad.md', 'a\0b', 'a\u202eb', 'a\u200bb', 'a\u2028b', 'a\u2029b', 'a'.repeat(256),
+  ])('rejects the entire record for unsafe filename or identity %j', value => {
+    for (const record of [
+      activation({ filename: value }),
+      activation({ filename: 'safe.md', identity: { kind: 'file', value } }),
+      activation({ identity: { kind: 'database', value } }),
+    ]) {
+      expect(normalizeActivationInput(record.name, record.filename, record.identity)).toBeUndefined();
+      expect(normalizePersistedActivation(record)).toBeUndefined();
+    }
+  });
+
+  it('does not silently discard malformed legacy keys or coerce non-string names', () => {
+    for (const invalid of [{ name: 42 }, { filename: 42 }, { identity: null }, { identity: { kind: 'file', value: 42 } }]) {
+      expect(normalizePersistedActivation({ name: 'Safe', ...invalid })).toBeUndefined();
+    }
+  });
+
+  it('preserves legitimate filenames and database row IDs', () => {
+    const filename = 'résumé 2.0.md';
+    const file = { kind: 'file' as const, value: filename };
+    const database = { kind: 'database' as const, value: '11111111-1111-4111-8111-111111111111' };
+    expect(normalizeActivationInput('Shared', filename, file)).toEqual({ name: 'Shared', filename, identity: file });
+    expect(normalizePersistedActivation(activation({ identity: database }))).toEqual(activation({ identity: database }));
+  });
+});
 
 describe('exact activation removal with legacy records', () => {
   it.each(['file', 'database'] as const)('does not broaden a %s identity match into legacy display-name matches', kind => {
