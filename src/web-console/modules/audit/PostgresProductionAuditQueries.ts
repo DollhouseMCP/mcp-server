@@ -13,7 +13,7 @@ import type {
   IApprovalAuditQuery,
   IAuthenticationAuditQuery,
 } from './AuditQueries.js';
-import { approvalAuditSource, browsePostgres } from './PostgresAuditBrowse.js';
+import { approvalAuditDetail, approvalAuditSource, browsePostgres } from './PostgresAuditBrowse.js';
 import { integrityFields } from '../../../utils/modelIntegrity.js';
 
 interface ApprovalAuditDbRow {
@@ -54,11 +54,7 @@ export class PostgresApprovalAuditQuery implements IApprovalAuditQuery {
   }
 
   async getApprovalAudit(id: string): Promise<ApprovalAuditEventDto | null> {
-    const rows = await withSystemContext(this.db, tx => tx.execute(sql`
-      SELECT * FROM (${approvalAuditSource}) audit
-      WHERE id = ${id}
-      LIMIT 1
-    `)) as unknown as ApprovalAuditDbRow[];
+    const rows = await withSystemContext(this.db, tx => tx.execute(approvalAuditDetail(id))) as unknown as ApprovalAuditDbRow[];
     const row = rows.at(0);
     return row ? toApprovalAuditDto(row) : null;
   }

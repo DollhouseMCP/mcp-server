@@ -85,6 +85,7 @@ required('Audit browsing on PostgreSQL', () => {
       limit: '1', sortBy: 'tool_name', sortDir: 'asc' };
     const first = await reader.listApprovalAudit(query('approvals', params));
     expect(first.items[0].tool_name).toBe('Edit');
+    expect(await reader.getApprovalAudit(first.items[0].id)).toEqual(first.items[0]);
     const last = await reader.listApprovalAudit(query('approvals', { ...params, page: '3', cursor: first.page.next_cursor! }));
     expect(last.items[0].tool_name).toBe('Write');
     expect(last.page.next_cursor).toBeNull();

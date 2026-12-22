@@ -184,6 +184,8 @@ describe('AuditModule', () => {
       expect.objectContaining({
         method: 'GET',
         path: '/api/v1/admin/audit/approvals',
+        audience: 'admin',
+        requiredCapability: AUDIT_CAPABILITY,
         elevation: 'admin_30m',
         privacyClass: APPROVAL_PRIVACY,
         auditOperation: AUDIT_FIND,
@@ -191,6 +193,8 @@ describe('AuditModule', () => {
       expect.objectContaining({
         method: 'GET',
         path: '/api/v1/admin/audit/approvals/:id',
+        audience: 'admin',
+        requiredCapability: AUDIT_CAPABILITY,
         elevation: 'admin_5m',
         privacyClass: APPROVAL_PRIVACY,
         auditOperation: AUDIT_SHOW,

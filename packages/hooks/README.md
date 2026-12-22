@@ -53,7 +53,13 @@ For **Grok Build (Cursor)**, setup writes `~/.cursor/hooks.json` for the Agents 
 npx -y @dollhousemcp/hooks setup --platform custom --device-label "Example agent"
 ```
 
-Use `custom` or `generic` for a tool that can run a command before each action. Approve the device, register the printed wrapper command in your tool and run the printed smoke test. Setup leaves editor settings alone. By default, connect an MCP session named `custom` for your account. For the JSON formats, manual installation, direct HTTPS calls and how to handle `allow`, `deny` and `ask`, see the [v1 hook wire contract](https://github.com/DollhouseMCP/mcp-server/blob/main/docs/reference/hook-wire-contract.md).
+Use `custom` or `generic` for a tool that can run a command before each action. Approve the device, register the printed wrapper command in your tool and run the printed smoke test. Setup leaves editor settings alone.
+
+- **Policy sessions** require a live, verified MCP connection for your account by default. The MCP client names `custom` and `generic` both map to `custom`. For direct HTTPS requests, omit `platform` or send `custom`.
+- **Shell commands** match static Bash rules only when the tool name is exactly `Bash`. Map `bash` or `shell` to `Bash` with a `command` argument, or define explicit rules for those names. Otherwise they follow the unknown-tool path.
+- **Optional metadata** can leave your machine. The wrapper forwards top-level `cwd`, `model`, `turn_id`, `tool_use_id` and `transcript_path`. The hosted route accepts and ignores these fields. It evaluates `tool_name` and `input` for the authenticated installation. Omit session IDs from direct calls.
+
+For the JSON formats, manual installation, direct HTTPS calls and how to handle `allow`, `deny` and `ask`, see the [v1 hook wire contract](https://github.com/DollhouseMCP/mcp-server/blob/main/docs/reference/hook-wire-contract.md).
 
 ## Commands and options
 
@@ -143,7 +149,7 @@ Choose `zulip`, `agent`, or `webhook` to limit the source. Use `generic` for all
 
 - **Device approval** uses HTTPS with certificate verification. Setup rejects plaintext HTTP and any verification or installation URL from a different origin.
 - **Hook tokens** stay out of command arguments and shell history. Device setup receives them directly. Manual installation reads the token at the hidden prompt. `status` never prints tokens.
-- **Private profiles** contain tokens. Keep files such as `~/.dollhouse/run/hook-config-claude-code.json` private. To change the directory for `hook-config-<host>.json`, set `DOLLHOUSE_RUN_DIR` for both the CLI and your coding tools. On Unix, setup creates the run directory with mode `0700` and profiles with `0600`. Existing run directories must belong to you and disallow writes by group and others.
+- **Private profiles** contain tokens. To change the directory for `hook-config-<host>.json`, set `DOLLHOUSE_RUN_DIR` for both the CLI and your coding tools. On Unix, setup uses `0700` when creating `~/.dollhouse/run/`. An existing `0755` directory is acceptable if you own it and neither group nor others can write to it. Profile files must belong to you and have mode `0600`. The reader checks ownership and opens profiles without following symlinks.
 - **Hosted checks** can send shell commands, file paths and tool arguments to Gatekeeper. The wrapper removes fields such as `Write.content`, `Edit.old_string` and `Edit.new_string` before sending the request.
 
 ## Troubleshooting
