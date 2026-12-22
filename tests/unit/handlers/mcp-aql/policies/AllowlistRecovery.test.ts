@@ -55,7 +55,7 @@ describe('External allowlist recovery (#3527)', () => {
       expect(generatePrescriptiveDigest([source({ allowPatterns: registered })])).toBe(unrestricted);
       const restricted = generatePrescriptiveDigest([source({ allowPatterns: other })]);
       expect(restricted).not.toContain('include_instructions');
-      expect(restricted).toContain(mode === 'single' ? 'no allowlist exemption' : 'On mcp_aql_read');
+      expect(restricted).toContain(mode === 'single' ? 'On mcp_aql send' : 'On mcp_aql_read');
       expect(generatePrescriptiveDigest([source({ allowPatterns: [...registered, ...other], denyPatterns: registered })])).toBe(restricted);
     }));
 
@@ -74,20 +74,31 @@ describe('External allowlist recovery (#3527)', () => {
       expect(spans.map(span => load(span.text, { schema: JSON_SCHEMA }))).toEqual([
         summary, { operation: 'deactivate_element', params: { element_type: type, element_name: name } },
       ]);
-      if (mode === 'single') {
-        expect(digest).toContain('mcp_aql');
-        expect(digest).toContain('get_active_elements');
-        expect(digest).toContain('deactivate_element');
-        expect(digest).not.toContain('mcp_aql_read');
-        expect(digest).toContain('no allowlist exemption');
-        return;
-      }
-      expect(digest).toContain('mcp_aql_read');
-      expect(await decision(read, { ...summary, params: { include_instructions: true } })).toBe('deny');
+      const tool = mode === 'single' ? 'mcp__dollhousemcp__mcp_aql' : read;
+      expect(digest).toContain(mode === 'single' ? 'On mcp_aql send' : 'On mcp_aql_read send');
+      expect(await decision(tool, { ...summary, params: { include_instructions: true } })).toBe('deny');
       for (const span of spans) {
         const input = load(span.text, { schema: JSON_SCHEMA }) as Record<string, unknown>;
-        expect(isAllowlistRecovery(read, input, [source()])).toBe(true);
-        expect(await decision(read, input)).toBe('allow');
+        expect(isAllowlistRecovery(tool, input, [source()])).toBe(true);
+        expect(await decision(tool, input)).toBe('allow');
+      }
+    }));
+
+  it('preflights Single recovery without exempting peers, batches or other servers', () =>
+    withEndpointMode('single', async () => {
+      const tool = 'mcp__dollhousemcp__mcp_aql';
+      const skill = { ...source({ denyPatterns: [read] }), type: 'skill' };
+      const self = { ...remove, element_type: 'skill' };
+      expect(() => assertActivationRecovery(skill.type, skill.metadata)).not.toThrow();
+      expect(() => assertActivationRecovery(skill.type, source({ denyPatterns: [tool] }).metadata)).toThrow('deactivate_element');
+      expect(await decision(tool, summary, [skill])).toBe('allow');
+      expect(await decision(tool, self, [skill])).toBe('allow');
+      expect(await decision(tool, self, [{ ...source({ confirmPatterns: [tool] }), type: 'skill' }])).toBe('ask');
+      for (const input of [remove, activate, { ...self, operations: [activate] }, { ...summary, params: { include_instructions: true } }]) {
+        expect(await decision(tool, input, [skill])).toBe('deny');
+      }
+      for (const wrong of [read, 'mcp__other__mcp_aql', 'mcp_aql']) {
+        expect(await decision(wrong, self, [skill])).toBe('deny');
       }
     }));
 

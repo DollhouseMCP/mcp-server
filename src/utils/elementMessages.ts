@@ -19,7 +19,7 @@
  * - Better i18n support if needed later
  */
 
-import { getMcpAqlEndpointMode } from '../config/env.js';
+import { getMcpAqlReadTool } from '../config/env.js';
 import { ElementType } from '../portfolio/types.js';
 import { formatOperationCall } from './operationCall.js';
 
@@ -54,10 +54,7 @@ export const ElementMessages = {
   allowlistRecovery(): string {
     const summary = formatOperationCall('get_active_elements');
     const removal = formatOperationCall('deactivate_element', { element_type: '<type>', element_name: '<name>' });
-    if (getMcpAqlEndpointMode() === 'single') {
-      return `On mcp_aql these requests have no allowlist exemption: ${summary} and ${removal}.`;
-    }
-    return `On mcp_aql_read send ${summary}. If authorized, separately send ${removal}.`;
+    return `On ${getMcpAqlReadTool()} send ${summary}. If authorized, separately send ${removal}.`;
   },
 
   /**

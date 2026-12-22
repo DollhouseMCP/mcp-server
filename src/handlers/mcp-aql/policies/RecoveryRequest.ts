@@ -1,3 +1,4 @@
+import { getMcpAqlReadTool } from '../../../config/env.js';
 import { normalizeMcpToolName } from '../../../security/IntegrationRequestEnvelope.js';
 import { ElementType, normalizeMCPAQLElementType } from '../types.js';
 import type { ElementGatekeeperPolicy } from '../GatekeeperTypes.js';
@@ -24,7 +25,7 @@ export function isSingleOperation(input: Record<string, unknown>): boolean {
 
 /** Only the summary is essential. Instruction reads stay subject to #3479. */
 export function isActiveSummary(endpoint: string, input: Record<string, unknown>): boolean {
-  if (endpoint !== 'mcp_aql_read' || input.operation !== 'get_active_elements' || !isSingleOperation(input)) return false;
+  if (endpoint !== getMcpAqlReadTool() || input.operation !== 'get_active_elements' || !isSingleOperation(input)) return false;
   const params = input.params ?? {};
   if (!hasOnlyKeys(params, ['element_type', 'include_instructions'])) return false;
   if (Object.hasOwn(params, 'include_instructions') && params.include_instructions !== false) return false;
@@ -75,7 +76,7 @@ function isActiveRestrictor(input: Record<string, unknown>, elements: ActiveElem
  */
 export function isAllowlistRecovery(tool: string, input: Record<string, unknown>, elements: ActiveElement[]): boolean {
   const endpoint = normalizeMcpToolName(tool);
-  if (!tool.startsWith('mcp__') || endpoint !== 'mcp_aql_read' || !isSingleOperation(input)) return false;
+  if (!tool.startsWith('mcp__') || endpoint !== getMcpAqlReadTool() || !isSingleOperation(input)) return false;
   switch (input.operation) {
     case 'get_active_elements': return isActiveSummary(endpoint, input);
     case 'get_permission_authority':

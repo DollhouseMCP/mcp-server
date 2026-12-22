@@ -473,15 +473,15 @@ For Bash rules, `*` and `?` can span literal line breaks inside simple single- o
 
 ### 6.6 Gatekeeper-Essential Operations
 
-The `permission_prompt` handler exempts `confirm_operation`, `verify_challenge`, `permission_prompt`, `introspect`, `approve_cli_permission`, and read-only state operations from element deny patterns. It also exempts a single `{ operation: "get_active_elements" }` summary request on the configured server’s `mcp_aql_read` tool. Requests with `include_instructions: true` remain subject to CLI restrictions. Gatekeeper applies element type restrictions to expanded members and unfiltered instruction reads.
+The `permission_prompt` handler exempts `confirm_operation`, `verify_challenge`, `permission_prompt`, `introspect`, `approve_cli_permission`, and read-only state operations from element deny patterns. It also exempts a single `{ operation: "get_active_elements" }` summary request on the configured server’s `mcp_aql_read` tool in CRUDE mode or `mcp_aql` in Single mode. Requests with `include_instructions: true` remain subject to CLI restrictions. Gatekeeper applies element type restrictions to expanded members and unfiltered instruction reads.
 
-If an external allowlist omits the configured Dollhouse server’s `mcp_aql_read` tool, the permission hook permits these separate recovery requests through the allowlist check for the current session:
+If an external allowlist omits the configured Dollhouse server’s active read endpoint, the permission hook permits these separate recovery requests through the allowlist check for the current session:
 
 - `{ operation: "get_active_elements" }` lists active names and types without instructions.
 - `{ operation: "get_effective_cli_policies" }` and `{ operation: "get_permission_authority" }` help diagnose the restriction. Send each without parameters.
 - If authorized, send `{ operation: "deactivate_element", params: { element_type: "ensemble", element_name: "coordinator" } }` with the exact type and name of the active allowlist contributor or its owning ensemble. Explicit external denies, confirmations and server authorization still apply to removal.
 
-This allowlist exception does not extend to the single `mcp_aql` tool, other servers, batches, instruction reads, details or activation. Activation checks recovery before publishing the policy.
+This allowlist exception does not extend to inactive endpoints, other servers, batches, instruction reads, details or activation. Activation checks recovery before publishing the policy.
 
 An active ensemble can continue supplying a member's policy after you deactivate that member. In that case, deactivate the owning ensemble. Gatekeeper checks the member's name and type against the current session's policy contributors.
 

@@ -1,3 +1,4 @@
+import { ActivationRecoveryError } from '../handlers/mcp-aql/policies/ActivationRecovery.js';
 import { hasExplicitWebPortfolio } from '../config/standaloneWebPaths.js';
 import { getProcessRunMode } from '../config/transport.js';
 import { withMemoryManager, type ElementManagerLookup } from '../elements/ElementManagerLookup.js';
@@ -1140,6 +1141,7 @@ export class DollhouseContainer {
           if (operation) {
             try { operation.assertCurrent(); } catch { throw cause; }
           }
+          if (cause instanceof ActivationRecoveryError) logger.warn(`[Container] Skipped restore. ${cause.message}`);
           // A restore/persistence exception is not proof of authoritative absence.
           // Do not request another stale-record removal after a failed callback.
           this.resolve<ActivationMetricsTracker>('ActivationMetricsTracker').retain(

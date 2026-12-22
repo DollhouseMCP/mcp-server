@@ -140,7 +140,7 @@ Keep the allowlist and add only the tool names you need: the specific endpoint n
 
 If an allowlist blocks the calls you need in order to remove it, the server has a narrow exception, described under [scoped recovery](../security/architecture.md#66-gatekeeper-essential-operations). In CRUDE mode, send these as separate requests to the `mcp_aql_read` tool of the Dollhouse server: `get_active_elements`; optionally `get_permission_authority` and `get_effective_cli_policies`, which take no parameters; then `deactivate_element` for the element that supplies the allowlist, or for the ensemble that owns it. Name the element by its exact name and its singular type, such as `persona` or `ensemble`. Instruction reads, batches and extra arguments get no exception.
 
-Single mode has no allowlist exception. You can send the same requests to `mcp_aql` if your allowlist permits that tool. If it does not, an operator has to change the restricting rules so that an authorized request can get through.
+In Single mode, use `mcp_aql` for the same separate requests. In either mode, an explicit endpoint deny can prevent recovery. Activation and restore check both the summary and self-deactivation before publishing the policy.
 
 ### 4. Review agents and elements
 

@@ -14,6 +14,8 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
+import { env as serverEnv } from '../../../src/config/env.js';
+import { UnifiedEndpoint } from '../../../src/handlers/mcp-aql/UnifiedEndpoint.js';
 import { DollhouseMCPServer } from '../../../src/index.js';
 import { DollhouseContainer } from '../../../src/di/Container.js';
 import { MCPAQLHandler } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
@@ -78,6 +80,53 @@ describe('Ensemble Activation Registration (Issue #1769)', () => {
       if ('results' in result || !result.success) throw new Error(JSON.stringify(result));
       return (result.data as { evaluation: { finalBehavior: string } }).evaluation.finalBehavior;
     }
+
+    describe('Single recovery', () => {
+      const single = 'mcp__dollhousemcp__mcp_aql';
+      beforeEach(() => { jest.replaceProperty(serverEnv, 'MCP_AQL_ENDPOINT_MODE', 'single'); });
+
+      it.each([false, true])('preflights the owning ensemble with member policy = %s', async memberOnly => {
+        await createTeam({ memberOnly, denyPatterns: [single] });
+        const unified = new UnifiedEndpoint(mcpAqlHandler);
+        const activation = await unified.handle({ operation: 'activate_element', params: target });
+        expect(activation).toMatchObject({ success: false, error: expect.stringContaining('deactivate_element') });
+        const manager = container.resolve<EnsembleManager>('EnsembleManager');
+        const lookup = container.resolve<ElementManagerLookup>('ElementManagerLookup');
+        await expect(manager.restoreEnsemble(target.element_name, lookup)).rejects.toThrow('deactivate_element');
+        expect(manager.isActivationKeyActive(target.element_name)).toBe(false);
+        expect(container.resolve<SkillManager>('SkillManager').isActivationKeyActive(member.element_name)).toBe(false);
+      });
+
+      it.each([false, true])('checks standalone activation and persisted session recovery with deny = %s', async deny => {
+        await createTeam({ memberOnly: true, denyPatterns: [deny ? single : single + '_read'] });
+        const unified = new UnifiedEndpoint(mcpAqlHandler);
+        const activate = await unified.handle({ operation: 'activate_element', params: member });
+        expect(activate).toMatchObject({ success: !deny });
+        if (!deny) await unified.handle({ operation: 'deactivate_element', params: member });
+        const skills = container.resolve<SkillManager>('SkillManager');
+        expect(skills.isActivationKeyActive(member.element_name)).toBe(false);
+        const store = container.resolve<IActivationStateStore>('ActivationStore');
+        jest.spyOn(store, 'getActivations').mockImplementation(type => type === 'skill'
+          ? [{ name: member.element_name, activatedAt: new Date().toISOString() }] : []);
+        await container['restoreActivations'](store);
+        expect(skills.isActivationKeyActive(member.element_name)).toBe(!deny);
+      });
+
+      it('recovers a restored ensemble through separate summary and owner removal calls', async () => {
+        await createTeam({ memberOnly: true });
+        const manager = container.resolve<EnsembleManager>('EnsembleManager');
+        const lookup = container.resolve<ElementManagerLookup>('ElementManagerLookup');
+        await expect(manager.restoreEnsemble(target.element_name, lookup)).resolves.toMatchObject({ success: true });
+        const unified = new UnifiedEndpoint(mcpAqlHandler);
+        const summary = { operation: 'get_active_elements' };
+        expect(await preview(single, summary)).toBe('allow');
+        expect(await preview(single, deactivation)).toBe('allow');
+        expect(await preview(single, { operation: 'delete_element', params: target })).toBe('deny');
+        expect(JSON.stringify(await unified.handle(summary))).toContain(target.element_name);
+        expect(await unified.handle(deactivation)).toMatchObject({ success: true });
+        expect(manager.isActivationKeyActive(target.element_name)).toBe(false);
+      });
+    });
 
     it('previews the real policy before and after activation and recovers through dispatch', async () => {
       await createTeam();

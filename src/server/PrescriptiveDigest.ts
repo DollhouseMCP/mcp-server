@@ -1,4 +1,4 @@
-import { getMcpAqlEndpointMode } from '../config/env.js';
+import { getMcpAqlReadTool } from '../config/env.js';
 import { getDollhouseMcpServerNames } from '../config/mcpServerNames.js';
 import type { ElementMetadataWithPolicy } from '../handlers/mcp-aql/policies/ElementPolicies.js';
 import { evaluateCliToolPolicy } from '../handlers/mcp-aql/policies/ToolClassification.js';
@@ -24,7 +24,7 @@ function recoveryHint(elements: ActiveElementSummary[]): string {
     return gatekeeper?.externalRestrictions ? [{ type, name, metadata: { name, gatekeeper } }] : [];
   });
   if (policies.length) {
-    const tool = getMcpAqlEndpointMode() === 'single' ? 'mcp_aql' : 'mcp_aql_read';
+    const tool = getMcpAqlReadTool();
     const input = { operation: 'get_active_elements', params: { include_instructions: true } };
     // The server cannot tell which host alias was used. Only recommend the
     // instruction read when the CLI policy permits it across known aliases.

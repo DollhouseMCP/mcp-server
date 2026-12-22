@@ -179,7 +179,7 @@ On stdio, sending the approval opens a native dialog where the operator decides,
 
 ### If an allowlist blocks Dollhouse calls
 
-An active element can supply an allowlist of tool names. If it leaves out the Dollhouse tool you need, the call can be refused, including the call that would remove the restriction. The server makes a narrow exception for recovery on the `mcp_aql_read` tool of the Dollhouse server. Send these as separate requests: `get_active_elements` for the active summary, then, if the user authorizes it, `deactivate_element` for the element that supplies the allowlist or the ensemble that owns it. Give the exact name and the singular `element_type`, such as `persona` or `ensemble`. Single mode has no allowlist exception. There, send the same requests to `mcp_aql` only if the allowlist permits that tool. See [scoped recovery](../security/architecture.md#66-gatekeeper-essential-operations) for the full rules.
+An active element can supply an allowlist of tool names. If it leaves out the Dollhouse tool you need, the call can be refused, including the call that would remove the restriction. The server makes a narrow exception for recovery on the Dollhouse server’s `mcp_aql_read` tool in CRUDE mode or `mcp_aql` in Single mode. Send these as separate requests: `get_active_elements` for the active summary, then, if the user authorizes it, `deactivate_element` for the element that supplies the allowlist or the ensemble that owns it. Give the exact name and the singular `element_type`, such as `persona` or `ensemble`. See [scoped recovery](../security/architecture.md#66-gatekeeper-essential-operations) for the full rules.
 
 Do not try to bypass the Gatekeeper. It is a security feature that protects the user's portfolio.
 

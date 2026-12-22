@@ -11,8 +11,6 @@ import { OperationRegistry } from '../../src/handlers/mcp-aql/OperationRegistry.
 import { integrationRegistry, checkSchemaExample, checkRequestLiterals, checkSeed, checkSource, findRequestSpans, REMOVED, type Violation } from './operation-hints.checks.js';
 
 const EXEMPTIONS = [
-  { file: 'utils/elementMessages.ts', rule: 'endpoint-specific calls', match: 'On mcp_aql_read send ',
-    reason: 'Only the CRUDE recovery branch renders these requests. The allowlist exemption requires this endpoint.' },
   { file: 'server/tools/MCPAQLTools.ts', rule: 'imperative commands', match: 'calling execute_agent',
     reason: 'Factual: "(calling execute_agent twice creates two separate executions)" states a consequence; it is not an instruction.' },
   { file: 'web-console/middleware/ConsoleCookies.ts', rule: 'imperative commands with common verbs', match: 'use clear',

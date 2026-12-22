@@ -1,9 +1,10 @@
+import { getMcpAqlReadTool } from '../../../config/env.js';
 import { getDollhouseMcpServerNames } from '../../../config/mcpServerNames.js';
 import type { IElementMetadata } from '../../../types/elements/IElement.js';
 import { matchesPattern } from '../../../utils/patternMatcher.js';
 import type { ActiveElement } from './ElementPolicies.js';
 import { blocksDeactivation } from './RecoveryRequest.js';
-import { classifyTool, evaluateCliToolPolicy } from './ToolClassification.js';
+import { evaluateCliToolPolicy } from './ToolClassification.js';
 
 export class ActivationRecoveryError extends Error {
   override readonly name = 'ActivationRecoveryError';
@@ -76,9 +77,12 @@ export function assertSnapshotRecovery({ type, name }: Pick<ActiveElement, 'type
   if (!proposed.some(element => element.metadata.gatekeeper?.externalRestrictions)) return;
 
   const removal = { operation: 'deactivate_element', element_type: type, params: { element_name: name } };
+  const summary = { operation: 'get_active_elements' };
+  const endpoint = getMcpAqlReadTool();
   for (const server of getDollhouseMcpServerNames()) {
-    const tool = `mcp__${server}__mcp_aql_read`;
-    if (!classifyTool(tool, { operation: 'get_active_elements' }).gatekeeperEssential) reject('get_active_elements');
-    if (evaluateCliToolPolicy(tool, removal, proposed).behavior === 'deny') reject(removal.operation);
+    const tool = `mcp__${server}__${endpoint}`;
+    for (const request of [removal, summary]) {
+      if (evaluateCliToolPolicy(tool, request, proposed).behavior === 'deny') reject(request.operation);
+    }
   }
 }

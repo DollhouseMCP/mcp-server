@@ -1010,6 +1010,10 @@ export function getMcpAqlEndpointMode(): 'crude' | 'single' {
   return env.MCP_AQL_ENDPOINT_MODE;
 }
 
+export function getMcpAqlReadTool(): 'mcp_aql' | 'mcp_aql_read' {
+  return getMcpAqlEndpointMode() === 'single' ? 'mcp_aql' : 'mcp_aql_read';
+}
+
 export const REMOVED_INTERFACE_MODE_WARNING = 'MCP_INTERFACE_MODE has been removed and is ignored; MCP-AQL is the only interface. Remove MCP_INTERFACE_MODE from your environment.';
 
 export const REMOVED_AQL_MODE_WARNING = 'MCP_AQL_MODE has been removed and is ignored. Set MCP_AQL_ENDPOINT_MODE to crude or single instead.';
