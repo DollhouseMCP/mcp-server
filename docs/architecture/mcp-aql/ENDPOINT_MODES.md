@@ -78,7 +78,7 @@ MCP_AQL_ENDPOINT_MODE=crude
 MCP_AQL_ENDPOINT_MODE=single
 ```
 
-`MCP_INTERFACE_MODE` has been removed. The server ignores it and logs a warning at startup.
+`MCP_INTERFACE_MODE` has been removed. Explicit `MCP_INTERFACE_MODE=discrete` or `MCP_AQL_MODE=discrete` stops startup. Migrate tool permissions before removing the setting. Other values produce a warning.
 
 ---
 

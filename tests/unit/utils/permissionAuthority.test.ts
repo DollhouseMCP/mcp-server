@@ -13,6 +13,7 @@ import {
 
 describe('permissionAuthority', () => {
   const settings = env as unknown as Record<string, unknown>;
+  const previousMode = env.MCP_AQL_ENDPOINT_MODE;
   const previousServerName = settings.DOLLHOUSE_MCP_SERVER_NAME;
   const forced = ['mcp__dollhousemcp__mcp_aql_execute*', 'mcp__DollhouseMCP__mcp_aql_execute*'];
   const now = new Date('2026-04-17T14:00:00.000Z');
@@ -32,6 +33,7 @@ describe('permissionAuthority', () => {
   });
 
   afterEach(async () => {
+    env.MCP_AQL_ENDPOINT_MODE = previousMode;
     settings.DOLLHOUSE_MCP_SERVER_NAME = previousServerName;
     await rm(tempHome, { recursive: true, force: true });
   });
@@ -93,6 +95,38 @@ describe('permissionAuthority', () => {
       allow: [], ask: ['Double', ...forced], deny: ['Triple', configured],
     });
     expect(written._dollhousePermissionAuthority.added).toEqual(written.permissions);
+  });
+
+  it('asks on the shared Single endpoint and preserves stricter denies', async () => {
+    env.MCP_AQL_ENDPOINT_MODE = 'single';
+    settings.DOLLHOUSE_MCP_SERVER_NAME = 'PersonalTools';
+    const aliases = ['mcp__dollhousemcp__mcp_aql', 'mcp__DollhouseMCP__mcp_aql'];
+    const custom = 'mcp__PersonalTools__mcp_aql';
+    await writeFile(settingsPath, JSON.stringify({ permissions: { allow: aliases } }));
+    const written = await sync({ combinedAllowPatterns: [...aliases, custom], combinedDenyPatterns: [custom] });
+    expect(written.permissions).toEqual({ allow: [], ask: aliases, deny: [custom] });
+    expect((await sync()).permissions.ask).toEqual([...aliases, custom]);
+  });
+
+  it('suppresses managed wildcard allows that cover the shared Single endpoint', async () => {
+    env.MCP_AQL_ENDPOINT_MODE = 'single';
+    const shared = 'mcp__dollhousemcp__mcp_aql';
+    const written = await sync({ combinedAllowPatterns: [`${shared}*`, `${shared}_read*`] });
+    expect(written.permissions.ask).toContain(shared);
+    expect(written.permissions.allow).toEqual([`${shared}_read*`]);
+  });
+
+  it('removes a wildcard written by an earlier v2 export on the next sync', async () => {
+    env.MCP_AQL_ENDPOINT_MODE = 'crude';
+    const wildcard = 'mcp__dollhousemcp__mcp_aql*';
+    const previous = await sync();
+    previous.permissions.allow.push(wildcard);
+    previous._dollhousePermissionAuthority.added.allow.push(wildcard);
+    await writeFile(settingsPath, JSON.stringify(previous));
+
+    const updated = await sync({ combinedAllowPatterns: [wildcard] });
+    expect(updated.permissions).toEqual({ allow: [], ask: forced, deny: [] });
+    expect(updated._dollhousePermissionAuthority.added.allow).toEqual([]);
   });
 
   it('asks for all server aliases even when the snapshot allows them', async () => {

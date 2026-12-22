@@ -1014,9 +1014,15 @@ export const REMOVED_INTERFACE_MODE_WARNING = 'MCP_INTERFACE_MODE has been remov
 
 export const REMOVED_AQL_MODE_WARNING = 'MCP_AQL_MODE has been removed and is ignored. Set MCP_AQL_ENDPOINT_MODE to crude or single instead.';
 
-export function getRemovedEnvironmentWarnings(
+/** Refuse a discrete configuration before any transport publishes shared tools. */
+export function checkInterfaceSettings(
   source: Readonly<Record<string, string | undefined>> = process.env,
 ): readonly string[] {
+  for (const key of ['MCP_INTERFACE_MODE', 'MCP_AQL_MODE']) {
+    if (source[key]?.trim().toLowerCase() === 'discrete') {
+      throw new Error(`${key}=discrete is no longer supported. Migrate tool permissions before removing this setting. See docs/guides/migration-from-legacy-tools.md`);
+    }
+  }
   const warnings: string[] = [];
   if (source.MCP_INTERFACE_MODE !== undefined) warnings.push(REMOVED_INTERFACE_MODE_WARNING);
   if (source.MCP_AQL_MODE !== undefined) warnings.push(REMOVED_AQL_MODE_WARNING);

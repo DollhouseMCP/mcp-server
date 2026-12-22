@@ -1,3 +1,4 @@
+import { getMcpAqlEndpointMode } from '../config/env.js';
 import { consoleRunDirectory } from '../config/standaloneWebPaths.js';
 import { getDollhouseMcpServerNames } from '../config/mcpServerNames.js';
 import { homedir } from 'node:os';
@@ -337,16 +338,23 @@ function difference(entries: string[], excluded: string[]): string[] {
   return entries.filter(entry => !skip.has(entry));
 }
 
-function conflictsWithRestriction(allow: string, restriction: string): boolean {
+function restrictionCoversAllow(allow: string, restriction: string): boolean {
   if (restriction.endsWith('*')) {
     return allow.startsWith(restriction.slice(0, -1));
   }
   return allow === restriction || (!restriction.includes(':') && allow.startsWith(`${restriction}:`));
 }
 
+function conflictsWithRestriction(allow: string, restriction: string): boolean {
+  return restrictionCoversAllow(allow, restriction)
+    || (allow.endsWith('*') && restriction.startsWith(allow.slice(0, -1)));
+}
+
 function managedRules(policies: AuthorityPolicySnapshot): Rules {
   const deny = readPatterns(policies.combinedDenyPatterns);
-  const required = getDollhouseMcpServerNames().map(name => `mcp__${name}__mcp_aql_execute*`);
+  // Host rules match physical tools. In Single mode every operation shares the execution tool.
+  const executionTool = getMcpAqlEndpointMode() === 'single' ? 'mcp_aql' : 'mcp_aql_execute*';
+  const required = getDollhouseMcpServerNames().map(name => `mcp__${name}__${executionTool}`);
   const candidates = [...readPatterns(policies.combinedConfirmPatterns), ...required];
   const ask = difference([...new Set(candidates)], deny);
   const allow = difference(readPatterns(policies.combinedAllowPatterns), [...deny, ...ask]);
@@ -381,7 +389,9 @@ function validateOwnership({ baseline, added, hiddenAllows }: AuthorityV2, origi
     || difference(original.deny, baseline.deny).length > 0;
   const invalidHidden = hiddenAllows.some(rule => !baseline.allow.includes(rule) || !restrictions.includes(rule))
     || [...added.ask, ...added.deny].some(rule => baseline.allow.includes(rule) && !hiddenAllows.includes(rule));
-  const conflictingAllow = added.allow.some(allow => restrictions.some(rule => conflictsWithRestriction(allow, rule)));
+  // Earlier v2 exports could include a broader wildcard allow. Accept it on recovery
+  // so sync or exit can remove the managed rule. New exports check both directions.
+  const conflictingAllow = added.allow.some(allow => restrictions.some(rule => restrictionCoversAllow(allow, rule)));
   if (new Set(owned).size !== owned.length || overlap || missingOriginal || invalidHidden || conflictingAllow) {
     throw new Error('Contradictory permission authority ownership.');
   }

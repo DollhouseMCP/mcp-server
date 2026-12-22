@@ -5,7 +5,7 @@
 
 This page covers two removals.
 
-Discrete mode, which exposed one tool per operation, has been removed. You selected it with `MCP_INTERFACE_MODE=discrete`. The server now ignores that setting, logs a warning at startup, and serves MCP-AQL. In MCP-AQL you send `{ operation, params }` to an endpoint tool. In CRUDE mode, the default, there are five endpoint tools named for create, read, update, delete and execute. In single mode there is one tool, `mcp_aql`. You choose between the two with `MCP_AQL_ENDPOINT_MODE`.
+Discrete mode, which exposed one tool per operation, has been removed. You selected it with `MCP_INTERFACE_MODE=discrete`. The server refuses to start with that setting because old tool permissions may stop matching. In MCP-AQL you send `{ operation, params }` to an endpoint tool. In CRUDE mode, the default, there are five endpoint tools named for create, read, update, delete and execute. In single mode there is one tool, `mcp_aql`. You choose between the two with `MCP_AQL_ENDPOINT_MODE`.
 
 The legacy configuration tools, such as `set_user_identity` and `configure_indicator`, were replaced by the `dollhouse_config` operation (or `portfolio_config` for collection submission). They are covered in [Legacy configuration tools](#legacy-configuration-tools).
 
@@ -26,9 +26,9 @@ The steps below cover each case. Step 3 is the one that can leave you less prote
 
 ### 1. Remove the discrete mode setting
 
-Delete `MCP_INTERFACE_MODE=discrete` from your client configuration.
+Review and migrate permissions in step 3 before removing `MCP_INTERFACE_MODE=discrete` or `MCP_AQL_MODE=discrete` from your client configuration.
 
-To choose between five endpoint tools and one, set `MCP_AQL_ENDPOINT_MODE` to `crude` (the default) or `single`. If you set `MCP_AQL_MODE`, replace it with `MCP_AQL_ENDPOINT_MODE`. The server ignores `MCP_AQL_MODE` and warns at startup.
+To choose between five endpoint tools and one, set `MCP_AQL_ENDPOINT_MODE` to `crude` (the default) or `single`. If you set `MCP_AQL_MODE`, replace it with `MCP_AQL_ENDPOINT_MODE`. Other values of the retired settings produce a startup warning.
 
 ### 2. Update requests that use removed tool names
 
@@ -88,7 +88,25 @@ Three terms matter here. The **Gatekeeper** is the part of the server that check
 3. To block one operation outright, list its name in `gatekeeper.deny`, for example `gatekeeper: { deny: ["delete_element"] }`. Do not rely on `gatekeeper.confirm` as a human approval.
 4. Test the result in the endpoint mode you use. Send one request you expect to be allowed and one you expect to be refused.
 
-The sections below explain why.
+#### Worked example for a listing-only client
+
+Suppose the client allowed `list_elements` and denied `activate_element`, `dollhouse_config` and `delete_element`. Keep a default-deny client rule. Permit only a single request with `operation: "list_elements"` and the expected element type. Reject batches, alternate envelopes and extra fields. Match the exact server name and tool in the client hook.
+
+| Mode | Only eligible tool | Calls to refuse |
+| --- | --- | --- |
+| CRUDE | `mcp__dollhousemcp__mcp_aql_read` | Activation and configuration writes on this tool, plus the entire delete endpoint |
+| Single | `mcp__dollhousemcp__mcp_aql` | Activation, configuration writes and deletion on the same tool |
+
+If the client can only match tool names, keep its prompt or refusal in place. A whole-tool allow would grant more access. As a second check, put this policy on the active guard element with Gatekeeper and element policies enabled.
+
+```yaml
+gatekeeper:
+  deny: [activate_element, dollhouse_config, delete_element]
+```
+
+An operation deny covers every action, including configuration reads. To allow only `get`, use a trusted input-aware hook that checks `params.action` and rejects all other actions before relaxing that deny. A Gatekeeper `allow` entry does not restrict other operations. Verify listing succeeds and activation, `dollhouse_config` with `action: "set"`, and deletion fail in a disposable portfolio.
+
+The server rejects recognizable removed tool names in element external restrictions at activation and restore. Review wildcard patterns, custom aliases and client settings separately. The server cannot inspect every host rule.
 
 #### What stops matching
 

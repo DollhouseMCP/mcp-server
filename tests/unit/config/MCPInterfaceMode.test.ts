@@ -1,12 +1,11 @@
 /**
  * Tests for the removed MCP_INTERFACE_MODE setting and the MCP-AQL endpoint mode.
  *
- * MCP_INTERFACE_MODE has been removed: it is ignored by parsing and reported as a
- * startup warning. MCP_AQL_ENDPOINT_MODE selects 5 CRUDE tools or 1 unified tool.
+ * Explicit discrete mode stops startup. Other removed settings produce warnings. MCP_AQL_ENDPOINT_MODE selects 5 CRUDE tools or 1 unified tool.
  */
 
 import { OperationRegistry } from '../../../src/handlers/mcp-aql/OperationRegistry.js';
-import { getRemovedEnvironmentWarnings, REMOVED_AQL_MODE_WARNING, REMOVED_INTERFACE_MODE_WARNING } from '../../../src/config/env.js';
+import { checkInterfaceSettings, REMOVED_AQL_MODE_WARNING, REMOVED_INTERFACE_MODE_WARNING } from '../../../src/config/env.js';
 import { describe, it, expect, afterEach, jest } from '@jest/globals';
 
 describe('Removed MCP_INTERFACE_MODE setting', () => {
@@ -18,12 +17,17 @@ describe('Removed MCP_INTERFACE_MODE setting', () => {
   });
 
   it('reports nothing when the setting is absent', () => {
-    expect(getRemovedEnvironmentWarnings({})).toEqual([]);
-    expect(getRemovedEnvironmentWarnings({ MCP_INTERFACE_MODE: undefined })).toEqual([]);
+    expect(checkInterfaceSettings({})).toEqual([]);
+    expect(checkInterfaceSettings({ MCP_INTERFACE_MODE: undefined })).toEqual([]);
   });
 
-  it.each(['discrete', 'mcpaql', '', 'x; rm -rf'])('warns once for value %j without echoing it', value => {
-    const warnings = getRemovedEnvironmentWarnings({ MCP_INTERFACE_MODE: value });
+  it.each(['MCP_INTERFACE_MODE', 'MCP_AQL_MODE'])('refuses explicit discrete mode via %s', key => {
+    expect(() => checkInterfaceSettings({ [key]: ' Discrete ' })).toThrow(`${key}=discrete`);
+    expect(() => checkInterfaceSettings({ [key]: 'discrete' })).toThrow('docs/guides/migration-from-legacy-tools.md');
+  });
+
+  it.each(['mcpaql', '', 'x; rm -rf'])('warns once for value %j without echoing it', value => {
+    const warnings = checkInterfaceSettings({ MCP_INTERFACE_MODE: value });
     expect(warnings).toEqual([REMOVED_INTERFACE_MODE_WARNING]);
     if (value !== '') {
       expect(warnings.join('\n')).not.toContain(value);
@@ -92,7 +96,7 @@ describe('MCP-AQL endpoint mode configuration', () => {
       const { env, getMcpAqlEndpointMode } = await import('../../../src/config/env.js');
       expect(Object.hasOwn(env, 'MCP_AQL_MODE')).toBe(false);
       expect(getMcpAqlEndpointMode()).toBe('crude');
-      expect(getRemovedEnvironmentWarnings({ MCP_AQL_MODE: value })).toEqual([REMOVED_AQL_MODE_WARNING]);
+      expect(checkInterfaceSettings({ MCP_AQL_MODE: value })).toEqual([REMOVED_AQL_MODE_WARNING]);
       expect(REMOVED_AQL_MODE_WARNING).toContain('Set MCP_AQL_ENDPOINT_MODE');
     });
 
@@ -102,7 +106,7 @@ describe('MCP-AQL endpoint mode configuration', () => {
       jest.resetModules();
       const { getMcpAqlEndpointMode } = await import('../../../src/config/env.js');
       expect(getMcpAqlEndpointMode()).toBe('single');
-      expect(getRemovedEnvironmentWarnings({ MCP_AQL_MODE: 'crude', MCP_INTERFACE_MODE: 'discrete' }))
+      expect(checkInterfaceSettings({ MCP_AQL_MODE: 'crude', MCP_INTERFACE_MODE: 'mcpaql' }))
         .toEqual([REMOVED_INTERFACE_MODE_WARNING, REMOVED_AQL_MODE_WARNING]);
     });
   });

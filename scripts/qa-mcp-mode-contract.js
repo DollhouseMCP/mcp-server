@@ -72,6 +72,17 @@ const REFUSED_CALLS = Object.freeze([
   Object.freeze({ label: 'removed integration_request tool', tool: 'integration_request', arguments: Object.freeze({ provider: 'qa', method: 'GET', path: '/' }) }),
 ]);
 
+// These configurations must exit before a client can list any tools.
+export const REFUSED_INTERFACE_SETTINGS = Object.freeze([
+  Object.freeze({ MCP_INTERFACE_MODE: 'discrete' }),
+  Object.freeze({ MCP_AQL_MODE: 'discrete' }),
+]);
+
+export function refusedBeforeStartup(code, stdout, stderr) {
+  return code === 1 && stdout === '' && stderr.includes('docs/guides/migration-from-legacy-tools.md')
+    && !stderr.includes('DOLLHOUSEMCP_READY') && !stderr.includes('Streamable HTTP server listening');
+}
+
 export const QA_MODE_CONTRACTS = Object.freeze([
   Object.freeze({
     id: 'mcpaql-crude',
@@ -121,9 +132,9 @@ export const QA_MODE_CONTRACTS = Object.freeze([
   }),
   Object.freeze({
     id: 'stale-interface-setting',
-    label: 'Removed interface settings are ignored',
+    label: 'Explicit MCP-AQL remains available',
     environment: Object.freeze({
-      MCP_INTERFACE_MODE: 'discrete',
+      MCP_INTERFACE_MODE: 'mcpaql',
       MCP_AQL_MODE: 'invalid',
       MCP_AQL_ENDPOINT_MODE: 'crude',
     }),

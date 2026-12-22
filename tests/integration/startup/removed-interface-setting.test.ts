@@ -2,7 +2,7 @@ import { describe, expect, it } from '@jest/globals';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { REMOVED_AQL_MODE_WARNING, REMOVED_INTERFACE_MODE_WARNING } from '../../../src/config/env.js';
-import { MCP_AQL_CRUDE_TOOLS, refusalMessagePattern } from '../../../scripts/qa-mcp-mode-contract.js';
+import { MCP_AQL_CRUDE_TOOLS, REFUSED_INTERFACE_SETTINGS, refusedBeforeStartup, refusalMessagePattern } from '../../../scripts/qa-mcp-mode-contract.js';
 import { startServer, type SpawnedServer } from './spawnedServer.js';
 
 function expectWarnings(server: SpawnedServer): void {
@@ -27,9 +27,22 @@ async function responseTo(server: SpawnedServer, id: number): Promise<Record<str
 }
 
 describe('removed interface settings', () => {
+  describe.each(['stdio', 'http'] as const)('%s startup', transport => {
+    it.each(REFUSED_INTERFACE_SETTINGS)('refuses %j before publishing tools', async setting => {
+      const server = await startServer(transport, { ...setting, MCP_AQL_ENDPOINT_MODE: 'single' });
+      try {
+        const [code] = await server.waitForExit(() => {}, 30_000);
+        expect(server.stderr()).toContain(`${Object.keys(setting)[0]}=discrete`);
+        expect(refusedBeforeStartup(code, server.stdout(), server.stderr())).toBe(true);
+      } finally {
+        await server.cleanup();
+      }
+    }, 45_000);
+  });
+
   it.each(SHAPES)('stdio %s server warns once per removed setting', async (shape, expected) => {
     const server = await startServer('stdio', {
-      MCP_INTERFACE_MODE: 'discrete', MCP_AQL_MODE: 'invalid', MCP_AQL_ENDPOINT_MODE: shape, DOLLHOUSE_WEB_CONSOLE: 'false',
+      MCP_INTERFACE_MODE: 'mcpaql', MCP_AQL_MODE: 'invalid', MCP_AQL_ENDPOINT_MODE: shape, DOLLHOUSE_WEB_CONSOLE: 'false',
     });
     try {
       await server.initialize();
@@ -50,7 +63,7 @@ describe('removed interface settings', () => {
   }, 75_000);
 
   it.each(SHAPES)('HTTP %s server warns once per removed setting', async (shape, expected) => {
-    const server = await startServer('http', { MCP_INTERFACE_MODE: 'discrete', MCP_AQL_MODE: 'invalid', MCP_AQL_ENDPOINT_MODE: shape });
+    const server = await startServer('http', { MCP_INTERFACE_MODE: 'mcpaql', MCP_AQL_MODE: 'invalid', MCP_AQL_ENDPOINT_MODE: shape });
     const clients: Client[] = [];
     try {
       await server.waitFor(() => server.output().includes('Streamable HTTP server listening'));

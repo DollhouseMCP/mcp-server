@@ -77,7 +77,7 @@ The tool interface is configurable via environment variable:
 | **CRUDE (default)** | `MCP_AQL_ENDPOINT_MODE=crude` | 5 CRUDE endpoints |
 | Single | `MCP_AQL_ENDPOINT_MODE=single` | 1 unified `mcp_aql` endpoint |
 
-Separately from v2.0, discrete mode has been removed. `MCP_INTERFACE_MODE` no longer does anything: the server ignores it and logs a warning at startup, so delete it from your configuration.
+Separately from v2.0, discrete mode has been removed. Explicit `MCP_INTERFACE_MODE=discrete` or `MCP_AQL_MODE=discrete` stops startup. Migrate tool permissions before removing the setting. Other values produce a warning.
 
 ### Upgrading from discrete mode
 

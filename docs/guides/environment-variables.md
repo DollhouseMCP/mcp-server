@@ -435,7 +435,7 @@ rules are emitted for both built-in spellings and the configured spelling as wri
 |----------|--------|---------|-------------|
 | `MCP_AQL_ENDPOINT_MODE` | `crude`, `single` | `crude` | MCP-AQL endpoint grouping |
 
-`MCP_INTERFACE_MODE` and `MCP_AQL_MODE` have been removed. The server ignores both and logs a warning at startup. Delete them and use `MCP_AQL_ENDPOINT_MODE`.
+`MCP_INTERFACE_MODE` and `MCP_AQL_MODE` have been removed. Explicit `MCP_INTERFACE_MODE=discrete` or `MCP_AQL_MODE=discrete` stops startup. Migrate tool permissions before removing the setting. Other values produce a warning. Delete them and use `MCP_AQL_ENDPOINT_MODE`.
 
 - **`crude`** (default): five endpoint tools named for create, read, update, delete and execute. The tool definitions take about 4,600 tokens.
 - **`single`**: one endpoint tool, `mcp_aql`. Its definition takes about 900 tokens, which suits constrained contexts.

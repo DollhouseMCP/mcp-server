@@ -5,6 +5,7 @@ import { MCPAQLHandler, type HandlerRegistry } from '../../../../src/handlers/mc
 import { Gatekeeper } from '../../../../src/handlers/mcp-aql/Gatekeeper.js';
 import { OperationRegistry } from '../../../../src/handlers/mcp-aql/OperationRegistry.js';
 import { PermissionLevel } from '../../../../src/handlers/mcp-aql/GatekeeperTypes.js';
+import { UnifiedEndpoint } from '../../../../src/handlers/mcp-aql/UnifiedEndpoint.js';
 import { env } from '../../../../src/config/env.js';
 
 const INFRA_OPERATIONS = ['verify_challenge', 'release_deadlock', 'abort_execution',
@@ -29,6 +30,34 @@ function fixture() {
 beforeEach(() => { jest.replaceProperty(env, 'DOLLHOUSE_GATEKEEPER_ENABLED', true); });
 
 describe('infrastructure-first operation enforcement', () => {
+  it.each(['crude', 'single'] as const)('enforces exact operation policies on %s dispatch', async mode => {
+    const f = fixture();
+    const unified = new UnifiedEndpoint(f.handler);
+    const dispatch = jest.spyOn(f.handler as unknown as { dispatch: typeof f.handler['dispatch'] }, 'dispatch')
+      .mockResolvedValue({});
+    const call = (operation: string) => {
+      const input = { operation, params: operation === 'dollhouse_config' ? { action: 'set' } : {} };
+      if (mode === 'single') return unified.handle(input);
+      return operation === 'delete_element' ? f.handler.handleDelete(input) : f.handler.handleRead(input);
+    };
+    const restricted = ['activate_element', 'dollhouse_config', 'delete_element'];
+    const guard = { type: 'skill', name: 'guard', metadata: { gatekeeper: { deny: restricted } } };
+    const reviewer = { type: 'persona', name: 'reviewer', metadata: { gatekeeper: { confirm: restricted } } };
+    for (const operation of restricted) {
+      f.collect.mockResolvedValue([reviewer]);
+      // Ordinary confirms are recorded and auto-confirmed by dispatch. Human prompts belong in the hook.
+      expect(await call(operation)).toMatchObject({ success: true });
+      expect(f.record).toHaveBeenLastCalledWith(expect.objectContaining({ confirmationPending: true }));
+      for (const elements of [[guard], [reviewer, guard]]) {
+        f.collect.mockResolvedValue(elements);
+        expect(await call('list_elements')).toMatchObject({ success: true });
+        dispatch.mockClear();
+        expect(await call(operation)).toMatchObject({ success: false, error: expect.stringContaining('guard') });
+        expect(dispatch).not.toHaveBeenCalled();
+      }
+    }
+  });
+
   it('keeps batch dispatch sequential across an unfinished operation', async () => {
     const { handler } = fixture();
     let release!: () => void;

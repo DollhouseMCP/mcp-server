@@ -1,3 +1,4 @@
+import { REMOVED_DISCRETE_TOOLS } from '../../../../../scripts/qa-mcp-mode-contract.js';
 import { getDollhouseMcpServerNames } from '../../../../../src/config/mcpServerNames.js';
 import { JSON_SCHEMA, load } from 'js-yaml';
 import { env } from '../../../../../src/config/env.js';
@@ -235,6 +236,32 @@ describe('External allowlist recovery (#3527)', () => {
   ])('does not exempt %j', async input => {
     expect(classifyTool(read, input).gatekeeperEssential).toBeUndefined();
     expect(await decision(read, input)).toBe('deny');
+  });
+
+  it.each(['allowPatterns', 'denyPatterns', 'confirmPatterns'] as const)('flags stale %s before publishing a policy', key => {
+    for (const tool of REMOVED_DISCRETE_TOOLS) {
+      const stale = source({ [key]: ['mcp__DollhouseMCP__' + tool] });
+      expect(() => assertSnapshotRecovery(source(), [source(), stale])).toThrow('migration-from-legacy-tools.md');
+    }
+    const wildcard = source({ [key]: ['mcp__*__delete_*'] });
+    expect(() => assertActivationRecovery(type, wildcard.metadata)).toThrow('migration-from-legacy-tools.md');
+    const valid = source({ [key]: ['mcp__other__delete_element', 'integration_request:write', 'search'] });
+    expect(() => assertActivationRecovery(type, valid.metadata)).not.toThrow();
+  });
+
+  it.each(['mcp_aql_read', 'mcp_aql_delete', 'mcp_aql'])('checks migrated deny and approval rules on %s', async endpoint => {
+    const tool = 'mcp__dollhousemcp__' + endpoint;
+    const deny = source({ allowPatterns: [], denyPatterns: [tool] });
+    const confirm = source({ allowPatterns: [], confirmPatterns: [tool] });
+    const allow = source({ allowPatterns: [tool] });
+    const inputs = endpoint === 'mcp_aql_delete' ? [] : [activate, { operation: 'dollhouse_config', params: { action: 'set' } }];
+    if (endpoint !== 'mcp_aql_read') inputs.push({ operation: 'delete_element', element_type: type, params: remove.params });
+    for (const input of inputs) {
+      expect(await decision(tool, input, [allow])).toBe('allow');
+      expect(await decision(tool, input, [deny])).toBe('deny');
+      expect(await decision(tool, input, [confirm])).toBe('ask');
+      expect(await decision(tool, input, [allow, confirm, deny])).toBe('deny');
+    }
   });
 
   it('checks recovery before activation without granting the READ transport', () => {

@@ -5,6 +5,8 @@ import { describe, expect, it, jest } from '@jest/globals';
 import {
   MCP_AQL_CRUDE_TOOLS,
   QA_MODE_CONTRACTS,
+  REFUSED_INTERFACE_SETTINGS,
+  refusedBeforeStartup,
   REMOVED_DISCRETE_TOOLS,
   buildQaChildEnvironment,
   createIsolatedQaEnvironment,
@@ -44,7 +46,7 @@ describe('MCP QA mode contract', () => {
     for (const contract of QA_MODE_CONTRACTS) {
       const environment: Record<string, string> = contract.environment;
       expect(environment.MCP_AQL_MODE).toBe(contract.id === 'stale-interface-setting' ? 'invalid' : undefined);
-      expect(environment.MCP_INTERFACE_MODE).toBe(contract.id === 'stale-interface-setting' ? 'discrete' : undefined);
+      expect(environment.MCP_INTERFACE_MODE).toBe(contract.id === 'stale-interface-setting' ? 'mcpaql' : undefined);
     }
   });
 
@@ -57,6 +59,16 @@ describe('MCP QA mode contract', () => {
       if (original === undefined) delete process.env[key];
       else process.env[key] = original;
     }
+  });
+
+  it('requires a migration diagnostic and refuses any sign of tool publication', () => {
+    expect(REFUSED_INTERFACE_SETTINGS).toEqual([{ MCP_INTERFACE_MODE: 'discrete' }, { MCP_AQL_MODE: 'discrete' }]);
+    const diagnostic = 'docs/guides/migration-from-legacy-tools.md';
+    expect(refusedBeforeStartup(1, '', diagnostic)).toBe(true);
+    expect(refusedBeforeStartup(0, '', diagnostic)).toBe(false);
+    expect(refusedBeforeStartup(1, '', 'unrelated error')).toBe(false);
+    expect(refusedBeforeStartup(1, '{}', diagnostic)).toBe(false);
+    expect(refusedBeforeStartup(1, '', 'DOLLHOUSEMCP_READY ' + diagnostic)).toBe(false);
   });
 
   it('only makes representative calls to required tools', () => {

@@ -773,7 +773,7 @@ MCP_AQL_ENDPOINT_MODE=single
 }
 ```
 
-> **⚠️ Migration Note:** `MCP_INTERFACE_MODE` has been removed. The server ignores it and logs a warning at startup; delete it from your configuration. Choose the endpoint mode with `MCP_AQL_ENDPOINT_MODE`.
+> **⚠️ Migration Note:** `MCP_INTERFACE_MODE` has been removed. Explicit `MCP_INTERFACE_MODE=discrete` or `MCP_AQL_MODE=discrete` stops startup. Migrate tool permissions before removing the setting. Other values produce a warning. Choose the endpoint mode with `MCP_AQL_ENDPOINT_MODE`.
 
 ### CRUDE Endpoints
 

@@ -2,7 +2,7 @@
 
 // Load environment variables from .env files BEFORE anything else
 // This ensures .env.local and .env are loaded for all modules
-import { env, getRemovedEnvironmentWarnings } from './config/env.js';
+import { env, checkInterfaceSettings } from './config/env.js';
 import { resolveDataDirectory } from './paths/resolveDataDirectory.js';
 import { hasExplicitWebPortfolio, standaloneWebStateDir } from './config/standaloneWebPaths.js';
 import { getProcessRunMode } from './config/transport.js';
@@ -1693,7 +1693,7 @@ async function main(): Promise<void> {
       return;
     }
   }
-  for (const warning of getRemovedEnvironmentWarnings()) logger.warn(warning);
+  for (const warning of checkInterfaceSettings()) logger.warn(warning);
   if (runMode === 'web') {
     if (!env.DOLLHOUSE_DEBUG && !env.ENABLE_DEBUG) {
       logger.setMinLevel('error');
