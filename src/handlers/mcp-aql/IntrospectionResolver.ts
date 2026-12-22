@@ -316,7 +316,7 @@ const SHARED_NAMING = [
 
 const SHARED_GATEKEEPER_STRUCTURE_NOTE = 'gatekeeper: Dynamic security policy — takes effect when this element is activated, reverts when deactivated. Structure: { allow?: string[], confirm?: string[], deny?: string[], scopeRestrictions?: { allowedTypes?, blockedTypes? }, externalRestrictions?: { description: string, allowPatterns?: string[], confirmPatterns?: string[], denyPatterns?: string[] } }. Priority: deny > confirm > allow > route default.';
 
-const SHARED_GATEKEEPER_AUTHORING_NOTE = 'gatekeeper authoring: use allow/confirm/deny for Dollhouse / MCP-AQL operation patterns like "read_*", "edit_*", "delete_element", or "execute_agent". Use externalRestrictions for external tool / hook patterns like "Read:*", "Edit:*", "Bash:git status*", or "Bash:rm *". externalRestrictions must stay nested under gatekeeper and must include a non-empty description.';
+const SHARED_GATEKEEPER_AUTHORING_NOTE = 'gatekeeper authoring: use allow/confirm/deny for exact canonical MCP-AQL operation names like "list_elements", "edit_element", "delete_element", or "execute_agent". Use externalRestrictions for external tool / hook patterns like "Read:*", "Edit:*", "Bash:git status*", or "Bash:rm *". externalRestrictions must stay nested under gatekeeper and must include a non-empty description.';
 
 /**
  * Format specifications for each element type.
@@ -351,9 +351,9 @@ version: 1
 tags: [security, analysis]
 author: team-lead
 gatekeeper:
-  allow: [read_*, list_*, search_*, get_*]
-  confirm: [edit_*, update_*]
-  deny: [delete_*, execute_agent]
+  allow: [list_elements, search_elements, get_element]
+  confirm: [edit_element]
+  deny: [delete_element, execute_agent]
 ---
 You ARE a cybersecurity expert with 15 years of experience.
 ALWAYS consider threat models before suggesting solutions.
@@ -392,9 +392,9 @@ tags: [development, quality]
 author: dev-team
 category: development
 gatekeeper:
-  allow: [read_*, list_*, search_*, get_*]
-  confirm: [create_*, edit_*, update_*]
-  deny: [delete_*, execute_agent]
+  allow: [list_elements, search_elements, get_element]
+  confirm: [create_element, edit_element]
+  deny: [delete_element, execute_agent]
   externalRestrictions:
     description: Review safely while this skill is active
     allowPatterns: [Read:*, Glob:*, Grep:*]
@@ -535,7 +535,7 @@ resilience:
   maxContinuations: 5
   retryBackoff: exponential
 gatekeeper:
-  allow: [read_element, search_elements, query_elements, list_elements]
+  allow: [get_element, search_elements, query_elements, list_elements]
   confirm: [execute_agent, edit_element]
   deny: [delete_element]
   externalRestrictions:

@@ -45,7 +45,7 @@ DollhouseMCP is an implementation of that protocol layer, and it uses MCP-AQL as
 
 ### MCP-AQL Spec Features Implemented by DollhouseMCP
 
-- **Gatekeeper** — The MCP-AQL spec defines an [optional Gatekeeper security model](https://github.com/MCPAQL/spec/blob/main/docs/security/gatekeeper.md) for multi-layer access control, confirmation requirements, and audit. DollhouseMCP implements this with element-driven policies, session confirmations, nuclear sandbox, and the full 4-layer enforcement pipeline.
+- **Gatekeeper** — The MCP-AQL spec defines an [optional Gatekeeper security model](https://github.com/MCPAQL/spec/blob/main/docs/security/gatekeeper.md) for multi-layer access control, confirmation requirements, and audit. DollhouseMCP implements this with element-driven policies, session confirmations, explicit operation denies, and the full 4-layer enforcement pipeline.
 - **CRUDE pattern** with all 5 endpoints, including the Execute endpoint for agent lifecycle
 - **Introspection** with all query modes (operations, types, format, categories)
 - **Batch operations** for multi-operation requests

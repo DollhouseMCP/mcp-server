@@ -1,10 +1,10 @@
 import { resolveInputElementType } from '../../../../src/handlers/mcp-aql/shared.js';
 import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
-import { beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { MCPAQLHandler, type HandlerRegistry } from '../../../../src/handlers/mcp-aql/MCPAQLHandler.js';
 import { Gatekeeper } from '../../../../src/handlers/mcp-aql/Gatekeeper.js';
 import { OperationRegistry } from '../../../../src/handlers/mcp-aql/OperationRegistry.js';
-import { PermissionLevel } from '../../../../src/handlers/mcp-aql/GatekeeperTypes.js';
+import { GatekeeperErrorCode, PermissionLevel } from '../../../../src/handlers/mcp-aql/GatekeeperTypes.js';
 import { UnifiedEndpoint } from '../../../../src/handlers/mcp-aql/UnifiedEndpoint.js';
 import { env } from '../../../../src/config/env.js';
 
@@ -12,9 +12,9 @@ const INFRA_OPERATIONS = ['verify_challenge', 'release_deadlock', 'abort_executi
   'approve_cli_permission', 'permission_prompt', 'confirm_operation'];
 const FAILURE = new Error('policy storage unavailable');
 
-function fixture() {
+function fixture(enableAuditLogging = false) {
   const collect = jest.fn<HandlerRegistry['elementCRUD']['getActiveElementsForPolicy']>().mockRejectedValue(FAILURE);
-  const gatekeeper = new Gatekeeper(undefined, { enableAuditLogging: false });
+  const gatekeeper = new Gatekeeper(undefined, { enableAuditLogging });
   const enforce = jest.spyOn(gatekeeper, 'enforce');
   const record = jest.fn();
   const handlers = { elementCRUD: { getActiveElementsForPolicy: collect }, memoryManager: {},
@@ -28,6 +28,7 @@ function fixture() {
 }
 
 beforeEach(() => { jest.replaceProperty(env, 'DOLLHOUSE_GATEKEEPER_ENABLED', true); });
+afterEach(() => { jest.restoreAllMocks(); });
 
 describe('infrastructure-first operation enforcement', () => {
   it.each(['crude', 'single'] as const)('enforces exact operation policies on %s dispatch', async mode => {
@@ -56,6 +57,79 @@ describe('infrastructure-first operation enforcement', () => {
         expect(dispatch).not.toHaveBeenCalled();
       }
     }
+  });
+
+  it('checks the canonical policy but audits the alias submitted by the client', async () => {
+    const f = fixture(true);
+    const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+    const dispatch = jest.spyOn(f.handler as unknown as { dispatch: typeof f.handler['dispatch'] }, 'dispatch')
+      .mockResolvedValue({});
+    const input = { operation: 'open_installer' };
+    f.collect.mockResolvedValue([{ type: 'skill', name: 'guard', metadata: { gatekeeper: { deny: ['open_setup'] } } }]);
+    expect(await f.handler.handleRead(input)).toMatchObject({ success: false, error: expect.stringContaining('open_setup') });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({
+      source: 'Gatekeeper.enforce', additionalData: expect.objectContaining({
+        operation: 'open_installer', decision: expect.objectContaining({ allowed: false }),
+      }),
+    }));
+    f.collect.mockResolvedValue([{ type: 'skill', name: 'guard', metadata: { gatekeeper: { confirm: ['open_setup'] } } }]);
+    expect(await new UnifiedEndpoint(f.handler).handle(input)).toMatchObject({ success: true });
+    expect(f.record).toHaveBeenLastCalledWith(expect.objectContaining({ confirmationPending: true }));
+    expect(dispatch.mock.calls[0][1]).toMatchObject({ operation: 'open_setup', params: { tab: 'setup' } });
+    expect(input.operation).toBe('open_installer');
+  });
+
+  it('audits the submitted alias when the caller uses the wrong endpoint', async () => {
+    const f = fixture(true);
+    f.collect.mockResolvedValue([]);
+    const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+    expect(await f.handler.handleCreate({ operation: 'open_installer' })).toMatchObject({ success: false });
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({
+      source: 'Gatekeeper.enforce', additionalData: expect.objectContaining({
+        operation: 'open_installer', endpoint: 'CREATE',
+        decision: expect.objectContaining({ errorCode: GatekeeperErrorCode.ENDPOINT_MISMATCH }),
+      }),
+    }));
+  });
+
+  it('rejects confirm_operation for a denied canonical target and audits the requested alias', async () => {
+    const f = fixture(true);
+    const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+    const record = jest.spyOn(f.gatekeeper, 'recordConfirmation');
+    f.collect.mockResolvedValue([{ type: 'skill', name: 'guard', metadata: { gatekeeper: { deny: ['open_setup'] } } }]);
+    expect(await f.handler.handleExecute({
+      operation: 'confirm_operation', params: { operation: 'open_installer' },
+    })).toMatchObject({ success: false, error: expect.stringContaining('denied by policy and cannot be confirmed') });
+    expect(record).not.toHaveBeenCalled();
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({
+      source: 'Gatekeeper.enforce', additionalData: expect.objectContaining({
+        operation: 'open_installer', decision: expect.objectContaining({ errorCode: GatekeeperErrorCode.ELEMENT_POLICY_VIOLATION }),
+      }),
+    }));
+  });
+
+  it('records an alias confirmation under the canonical name and clears only its blocks', async () => {
+    const f = fixture();
+    const record = jest.spyOn(f.gatekeeper, 'recordConfirmation');
+    f.collect.mockResolvedValue([{ type: 'skill', name: 'guard', metadata: { gatekeeper: { confirm: ['open_setup'] } } }]);
+    const block = { operation: 'open_setup', reason: 'blocked', level: 'DENY', timestamp: new Date().toISOString(), reported: false };
+    const other = { ...block, operation: 'open_logs' };
+    const agent = {
+      name: 'worker', identity: { kind: 'file' as const, value: 'worker.md' }, metadata: {},
+      startedAt: Date.now(), continuationCount: 0, retryCount: 0, recentBlocks: [block, other],
+    };
+    f.handler['executingAgents'].set('worker', agent);
+
+    expect(await f.handler.handleExecute({
+      operation: 'confirm_operation', params: { operation: 'open_installer' },
+    })).toMatchObject({ success: true, data: { confirmed: true, level: 'session' } });
+    expect(record).toHaveBeenCalledWith('open_setup', PermissionLevel.CONFIRM_SESSION, undefined, {});
+    expect(agent.recentBlocks).toEqual([other]);
+
+    jest.spyOn(f.handler as unknown as { dispatch: typeof f.handler['dispatch'] }, 'dispatch').mockResolvedValue({});
+    expect(await f.handler.handleRead({ operation: 'open_setup' })).toMatchObject({ success: true });
+    expect(f.record).toHaveBeenLastCalledWith(expect.objectContaining({ allowed: true, policySource: 'session_confirmation' }));
   });
 
   it('keeps batch dispatch sequential across an unfinished operation', async () => {

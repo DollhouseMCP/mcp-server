@@ -38,7 +38,7 @@ import { TenantMemoryOperationProvider, type BoundMemoryOperation } from '../../
 import type { ContextTracker } from '../../security/encryption/ContextTracker.js';
 import { OperationRegistry } from './OperationRegistry.js';
 import type { AuthorizedIntegrationGateway, AuthorizedIntegrationOperationCatalog } from '../../web-console/modules/integrations/AuthorizedIntegrationGateway.js';
-import { type CRUDEndpoint } from './OperationRouter.js';
+import { resolveOperationName, type CRUDEndpoint } from './OperationRouter.js';
 import type { Gatekeeper } from './Gatekeeper.js';
 import { type ActiveElement, canOperationBeElevated } from './policies/index.js';
 import { createOwnershipPolicyServiceFromEnv } from './policies/OwnershipPolicyService.js';
@@ -1018,7 +1018,8 @@ export class MCPAQLHandler {
         return this.invalidInputFailure(input, startTime);
       }
 
-      const { operation, params } = parsedInput;
+      const { params } = parsedInput;
+      const operation = resolveOperationName(parsedInput.operation, this.operations.routes);
       const elementType = resolveInputElementType(parsedInput);
 
       // Step 1b: In HTTP+DB mode, require identity before data operations.
@@ -1027,7 +1028,9 @@ export class MCPAQLHandler {
       if (identityError) return this.failure(identityError, startTime);
 
       const view = this.memoryProvider ? await this.captureMemoryView() : undefined;
-      const gatekeeperResult = await this.enforceOperationGatekeeper(parsedInput, endpoint, startTime, view?.handlers);
+      const gatekeeperResult = await this.enforceOperationGatekeeper(
+        { ...parsedInput, operation }, endpoint, startTime, view?.handlers, operationName,
+      );
       view?.operation.assertCurrent();
       if (gatekeeperResult.failure) return gatekeeperResult.failure;
 
@@ -1060,8 +1063,8 @@ export class MCPAQLHandler {
       const data = operation === 'integration_request' ? rawData : applyFieldSelection(rawData, params);
 
       const integrationError = this.operations.getIntegrationHandler(operation) ? integrationOperationError(rawData) : undefined;
-      if (integrationError) this.logOperationFailure(endpoint, operation, integrationError, false, undefined);
-      else this.logOperationSuccess(endpoint, operation, elementType, params);
+      if (integrationError) this.logOperationFailure(endpoint, operationName, integrationError, false, undefined);
+      else this.logOperationSuccess(endpoint, operationName, elementType, params);
       const durationMs = performance.now() - startTime;
       this.handlers.operationMetricsTracker?.record(operationName, endpoint, durationMs, integrationError === undefined);
       const typeSuffix = elementType ? ':' + elementType : '';
@@ -1104,6 +1107,7 @@ export class MCPAQLHandler {
     endpoint: CRUDEndpoint,
     startTime: number,
     handlers: HandlerRegistry = this.fixedHandlers,
+    requestedOperation = input.operation,
   ): Promise<{ failure?: OperationFailure; recovery?: { type: string; key: string; reason: string }; blockedInstructionTypes?: ReadonlySet<string> }> {
     const { operation, params } = input;
     const elementType = resolveInputElementType(input);
@@ -1117,6 +1121,7 @@ export class MCPAQLHandler {
     const policies = skipElementPolicies ? { elements: [] } : await this.getOperationPolicyElements(input, handlers);
     const decision = this.gatekeeper.enforce({
       operation,
+      ...(requestedOperation === operation ? {} : { requestedOperation }),
       endpoint,
       elementType,
       params,
@@ -2186,14 +2191,8 @@ export class MCPAQLHandler {
   /**
    * Dispatch Gatekeeper operations for confirmation management.
    *
-   * Issue #452: Handles the confirm_operation flow where users approve
-   * operations that require confirmation per Gatekeeper policy.
-   *
-   * Flow:
-   * 1. Gatekeeper.enforce() returns confirmationPending: true
-   * 2. LLM calls confirm_operation with the operation name
-   * 3. This method records the confirmation in the session
-   * 4. LLM retries the original operation, which now passes via Layer 3
+   * Direct confirmation requests have their own checks. Ordinary automatic
+   * confirmations do not call this handler or record reusable approvals.
    */
   private async dispatchGatekeeper(
     method: string,

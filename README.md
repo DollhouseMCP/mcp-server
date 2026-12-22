@@ -257,7 +257,7 @@ The server uses [`@dollhousemcp/safety`](packages/safety/README.md) for safety t
 
 The standalone [`@dollhousemcp/hooks` package](packages/hooks/README.md) is in this repository. Its separate npm publication is pending as of v2.1.0.
 
-> [Gatekeeper documentation](docs/security/gatekeeper-confirmation-model.md) — confirmation flows, element policy syntax, sandbox model, external tool restrictions, and the session-allow problem.
+> [Gatekeeper documentation](docs/security/gatekeeper-confirmation-model.md) — automatic and explicit confirmations, operation denies, hook restrictions and human review.
 
 ---
 
@@ -393,7 +393,7 @@ Operator settings and per-user preferences have separate stores. The database ba
 | [Public Beta Onboarding](docs/guides/public-beta-onboarding.md) | Install to first persona in 10 minutes |
 | [LLM Quick Reference](docs/guides/llm-quick-reference.md) | Operation cheat sheet written for AI assistants |
 | [MCP-AQL Architecture](docs/architecture/mcp-aql/README.md) | CRUDE protocol, introspection, endpoint modes |
-| [Gatekeeper Security Model](docs/security/gatekeeper-confirmation-model.md) | Permission layers, element policies, sandbox model |
+| [Gatekeeper Security Model](docs/security/gatekeeper-confirmation-model.md) | Permission layers, element policies and human review |
 | [Deadlock relief](docs/security/deadlock-relief-flow.md) | Recover a session on a desktop or over SSH |
 | [Offline single-block recovery](docs/guides/dangerzone-offline-single-block-recovery.md) | Recover a single blocked agent on the file backend |
 | [Hosted permission hooks](docs/architecture/hosted-permission-hooks.md) | Register local coding tools with a hosted account |

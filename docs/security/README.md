@@ -8,7 +8,7 @@ Security architecture, testing, and operational guides for DollhouseMCP.
 
 | Guide | Description |
 |-------|-------------|
-| [Gatekeeper Confirmation Model](gatekeeper-confirmation-model.md) | How the multi-layer permission system works — confirmation flows, element policies (allow/confirm/deny), nuclear sandbox, and the session-allow problem |
+| [Gatekeeper Confirmation Model](gatekeeper-confirmation-model.md) | How the multi-layer permission system works — confirmation flows, element policies (allow/confirm/deny), explicit denials and human review |
 | [Security Architecture](architecture.md) | High-level overview of the security architecture with component diagrams |
 
 ## For Developers & Contributors

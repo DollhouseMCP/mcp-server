@@ -691,7 +691,7 @@ function checkToolPrefix(
  *
  * GATEKEEPER_INFRA_OPERATIONS: Operations that skip Layer 2 (element policy
  * resolution) during primary enforcement. This is a SUPERSET of UNGATABLE_OPERATIONS
- * — it adds confirm_operation, which IS a valid policy target (deny = nuclear sandbox)
+ * — it adds confirm_operation, which IS a valid policy target (a deny blocks direct confirmations)
  * but must not be gated through the normal enforce() path (that creates the
  * cascading confirmation loop from Issue #758). confirm_operation's element policies
  * are enforced through a separate check in the confirm handler instead.
@@ -725,7 +725,7 @@ export function isGatekeeperInfraOperation(operation: string): boolean {
 }
 
 /**
- * Check if any active elements deny confirm_operation (nuclear sandbox).
+ * Check if any active elements deny direct calls to confirm_operation.
  * Returns the denying element name if found, undefined otherwise.
  */
 export function findConfirmDenyingElement(
@@ -763,9 +763,8 @@ export function findConfirmAdvisoryElements(
  * Strip ungatable operations from a policy list and log warnings.
  * Returns the filtered list (may be empty).
  *
- * Note: confirm_operation is NOT stripped from deny lists — it's a legitimate
- * sandbox mechanism. It IS stripped from allow/confirm lists since those are
- * handled through advisory messaging, not through enforce().
+ * Preserve confirm_operation denies and advisory confirmations for the
+ * explicit handler. Only the redundant allow entry is stripped.
  */
 function stripUngatable(
   operations: string[] | undefined,
@@ -775,7 +774,7 @@ function stripUngatable(
 ): string[] | undefined {
   if (!operations?.length) return operations;
 
-  // confirm_operation in deny lists = nuclear sandbox (preserve)
+  // A deny blocks direct confirm_operation requests. Ordinary dispatch still auto-confirms.
   // confirm_operation in confirm lists = advisory marker (preserve — inert in enforce path,
   //   read at runtime by findConfirmAdvisoryElements(). Safe because skipElementPolicies
   //   prevents resolveElementPolicy() from ever evaluating confirm_operation as an operation.)
@@ -856,7 +855,7 @@ function getGatekeeperFixGuidance(message: string): string | undefined {
   }
 
   if (message.includes('must be an array') || message.includes('must contain only strings')) {
-    return 'Use YAML arrays of strings, for example denyPatterns: ["Bash:rm *"] or allow: ["read_*"].';
+    return 'Use YAML arrays of strings, for example denyPatterns: ["Bash:rm *"] or allow: ["list_elements"].';
   }
 
   if (message.includes('scopeRestrictions must be an object')) {

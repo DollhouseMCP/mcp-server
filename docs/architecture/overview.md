@@ -1041,7 +1041,7 @@ gatekeeper:
   allow:
     - create_element    # Elevate to AUTO_APPROVE (if canBeElevated)
   confirm:
-    - some_operation    # Require confirmation
+    - edit_element      # Ordinary dispatch confirms automatically
   deny:
     - delete_element    # Hard-block -- cannot be confirmed
     - execute_agent
@@ -1050,16 +1050,16 @@ gatekeeper:
   externalRestrictions:
     description: "Read-only development"
     allowPatterns:
-      - "git status*"
+      - "Bash:git status*"
     denyPatterns:
-      - "rm -rf *"
+      - "Bash:rm -rf *"
 ```
 
 Policy priority: **element deny > element confirm > element allow > route default**. A deny from any active element cannot be overridden.
 
-#### The Sandbox Model
+#### Blocking explicit confirmations
 
-When any active element has `deny: ['confirm_operation']` in its Gatekeeper policy, ALL confirmations are blocked. The LLM cannot unlock any gated operation -- the session becomes effectively read-only for non-AUTO_APPROVE operations. This prevents automated confirmation loops where the LLM rubber-stamps its own approvals.
+Denying `confirm_operation` prevents clients from recording confirmations through that call. The dispatcher supplies ordinary pending confirmations automatically for the current call. To block deletion, deny `delete_element` directly. Use a client or hook for human approval.
 
 #### canBeElevated Invariants
 

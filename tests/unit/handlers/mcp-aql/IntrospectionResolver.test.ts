@@ -7,6 +7,9 @@ import { OperationRegistry, BASE_OPERATION_REGISTRY } from '../../../../src/hand
  * that enable LLMs to discover available operations and types.
  */
 
+import { load } from 'js-yaml';
+import type { ElementGatekeeperPolicy } from '../../../../src/handlers/mcp-aql/GatekeeperTypes.js';
+import { resolveElementPolicy } from '../../../../src/handlers/mcp-aql/policies/ElementPolicies.js';
 import { env } from '../../../../src/config/env.js';
 import { ToolRegistry } from '../../../../src/handlers/ToolRegistry.js';
 import type { MCPAQLHandler } from '../../../../src/handlers/mcp-aql/MCPAQLHandler.js';
@@ -434,6 +437,36 @@ describe('IntrospectionResolver', () => {
         expect(details.operation!.examples).toBeDefined();
         expect(Array.isArray(details.operation!.examples)).toBe(true);
       }
+    });
+  });
+
+  describe('published operation policies', () => {
+    function checkPolicy(gatekeeper: ElementGatekeeperPolicy) {
+      const elements = [{ type: 'skill', name: 'example', metadata: { name: 'example', gatekeeper } }];
+      for (const action of ['allow', 'confirm', 'deny'] as const) {
+        expect(gatekeeper[action]?.length).toBeGreaterThan(0);
+        for (const operation of gatekeeper[action] ?? []) {
+          expect(Object.hasOwn(BASE_OPERATION_REGISTRY.routes, operation)).toBe(true);
+          const decision = resolveElementPolicy(operation, elements, undefined, BASE_OPERATION_REGISTRY);
+          expect(decision.matchedPolicy).toBe(action);
+        }
+      }
+    }
+
+    it.each(['persona', 'skill', 'agent'])('enforces the emitted %s example', name => {
+      const result = IntrospectionResolver.resolve({ query: 'format', name }, BASE_OPERATION_REGISTRY);
+      const { fullExample } = result.formatSpec as { fullExample: string };
+      const example = load(fullExample.split('---')[1]) as { gatekeeper: ElementGatekeeperPolicy };
+      checkPolicy(example.gatekeeper);
+    });
+
+    it.each(['create_element', 'edit_element'])('enforces the emitted %s request policy', name => {
+      const result = IntrospectionResolver.resolve({ query: 'operations', name }, BASE_OPERATION_REGISTRY);
+      const example = result.operation!.examples.find(value => value.includes('gatekeeper:'));
+      expect(example).toBeDefined();
+      type PolicyInput = { gatekeeper: ElementGatekeeperPolicy };
+      const { params } = load(example!) as { params: PolicyInput & { input?: PolicyInput } };
+      checkPolicy((params.input ?? params).gatekeeper);
     });
   });
 
@@ -1145,7 +1178,7 @@ describe('IntrospectionResolver', () => {
         const spec = result.formatSpec as Record<string, unknown>;
         const notes = (spec.syntaxNotes as string[]).join('\n');
         expect(notes).toContain('externalRestrictions');
-        expect(notes).toContain('read_*');
+        expect(notes).toContain('exact canonical MCP-AQL operation names');
         expect(notes).toContain('Bash:git status*');
       });
 

@@ -670,7 +670,7 @@ Persistence can be disabled via `DOLLHOUSE_ACTIVATION_PERSISTENCE=false` for eph
 - [Security Testing](testing.md) -- automated security test framework
 - [Testing Quick Start](testing-quick-start.md) -- fast checks for developers
 - [Security Checklist](security-checklist.md) -- pre-merge security review checklist
-- [Gatekeeper Confirmation Model](gatekeeper-confirmation-model.md) -- detailed confirmation flow documentation
+- [Gatekeeper Confirmation Model](gatekeeper-confirmation-model.md) — automatic confirmations, direct requests and client review
 - [Memory Injection Protection](memory-injection-protection.md) -- memory-specific security measures
 - [Contributor Security Guide](CONTRIBUTOR-SECURITY-GUIDE.md) -- security guidelines for contributors
 - [Documentation Guide](documentation-guide.md) -- managing public vs. private security docs

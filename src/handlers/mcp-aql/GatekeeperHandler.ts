@@ -40,7 +40,7 @@ import {
   classifyTool,
   evaluateCliToolPolicy,
 } from './policies/ToolClassification.js';
-import type { CRUDEndpoint } from './OperationRouter.js';
+import { resolveOperationName, type CRUDEndpoint } from './OperationRouter.js';
 import type { CorrelationIdProvider, HandlerRegistry } from './MCPAQLHandler.js';
 import { decidePermission, type PermissionOutcome, type OwnershipPolicyEvaluator } from './evaluatePermission.js';
 import type { OwnershipDecision } from './policies/OwnershipPolicy.js';
@@ -251,11 +251,12 @@ export class GatekeeperHandler {
   }
 
   private async confirm(params: Record<string, unknown>): Promise<unknown> {
-    const operation = validateRequiredString(
+    const requestedOperation = validateRequiredString(
       params,
       'operation',
       'the operation name to confirm (e.g. "create_element")'
     );
+    const operation = resolveOperationName(requestedOperation, this.deps.operations.routes);
     const { operation: _operation, element_type, params: nested, ...direct } = params;
     const args = nested && typeof nested === 'object' && !Array.isArray(nested)
       ? { ...direct, ...nested } : direct;
@@ -270,6 +271,7 @@ export class GatekeeperHandler {
     const advisoryNote = this.buildConfirmationAdvisory(activeElements);
     const decision = this.deps.gatekeeper.enforce({
       operation,
+      requestedOperation,
       endpoint: this.deps.getEndpointForOperation(operation),
       params: args,
       inspectConfirmation: true,
@@ -280,13 +282,13 @@ export class GatekeeperHandler {
     if (decision.allowed) {
       return {
         confirmed: true,
-        message: `Operation "${operation}" is already approved (${decision.policySource ?? 'auto_approve'}). No confirmation needed.`,
+        message: `Operation "${requestedOperation}" is already approved (${decision.policySource ?? 'auto_approve'}). No confirmation needed.`,
         summary,
       };
     }
     if (!decision.confirmationPending) {
       throw new Error(
-        `Operation "${operation}" is denied by policy and cannot be confirmed. ${decision.reason}`
+        `Operation "${requestedOperation}" is denied by policy and cannot be confirmed. ${decision.reason}`
       );
     }
 

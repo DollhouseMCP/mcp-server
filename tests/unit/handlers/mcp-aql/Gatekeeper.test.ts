@@ -395,6 +395,20 @@ verify_challenge: CREATE AUTO_APPROVE override"
     });
 
     describe('enforce()', () => {
+      it('uses canonical policies and session confirmations when passed an alias directly', () => {
+        const input = {
+          operation: 'open_installer', endpoint: 'READ' as const,
+          activeElements: [{ type: 'skill', name: 'guard', metadata: { name: 'guard', gatekeeper: { confirm: ['open_setup'] } } }],
+        };
+        expect(gatekeeper.enforce(input, BASE_OPERATION_REGISTRY)).toMatchObject({
+          allowed: false, confirmationPending: true,
+        });
+        gatekeeper.recordConfirmation('open_setup', PermissionLevel.CONFIRM_SESSION);
+        expect(gatekeeper.enforce(input, BASE_OPERATION_REGISTRY)).toMatchObject({
+          allowed: true, policySource: 'session_confirmation',
+        });
+      });
+
       it.each([
         { description: 'standard auto-approved operations', operation: 'list_elements' },
         { description: 'READ-routed activate_element', operation: 'activate_element' },

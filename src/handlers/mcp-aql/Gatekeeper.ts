@@ -20,7 +20,7 @@ import { getMcpAqlEndpointMode } from '../../config/env.js';
 import type { IntegrationEntryPoint } from '../../security/IntegrationEntryPoint.js';
 import { isIntegrationPolicyOperation } from './IntegrationManagementOperations.js';
 import { type OperationRegistry } from './OperationRegistry.js';
-import { ENDPOINT_SAFETY, getRoute } from './OperationRouter.js';
+import { ENDPOINT_SAFETY, getRoute, resolveOperationName } from './OperationRouter.js';
 import type { CRUDEndpoint } from './OperationRouter.js';
 import { logger } from '../../utils/logger.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
@@ -53,6 +53,8 @@ import {
 export interface EnforceInput {
   /** The operation being requested */
   operation: string;
+  /** Caller spelling for the audit trail. Policy and confirmation keys use the canonical name. */
+  requestedOperation?: string;
   /** The CRUD endpoint being called */
   endpoint: CRUDEndpoint;
   /** Element type being operated on (if applicable) */
@@ -238,11 +240,17 @@ export class Gatekeeper {
   /**
    * Internal route validation with pre-resolved session (avoids double-resolve in enforce()).
    */
-  private validateRouteWithSession(operation: string, calledEndpoint: CRUDEndpoint, session: GatekeeperSession, operations: OperationRegistry): void {
+  private validateRouteWithSession(
+    operation: string,
+    calledEndpoint: CRUDEndpoint,
+    session: GatekeeperSession,
+    operations: OperationRegistry,
+    auditOperation = operation,
+  ): void {
     const route = operations.getRoute(operation);
 
     if (!route) {
-      this.logAuditEvent(operation, calledEndpoint, {
+      this.logAuditEvent(auditOperation, calledEndpoint, {
         allowed: false,
         permissionLevel: PermissionLevel.DENY,
         errorCode: GatekeeperErrorCode.UNKNOWN_OPERATION,
@@ -267,19 +275,19 @@ export class Gatekeeper {
         allowed: false,
         permissionLevel: PermissionLevel.DENY,
         errorCode: GatekeeperErrorCode.ENDPOINT_MISMATCH,
-        reason: `Operation "${operation}" called via wrong endpoint`,
+        reason: `Operation "${auditOperation}" called via wrong endpoint`,
         suggestion: `Use mcp_aql_${route.endpoint.toLowerCase()} instead of mcp_aql_${calledEndpoint.toLowerCase()}`,
       };
 
-      this.logAuditEvent(operation, calledEndpoint, decision, undefined, session);
+      this.logAuditEvent(auditOperation, calledEndpoint, decision, undefined, session);
 
       SecurityMonitor.logSecurityEvent({
         type: 'UPDATE_SECURITY_VIOLATION',
         severity: 'HIGH',
         source: 'Gatekeeper.validateRoute',
-        details: `Security violation: Operation "${operation}" called via wrong endpoint`,
+        details: `Security violation: Operation "${auditOperation}" called via wrong endpoint`,
         additionalData: {
-          operation,
+          operation: auditOperation,
           expectedEndpoint: route.endpoint,
           actualEndpoint: calledEndpoint,
           permissionReason: this.getPermissionReason(route.endpoint),
@@ -294,7 +302,7 @@ export class Gatekeeper {
         ? ` Use operation ${operation} with params: provider${requiredInputs}.`
         : '';
       throw new Error(
-        `Security violation: Operation "${operation}" must be called via ${expectedEndpoint} endpoint, ` +
+        `Security violation: Operation "${auditOperation}" must be called via ${expectedEndpoint} endpoint, ` +
           `not mcp_aql_${calledEndpoint.toLowerCase()}. ` +
           `This operation is classified as ${route.endpoint} due to its ${this.getPermissionReason(route.endpoint)}.` +
           managementGuidance
@@ -317,12 +325,14 @@ export class Gatekeeper {
    */
   enforce(input: EnforceInput, operations: OperationRegistry): GatekeeperDecision {
     const { operation, endpoint, elementType, activeElements = [], skipElementPolicies = false } = input;
+    const canonical = resolveOperationName(operation, operations.routes);
+    const auditOperation = input.requestedOperation ?? operation;
     const session = this.resolveSession();
 
     // Layer 1: Route validation (throws if invalid)
     // Uses pre-resolved session to avoid double-resolve
     try {
-      this.validateRouteWithSession(operation, endpoint, session, operations);
+      this.validateRouteWithSession(canonical, endpoint, session, operations, auditOperation);
     } catch (error) {
       // Convert thrown error to decision for consistent return type
       return {
@@ -339,13 +349,13 @@ export class Gatekeeper {
     const shouldResolveElementPolicies = this.config.allowElementPolicyOverrides && !skipElementPolicies;
     const policyStart = Date.now();
     const policyResult = shouldResolveElementPolicies
-      ? resolveElementPolicy(operation, activeElements, elementType, operations)
-      : { permissionLevel: getDefaultPermissionLevel(operation, operations), sourceElement: undefined, matchedPolicy: undefined as ElementPolicyResult['matchedPolicy'] };
+      ? resolveElementPolicy(canonical, activeElements, elementType, operations)
+      : { permissionLevel: getDefaultPermissionLevel(canonical, operations), sourceElement: undefined, matchedPolicy: undefined as ElementPolicyResult['matchedPolicy'] };
     const policyMs = Date.now() - policyStart;
     // Only log policy resolution when it's not the default AUTO_APPROVE path
     if (policyResult.permissionLevel !== PermissionLevel.AUTO_APPROVE || policyMs > 5) {
       logger.debug('Gatekeeper policy resolution', {
-        operation,
+        operation: canonical,
         activeElementCount: activeElements.length,
         overridesEnabled: this.config.allowElementPolicyOverrides,
         resultLevel: policyResult.permissionLevel,
@@ -357,40 +367,40 @@ export class Gatekeeper {
 
     // If element policy denies, return immediately
     if (policyResult.permissionLevel === PermissionLevel.DENY) {
-      const decision = createDecisionFromPolicy(operation, policyResult, elementType);
-      this.logAuditEvent(operation, endpoint, decision, elementType, session);
+      const decision = createDecisionFromPolicy(canonical, policyResult, elementType);
+      this.logAuditEvent(auditOperation, endpoint, decision, elementType, session);
       return decision;
     }
 
     // Integration authorization repeats element policy resolution and owns the
     // single input-bound approval. Never consume a generic confirmation here.
-    if (isIntegrationPolicyOperation(operation)) {
+    if (isIntegrationPolicyOperation(canonical)) {
       const decision: GatekeeperDecision = {
         allowed: true, permissionLevel: policyResult.permissionLevel,
         reason: 'Input-bound integration authorization required',
       };
-      this.logAuditEvent(operation, endpoint, decision, elementType, session);
+      this.logAuditEvent(auditOperation, endpoint, decision, elementType, session);
       return decision;
     }
 
     // Layer 3: Check session confirmations (per-session via registry)
-    const confirmation = session.checkConfirmation(operation, elementType, {
+    const confirmation = session.checkConfirmation(canonical, elementType, {
       params: input.params, inspect: input.inspectConfirmation, level: policyResult.permissionLevel,
     });
     if (confirmation) {
       const decision: GatekeeperDecision = {
         allowed: true,
         permissionLevel: policyResult.permissionLevel,
-        reason: `Operation "${operation}" approved via session confirmation`,
+        reason: `Operation "${canonical}" approved via session confirmation`,
         policySource: 'session_confirmation',
       };
-      this.logAuditEvent(operation, endpoint, decision, elementType, session);
+      this.logAuditEvent(auditOperation, endpoint, decision, elementType, session);
       return decision;
     }
 
     // Layer 4: Apply default/element policy
-    const decision = createDecisionFromPolicy(operation, policyResult, elementType);
-    this.logAuditEvent(operation, endpoint, decision, elementType, session);
+    const decision = createDecisionFromPolicy(canonical, policyResult, elementType);
+    this.logAuditEvent(auditOperation, endpoint, decision, elementType, session);
     return decision;
   }
 

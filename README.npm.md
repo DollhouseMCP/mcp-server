@@ -207,7 +207,7 @@ Policies stack across all active elements. If one persona allows an operation bu
 
 > **Platform compatibility**: The Gatekeeper enforces policies server-side — deny and allow decisions work on any MCP client. By default the server confirms a call itself, so the model has no approval step to perform. A client can still record a confirmation with `confirm_operation`, but that call cannot turn a denial into permission and does not show that a person agreed. How different clients handle that call has not been verified.
 
-> [Gatekeeper documentation](docs/security/gatekeeper-confirmation-model.md) — confirmation flows, element policy syntax, sandbox model, external tool restrictions, and the session-allow problem.
+> [Gatekeeper documentation](docs/security/gatekeeper-confirmation-model.md) — automatic and explicit confirmations, operation denies, hook restrictions and human review.
 
 ---
 
@@ -325,7 +325,7 @@ Then point your MCP client at `node <path>/node_modules/@dollhousemcp/mcp-server
 | [Public Beta Onboarding](docs/guides/public-beta-onboarding.md) | Install to first persona in 10 minutes |
 | [LLM Quick Reference](docs/guides/llm-quick-reference.md) | Operation cheat sheet written for AI assistants |
 | [MCP-AQL Architecture](docs/architecture/mcp-aql/README.md) | CRUDE protocol, introspection, endpoint modes |
-| [Gatekeeper Security Model](docs/security/gatekeeper-confirmation-model.md) | Permission layers, element policies, sandbox model |
+| [Gatekeeper Security Model](docs/security/gatekeeper-confirmation-model.md) | Permission layers, element policies and human review |
 | [GitHub Portfolio Sync](docs/guides/portfolio-setup-guide.md) | Back up to GitHub, sync between machines, community submission |
 | [Memory System](docs/guides/memory-system.md) | Persistent context storage and retrieval |
 | [Skills Converter](docs/guides/skills-converter.md) | Bidirectional agent skills conversion |
