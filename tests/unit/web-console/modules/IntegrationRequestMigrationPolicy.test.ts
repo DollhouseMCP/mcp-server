@@ -9,7 +9,12 @@ import { IntegrationRequestPolicyEnforcer } from '../../../../src/web-console/mo
 
 const settings = env as unknown as Record<string, unknown>;
 const original = settings.DOLLHOUSE_INTEGRATION_WRITE_APPROVAL;
-afterEach(() => { settings.DOLLHOUSE_INTEGRATION_WRITE_APPROVAL = original; jest.restoreAllMocks(); });
+const originalServerName = settings.DOLLHOUSE_MCP_SERVER_NAME;
+afterEach(() => {
+  settings.DOLLHOUSE_INTEGRATION_WRITE_APPROVAL = original;
+  settings.DOLLHOUSE_MCP_SERVER_NAME = originalServerName;
+  jest.restoreAllMocks();
+});
 const input = { provider: 'gmail', method: 'POST', path: '/messages', body: { text: 'hello' } };
 function fixture(elements: ActiveElement[] = [], overrides = true) {
   const gatekeeper = new Gatekeeper(undefined, { allowElementPolicyOverrides: overrides }, undefined, 'migration', new StaticAuditHmacKeyResolver('aa'.repeat(32)));
@@ -116,13 +121,48 @@ describe('integration request migration policy', () => {
     expect(await enforcer.authorize({ ...input, ...mutation })).toMatchObject({ allowed: false });
     expect(await enforcer.authorize(input)).toMatchObject({ allowed: true });
   });
-  it.each(['mcp__DollhouseMCP__integration_request', 'mcp__DollhouseMCP__integration_request*', 'mcp__DollhouseMCP__integration_request:write'])('warns for legacy prefixed pattern %s without rewriting policy', async pattern => {
-    const element = guard('deny');
-    element.metadata.gatekeeper!.deny = [pattern];
+  it.each(['deny', 'confirm', 'allow'] as const)('suggests only an exact built-in operation replacement for %s', async action => {
+    const element = guard(action);
+    const pattern = 'mcp__DollhouseMCP__integration_request';
+    element.metadata.gatekeeper = { [action]: [pattern] };
     const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
     await fixture([element]).enforcer.authorize({ ...input, method: 'GET' });
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("gatekeeper.deny: ['integration_request']"));
-    expect(element.metadata.gatekeeper!.deny).toEqual([pattern]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(`gatekeeper.${action}: ['integration_request']`));
+    expect(element.metadata.gatekeeper[action]).toEqual([pattern]);
+  });
+
+  it.each([
+    'mcp__other__integration_request', 'mcp__custom__integration_request', 'mcp__*',
+    'mcp__*__integration_request', 'mcp__DollhouseMCP__integration_request*',
+    'mcp__DollhouseMCP__integration_request:write', 'integration_request:write',
+  ])('requires manual review of operation pattern %s', async pattern => {
+    settings.DOLLHOUSE_MCP_SERVER_NAME = 'custom';
+    const element = guard('deny');
+    element.metadata.gatekeeper = { deny: [pattern] };
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+    await fixture([element]).enforcer.authorize({ ...input, method: 'GET' });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(pattern.includes(':') ? 'request scope' : 'server identity'));
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('gatekeeper.deny:'));
+  });
+
+  it('keeps endpoint patterns and scoped inner restrictions separate from operation rules', async () => {
+    const element = guard('deny');
+    const pattern = 'mcp__dollhousemcp__integration_request';
+    element.metadata.gatekeeper = {
+      deny: [pattern],
+      externalRestrictions: { description: 'Write protection', denyPatterns: [
+        pattern, pattern + ':write', 'integration_request:write', 'mcp__dollhousemcp__mcp_aql_execute',
+      ] },
+    };
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+    const { enforcer } = fixture([element]);
+    expect(await enforcer.authorize({ ...input, method: 'GET' })).toMatchObject({ allowed: true });
+    expect(await enforcer.authorize(input)).toMatchObject({ allowed: false, error: { code: 'integration_request_denied_by_policy' } });
+    const migration = warn.mock.calls.filter(([message]) => String(message).startsWith('Integration policy on '));
+    expect(migration).toHaveLength(3);
+    expect(warn.mock.calls.filter(([message]) => String(message).includes('gatekeeper.deny:'))).toHaveLength(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('client endpoint permissions'));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('request scope'));
   });
 
   it.each(['mcp__DollhouseMCP__*', 'mcp__*', 'mcp__other__integration_request'])('deduplicates legacy allow warnings for %s by element version', async pattern => {
@@ -134,7 +174,8 @@ describe('integration request migration policy', () => {
     await enforcer.authorize(input);
     await enforcer.authorize(input);
     expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("gatekeeper.allow: ['integration_request']"));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('manually'));
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('gatekeeper.allow:'));
     element.metadata.version = '2';
     await enforcer.authorize(input);
     expect(warn).toHaveBeenCalledTimes(2);

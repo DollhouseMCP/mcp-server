@@ -110,7 +110,13 @@ The server rejects recognizable removed tool names in element external restricti
 
 #### What stops matching
 
-A client rule, or an element's `denyPatterns` or `confirmPatterns`, that blocked or paused a tool such as `mcp__<server>__delete_element` no longer matches. The same action now arrives as `mcp__<server>__mcp_aql_delete`, or as `mcp__<server>__mcp_aql` in single mode. Rules that match the new tool names still apply, and so do the server's own checks. An element policy that targeted `mcp__<server>__integration_request` should now use `gatekeeper.<action>: ['integration_request']`, which names the operation.
+A client rule, or an element's `denyPatterns` or `confirmPatterns`, that blocked or paused a tool such as `mcp__<server>__delete_element` no longer matches. The same action now arrives as `mcp__<server>__mcp_aql_delete`, or as `mcp__<server>__mcp_aql` in single mode. Rules that match the new tool names still apply, and so do the server's own checks.
+
+For integrations, review three separate checks before replacing a rule.
+
+- **Operation policy.** If an entry in `gatekeeper.deny` names exactly `mcp__dollhousemcp__integration_request` or `mcp__DollhouseMCP__integration_request` and the intent is to block every Dollhouse integration request, use `gatekeeper.deny: [integration_request]`. The same naming rule applies to operation-level `allow` and `confirm`. An operation allow cannot replace an external allowlist.
+- **Endpoint permission.** Check the client's server identity and the physical tool, `mcp_aql_execute` or `mcp_aql`. A tool rule covers other operations on that endpoint. Inspect custom names, third-party names such as `mcp__other__integration_request`, and wildcards such as `mcp__*` manually. Keep unrelated restrictions in place.
+- **Inner request policy.** Keep scoped patterns in `gatekeeper.externalRestrictions`. To block writes while leaving reads subject to their existing checks, use `denyPatterns: ["integration_request:write"]` with a nonempty description. Check the server, provider, method and path before changing a prefixed rule. Removing a scope can change which requests match.
 
 Gatekeeper rules that name an operation are different. A rule such as `gatekeeper.deny: ['delete_element']` matches the operation inside the request, so it still works through either endpoint mode. A client rule on a tool name sees only the tool, so it covers the whole endpoint. A permission hook can also look at the input.
 

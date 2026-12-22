@@ -25,6 +25,8 @@ import {
 import { safeIntegrationAuditProvider } from './IntegrationSecurityAudit.js';
 
 const INTEGRATION_TOOL_NAME = 'integration_request';
+type PolicyAction = 'allow' | 'deny' | 'confirm';
+type PolicyLayer = 'operation' | 'externalRestrictions';
 const INTERNAL_INTEGRATION_POLICY_PREFIX = '_internal:/integration/';
 const REMOTE_MCP_DISCOVERY_POLICY_PATH = '_internal:/integration/remote_mcp_discovery';
 
@@ -205,24 +207,27 @@ export class IntegrationRequestPolicyEnforcer {
     for (const element of activeElements) {
       const policy = element.metadata.gatekeeper;
       for (const action of ['deny', 'confirm', 'allow'] as const) {
-        const patterns = [...(policy?.[action] ?? []), ...(policy?.externalRestrictions?.[`${action}Patterns`] ?? [])];
-        for (const pattern of patterns) {
-          this.warnLegacyPattern(element, action, pattern);
+        for (const pattern of policy?.[action] ?? []) {
+          this.warnLegacyPattern(element, 'operation', action, pattern);
+        }
+        for (const pattern of policy?.externalRestrictions?.[`${action}Patterns`] ?? []) {
+          this.warnLegacyPattern(element, 'externalRestrictions', action, pattern);
         }
       }
     }
   }
 
-  private warnLegacyPattern(element: ActiveElement, action: 'allow' | 'deny' | 'confirm', pattern: string): void {
-    if (!targetsLegacyIntegrationTool(pattern)) return;
-    const key = JSON.stringify([element.type, element.name, element.metadata.version, action, pattern]);
+  private warnLegacyPattern(element: ActiveElement, layer: PolicyLayer, action: PolicyAction, pattern: string): void {
+    const guidance = integrationMigrationGuidance(layer, action, pattern);
+    if (!guidance) return;
+    const key = JSON.stringify([element.type, element.name, element.metadata.version, layer, action, pattern]);
     if (this.warnedLegacyPatterns.has(key)) return;
     if (this.warnedLegacyPatterns.size >= 512) {
       const oldest = this.warnedLegacyPatterns.values().next().value;
       if (oldest !== undefined) this.warnedLegacyPatterns.delete(oldest);
     }
     this.warnedLegacyPatterns.add(key);
-    logger.warn(`Integration policy on ${element.type}:${element.name} targets a prefixed client tool name for the integration_request operation. Use gatekeeper.${action}: ['integration_request']; patterns are not rewritten.`);
+    logger.warn(`Integration policy on ${element.type}:${element.name} (${layer}, ${action}). ${guidance}`);
   }
 
   /**
@@ -363,6 +368,22 @@ function canonicalizePolicyPath(path: string): CanonicalIntegrationRequestPath {
   };
 }
 
+
+function integrationMigrationGuidance(layer: PolicyLayer, action: PolicyAction, pattern: string): string | undefined {
+  // A host alias or wildcard can cover other servers. Only the exact built-in
+  // identities in an operation list identify one unscoped Dollhouse operation.
+  const known = DOLLHOUSE_MCP_SERVER_NAMES.some(name => pattern === `mcp__${name}__integration_request`);
+  if (layer === 'operation' && known) {
+    return `For the integration_request operation, use gatekeeper.${action}: ['integration_request']. Policies are not rewritten.`;
+  }
+  const innerScope = pattern.startsWith('integration_request:');
+  if (innerScope && layer === 'externalRestrictions') return undefined;
+  if (!innerScope && !targetsLegacyIntegrationTool(pattern)) return undefined;
+  if (pattern.includes(':')) {
+    return 'Review the server and request scope manually. Preserve read/write, provider, method and path limits in inner request externalRestrictions. Check endpoint access separately.';
+  }
+  return 'Review the server identity and all matching tools manually. Check client endpoint permissions separately from operation rules and inner request externalRestrictions.';
+}
 
 function targetsLegacyIntegrationTool(pattern: string): boolean {
   if (!pattern.startsWith('mcp__')) return false;
