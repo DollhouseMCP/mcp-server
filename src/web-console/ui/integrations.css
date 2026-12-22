@@ -14,6 +14,7 @@
 
 .int-nav {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   margin: 14px 16px 0;
   padding: 4px;
@@ -58,6 +59,26 @@
 }
 
 .int-card--connected { border-color: var(--signal-2); }
+
+#int-companion { padding: 16px; }
+.int-token-card { padding: 16px; gap: 12px; margin-bottom: 16px; }
+.int-token-card h2, .int-token-card p { margin: 0; }
+.int-token-card p { font-size: var(--step--1); color: var(--ink-700); }
+.int-token-form, .int-token-copy { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; }
+.int-token-form label { flex: 1 1 8rem; display: grid; gap: 4px; }
+.int-token-form label:first-child { flex-grow: 3; }
+.int-token-form input, .int-token-form select {
+  min-width: 0;
+  padding: 8px;
+  font: inherit;
+  color: var(--ink-900);
+  background: var(--paper-strong);
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius-sm);
+}
+.int-token-copy { align-items: center; }
+.int-token-copy code { flex: 1 1 24rem; overflow-wrap: anywhere; user-select: all; }
+.int-token-reveal { border-color: var(--signal); }
 
 .int-card-head {
   display: flex;

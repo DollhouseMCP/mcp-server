@@ -6,7 +6,8 @@
  * modal fields and are never copied into module state or rendered back.
  */
 
-import { bindDialogKeys } from './keyboard-nav.js';
+import { bindDialogKeys, bindGroupKeys } from './keyboard-nav.js';
+import { canManageTokens, mountCompanionTokens } from './companion-tokens.js';
 import { del, get, post } from './api.js';
 import { noConsoleRoute } from './console-meta.js';
 import { createIntegrationDescriptorManager } from './integration-descriptors.js';
@@ -20,6 +21,7 @@ let host;
 let notify = () => {};
 let hasRoute = noConsoleRoute;
 let descriptorManager;
+let companionPanel;
 let loadController;
 let loadVersion = 0;
 let globalListenersBound = false;
@@ -38,7 +40,11 @@ export async function init(panelEl, ctx = {}) {
   host = panelEl;
   notify = ctx.toast || notify;
   hasRoute = ctx.hasRoute || hasRoute;
-  host.innerHTML = shell(canManageDescriptors());
+  closeCompanion();
+  state.view = 'connections';
+  host.innerHTML = shell(canManageDescriptors(), canManageTokens(hasRoute));
+  const navigation = host.querySelector('.int-nav');
+  if (navigation) bindGroupKeys(navigation, '[data-int-view]');
   descriptorManager = createIntegrationDescriptorManager({
     host: host.querySelector('#int-descriptors'),
     notify,
@@ -46,18 +52,33 @@ export async function init(panelEl, ctx = {}) {
     onChanged: load,
   });
   host.addEventListener('click', onHostClick);
-  await load();
   bindGlobalListeners();
+  await load();
 }
 
 function bindGlobalListeners() {
   if (globalListenersBound) return;
   globalThis.addEventListener('dh:tab-activated', onTabActivated);
+  globalThis.addEventListener('pagehide', closeCompanion);
+  globalThis.addEventListener('pageshow', () => {
+    if (!host.hidden && state.view === 'companion') showCompanion();
+  });
   globalListenersBound = true;
 }
 
 function onTabActivated(event) {
-  if (event.detail?.name === 'integrations') void load();
+  if (event.detail?.name !== 'integrations') closeCompanion();
+  else if (state.view === 'companion') showCompanion();
+  else void load();
+}
+
+function showCompanion() {
+  companionPanel ??= mountCompanionTokens(host.querySelector('#int-companion'), notify);
+}
+
+function closeCompanion() {
+  companionPanel?.destroy();
+  companionPanel = undefined;
 }
 
 async function load() {
@@ -128,20 +149,22 @@ async function loadMissingProviderStatuses(controller, version) {
   }
 }
 
-function shell(showDescriptorNav) {
+function shell(showDescriptorNav, showCompanionNav) {
   return `
     <div class="int-bar">
       <span class="int-title">Integrations</span>
       <button class="btn btn-ghost" id="int-refresh" type="button">&#x21bb; Refresh</button>
     </div>
-    <p class="int-sub">Connect services for DollhouseMCP to use on your behalf. Credentials are stored encrypted and never shown.</p>
-    ${showDescriptorNav ? `
+    <p class="int-sub">Connect services for DollhouseMCP to use on your behalf.</p>
+    ${showDescriptorNav || showCompanionNav ? `
       <div class="int-nav" role="tablist" aria-label="Integration views">
         <button class="int-nav-item is-active" data-int-view="connections" role="tab" aria-selected="true" type="button">Connections</button>
-        <button class="int-nav-item" data-int-view="descriptors" role="tab" aria-selected="false" type="button">Custom integrations</button>
+        ${showDescriptorNav ? '<button class="int-nav-item" data-int-view="descriptors" role="tab" aria-selected="false" type="button">Custom integrations</button>' : ''}
+        ${showCompanionNav ? '<button class="int-nav-item" data-int-view="companion" role="tab" aria-selected="false" aria-controls="int-companion" type="button">Companion</button>' : ''}
       </div>` : ''}
     <div id="int-connections"></div>
-    <div id="int-descriptors" hidden></div>`;
+    <div id="int-descriptors" hidden></div>
+    <div id="int-companion" role="tabpanel" aria-label="Companion" hidden></div>`;
 }
 
 function renderConnections() {
@@ -265,23 +288,28 @@ function capabilityChips(status) {
 async function onHostClick(event) {
   const button = event.target.closest('button');
   if (!button || !host.contains(button)) return;
-  if (button.id === 'int-refresh') await load();
+  if (button.id === 'int-refresh') {
+    if (companionPanel) companionPanel.refresh();
+    else await load();
+  }
   if (button.dataset.intView) selectView(button.dataset.intView);
   if (button.dataset.connect) await connect(button.dataset.connect);
   if (button.dataset.disconnect) await disconnect(button.dataset.disconnect);
 }
 
 function selectView(view) {
-  state.view = view === 'descriptors' ? 'descriptors' : 'connections';
-  const showingDescriptors = state.view === 'descriptors';
-  host.querySelector('#int-connections').hidden = showingDescriptors;
-  host.querySelector('#int-descriptors').hidden = !showingDescriptors;
+  state.view = view;
+  for (const name of ['connections', 'descriptors', 'companion']) {
+    host.querySelector('#int-' + name).hidden = name !== view;
+  }
   for (const button of host.querySelectorAll('[data-int-view]')) {
     const active = button.dataset.intView === state.view;
     button.classList.toggle('is-active', active);
     button.setAttribute('aria-selected', String(active));
   }
-  if (showingDescriptors) descriptorManager?.show();
+  if (view === 'companion') showCompanion();
+  else closeCompanion();
+  if (view === 'descriptors') descriptorManager?.show();
 }
 
 async function connect(providerId) {

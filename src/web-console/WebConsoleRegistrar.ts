@@ -565,6 +565,7 @@ export class WebConsoleRegistrar {
     }
     return {
       companionRouter: createCompanionRouter({ auth, identity, windows, devices, approvals, ingest, challenges }),
+      companionTokens: ingest && { store: ingest.tokens, windows },
       qrLoginRouter: qrLoginRouter(challenges, windows), companionChallenges: challenges, companionPush,
     };
   }
@@ -927,7 +928,7 @@ export class WebConsoleRegistrar {
     const sessionExecutionReader = resolveSessionExecutionReader(container, database, this.options);
     const sessionGatekeeperReader = resolveSessionGatekeeperReader(container, database, this.options);
     const protectedCorrelationRateLimitStore = resolveRateLimitStore(container);
-    const companion = this.companionMount(container, stores.identityResolver, protectedCorrelationRateLimitStore);
+    const { companionTokens, ...companion } = this.companionMount(container, stores.identityResolver, protectedCorrelationRateLimitStore);
     const hostedHooks = this.registerHostedHooks(container, registry, database, stores, sessionActivationStateAdapter, sessionExecutionReader, opaqueValueHmacKey);
     const billing = await this.registerBilling(container, registry, database, stores);
     const telemetryQuery = resolveTelemetryQuery(container, database, this.options);
@@ -1132,6 +1133,7 @@ export class WebConsoleRegistrar {
       configuredIntegrationProviders,
     );
     registerRouteModule(registry, this.options, 'integrations', () => createIntegrationModule({
+      companionTokens,
       integrationStore: stores.integrationStore,
       descriptorStore: stores.integrationDescriptorStore,
       openApiSpecStore: stores.integrationOpenApiSpecStore,

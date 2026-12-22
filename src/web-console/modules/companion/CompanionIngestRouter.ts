@@ -13,7 +13,7 @@ function text(max: number) {
     .transform(value => value.normalize('NFC').trim()).pipe(z.string().min(1).max(max));
 }
 
-const tokenRequest = z.strictObject({
+export const tokenRequest = z.strictObject({
   label: text(128),
   source_scope: source,
   expires_in_days: z.number().int().min(1).max(365).default(30),

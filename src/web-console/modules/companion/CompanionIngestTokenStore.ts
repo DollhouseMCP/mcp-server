@@ -41,6 +41,15 @@ export class CompanionIngestTokenStore {
       .from(tokens).where(and(eq(tokens.userId, userId), isNull(tokens.revokedAt))));
   }
 
+  // The console shows history. Keep the mobile list's non-revoked contract intact.
+  listForConsole(userId: string) {
+    return withUserContext(this.db, userId, tx => tx.select({
+      ...metadata, last_used_at: tokens.lastUsedAt,
+      status: sql<string>`case when ${tokens.revokedAt} is not null then 'revoked'
+        when ${tokens.expiresAt} <= now() then 'expired' else 'active' end`,
+    }).from(tokens).where(eq(tokens.userId, userId)));
+  }
+
   async revoke(userId: string, tokenId: string): Promise<boolean> {
     const rows = await withUserContext(this.db, userId, tx => tx.update(tokens).set({ revokedAt: sql`now()` })
       .where(and(eq(tokens.userId, userId), eq(tokens.id, tokenId), isNull(tokens.revokedAt)))
