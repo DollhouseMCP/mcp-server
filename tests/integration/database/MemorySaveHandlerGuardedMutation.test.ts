@@ -1,3 +1,4 @@
+import { rejectGuardedDefinition } from '../../helpers/guardedAdmission.js';
 /** Actual guarded AQL requests on independently owned required-CI PostgreSQL fixtures. */
 import { describe, expect, it, jest } from '@jest/globals';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -115,6 +116,22 @@ function captureCandidate(manager: MemoryManager) {
 }
 
 requiredDescribe('actual guarded immediate AQL requests with owned PostgreSQL', () => {
+  it.each([['addEntry', 'preview'], ['addEntry', 'final'], ['clear', 'preview'], ['clear', 'final']])(
+    'checks guarded %s bytes at %s', (method, phase) => isolated('reader-check', async (f, makeManager) => {
+      const { manager, layer } = await makeManager();
+      const request = handler(manager, () => f.userId);
+      const before = await f.snapshot();
+      const write = jest.spyOn(layer, 'writeHeadIfCurrent');
+      const check = rejectGuardedDefinition(manager, phase);
+      try {
+        await expect(request.dispatch(method, {element_name: f.name, content: 'Fresh entry'})).rejects.toBeDefined();
+        check.verify();
+        expect(request.getPendingGuardedMutation(f.name)?.status).toBe(phase === 'preview' ? undefined : 'refused');
+        expect(write).not.toHaveBeenCalled();
+        expect(await f.snapshot()).toEqual(before);
+      } finally { check.restore(); write.mockRestore(); }
+    }));
+
   it('dispatch append and clear commit before receipt and preserve metadata, instructions and extensions', () => isolated(`append-clear`, async (f, makeManager, mark) => {
     const raw = `${f.raw}\ninstructions: Preserve instructions\nextensions:\n  evidence: preserved\n`;
     await f.layer.writeContent('memories', f.name, raw, { author: 'test-author', version: '1.0.0', description: '', tags: [] });

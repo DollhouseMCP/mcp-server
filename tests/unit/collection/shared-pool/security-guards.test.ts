@@ -40,7 +40,7 @@ describe('Security Guards', () => {
     let strategy: FileSharedPoolWriteStrategy;
 
     beforeEach(() => {
-      strategy = new FileSharedPoolWriteStrategy(tmpDir);
+      strategy = new FileSharedPoolWriteStrategy(tmpDir, () => Promise.resolve());
     });
 
     it('strips directory traversal from name (../../etc/passwd)', async () => {
@@ -72,7 +72,7 @@ describe('Security Guards', () => {
       await expect(strategy.writeElement(request, 'a'.repeat(64)))
         .rejects.toThrow('must contain a valid filename');
 
-      await expect(fs.readdir(path.join(tmpDir, 'personas'))).resolves.toEqual([]);
+      await expect(fs.readdir(path.join(tmpDir, 'personas'))).rejects.toMatchObject({code: 'ENOENT'});
     });
 
     it('rejects invalid element types', async () => {

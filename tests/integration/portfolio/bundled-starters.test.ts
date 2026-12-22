@@ -18,7 +18,7 @@ beforeAll(async () => {
   fixture = await createIntegrationContainer();
   const environment = jest.replaceProperty(process, 'env', { ...process.env, DOLLHOUSE_LOAD_TEST_DATA: 'true' });
   try {
-    await new DefaultElementProvider().populateDefaults(fixture.portfolioDir);
+    await new DefaultElementProvider({admitDefinition: fixture.container.resolve('DefinitionAdmission')}).populateDefaults(fixture.portfolioDir);
   } finally {
     environment.restore();
   }

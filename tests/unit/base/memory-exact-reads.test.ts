@@ -169,7 +169,9 @@ describe('exact stored-reference reads', () => {
     if (rootBody) await writeFile(path.join(dir, 'seedlike.yaml'), rootBody);
     const existing = await memories.findExistingSeedMemory('seedlike.yaml');
     expect(existing.getFilePath()).toBe(systemBody ? 'system/seedlike.yaml' : 'seedlike.yaml');
-    await expect(memories.prepareExistingSeedForInstall(existing, 'seedlike.yaml')).resolves.toBe(skips);
+    const selected = memories.seedRemoval(existing, 'seedlike.yaml');
+    expect(selected === false).toBe(skips);
+    if (selected) await memories.deleteExistingSeedMemory(selected);
     for (const reference of ['seedlike.yaml', 'system/seedlike.yaml']) {
       const present = reference === 'seedlike.yaml' ? rootBody !== undefined : systemBody !== undefined;
       expect([reference, await exists(reference)]).toEqual([reference, present && !(removed as readonly string[]).includes(reference)]);

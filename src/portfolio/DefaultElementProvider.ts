@@ -18,7 +18,8 @@ import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { readFrontmatter } from '../security/readFrontmatter.js';
 import { SecureYamlParser } from '../security/secureYamlParser.js';
-import { IFileOperationsService, isAbsentKindError, directoryExists } from '../services/FileOperationsService.js';
+import type { DefinitionAdmission } from '../elements/base/ElementLoader.js';
+import { createExclusiveBytes, IFileOperationsService, isAbsentKindError, directoryExists } from '../services/FileOperationsService.js';
 import { ContentValidator } from '../security/contentValidator.js';
 import { SECURITY_LIMITS } from '../security/constants.js';
 import { acceptedExtensions, ELEMENT_FILE_EXTENSIONS, isBundledElementFilename } from '../storage/elementFileExtensions.js';
@@ -57,6 +58,7 @@ const COPY_RETRY_ATTEMPTS = 3;
 const COPY_RETRY_DELAY = 100; // ms
 
 export interface DefaultElementProviderConfig {
+  admitDefinition: DefinitionAdmission;
   /** Custom data directory paths to search (checked before default paths) */
   customDataPaths?: string[];
   /** Whether to use default search paths after custom paths */
@@ -91,7 +93,8 @@ export class DefaultElementProvider {
   private static readonly metadataCache: Map<string, MetadataCacheEntry> = new Map();
   private static readonly MAX_CACHE_SIZE = 20; // MEMORY LEAK FIX: Further reduced cache size to prevent accumulation during performance tests
 
-  constructor(config?: DefaultElementProviderConfig) {
+  constructor(config: DefaultElementProviderConfig) {
+    if (!config?.admitDefinition) throw new Error('Default definition reader unavailable');
     const __filename = fileURLToPath(import.meta.url);
     this.__dirname = path.dirname(__filename);
 
@@ -242,15 +245,18 @@ export class DefaultElementProvider {
     await fs.mkdir(dirPath, { recursive: true });
   }
 
-  private async copyFileOp(sourcePath: string, destPath: string): Promise<void> {
-    if (this.fileOperations) {
-      return this.fileOperations.copyFile(sourcePath, destPath, {
-        source: 'DefaultElementProvider.copyFileOp',
-        exclusive: true,
+  private async copyFileOp(sourcePath: string, bytes: Buffer, destPath: string, created: () => void): Promise<void> {
+    if (!this.fileOperations) return createExclusiveBytes(destPath, bytes, created);
+    try {
+      await this.fileOperations.createExclusiveBytes(destPath, bytes, created);
+      SecurityMonitor.logSecurityEvent({
+        type: 'FILE_WRITTEN', severity: 'LOW', source: 'DefaultElementProvider.copyFileOp',
+        details: `File copied: ${path.basename(sourcePath)} -> ${path.basename(destPath)}`,
       });
+    } catch (error) {
+      logger.error(`Failed to copy file from ${sourcePath} to ${destPath}`, error);
+      throw error;
     }
-    const { promises: fs } = await import('node:fs');
-    await fs.copyFile(sourcePath, destPath, fs.constants.COPYFILE_EXCL);
   }
 
   private async chmodFile(filePath: string, mode: number): Promise<void> {
@@ -901,7 +907,7 @@ export class DefaultElementProvider {
           
           // Copy the file with verification
           
-          await this.copyFileWithVerification(sourcePath, destPath);
+          await this.copyFileWithVerification(sourcePath, destPath, elementType, normalizedFile.normalizedContent);
           copiedCount++;
           
           logger.debug(`[DefaultElementProvider] Copied ${elementType}: ${normalizedFile.normalizedContent}`);
@@ -987,42 +993,56 @@ export class DefaultElementProvider {
    * @param destPath Destination file path
    * @throws Error if copy fails after all retry attempts
    */
-  private async copyFileWithVerification(sourcePath: string, destPath: string): Promise<void> {
+  private async readSnapshot(source: string): Promise<Buffer> {
+    const { promises: fs } = await import('node:fs');
+    const handle = await fs.open(source, 'r');
+    try {
+      const { size } = await handle.stat();
+      if (size > FILE_CONSTANTS.MAX_FILE_SIZE) throw new Error('Default file exceeds size limit');
+      const bytes = Buffer.alloc(size + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      if (offset !== size) throw new Error('Default file size changed during read');
+      return bytes.subarray(0, size);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  private async verifySnapshot(snapshot: { bytes: Buffer; checksum: string }, destPath: string): Promise<void> {
+    const destStats = await this.statFile(destPath);
+    if (snapshot.bytes.length !== destStats.size) {
+      throw new Error(`Size mismatch after copy - source: ${snapshot.bytes.length} bytes, destination: ${destStats.size} bytes`);
+    }
+    const destChecksum = await this.calculateChecksum(destPath);
+    if (snapshot.checksum !== destChecksum) {
+      throw new Error(`Checksum mismatch after copy - source: ${snapshot.checksum}, destination: ${destChecksum}`);
+    }
+  }
+
+  private async copyFileWithVerification(sourcePath: string, destPath: string, type: ElementType, reference: string): Promise<void> {
     const outcome: { copied: boolean; lastError: Error | null } = { copied: false, lastError: null };
+    const admit = this.config.admitDefinition;
+    let snapshot: { bytes: Buffer; checksum: string } | undefined;
     const attempts = Array.from({ length: COPY_RETRY_ATTEMPTS }, (_, index) => index + 1);
     await visitSequentially(attempts.values(), async attempt => {
       if (outcome.copied) return;
       let created = false;
+      let checking = false;
       try {
-        // Copy the file
-        await this.copyFileOp(sourcePath, destPath);
-        created = true;
-
-        // Verify size matches
-        const [sourceStats, destStats] = await Promise.all([
-          this.statFile(sourcePath),
-          this.statFile(destPath)
-        ]);
-
-        if (sourceStats.size !== destStats.size) {
-          throw new Error(
-            `Size mismatch after copy - source: ${sourceStats.size} bytes, ` +
-            `destination: ${destStats.size} bytes`
-          );
+        if (!snapshot) {
+          const bytes = await this.readSnapshot(sourcePath);
+          checking = true;
+          await admit(type, bytes.toString(), reference);
+          snapshot = { bytes, checksum: createHash(FILE_CONSTANTS.CHECKSUM_ALGORITHM).update(bytes).digest('hex') };
+          checking = false;
         }
-
-        // Verify checksum matches for complete integrity
-        const [sourceChecksum, destChecksum] = await Promise.all([
-          this.calculateChecksum(sourcePath),
-          this.calculateChecksum(destPath)
-        ]);
-
-        if (sourceChecksum !== destChecksum) {
-          throw new Error(
-            `Checksum mismatch after copy - source: ${sourceChecksum}, ` +
-            `destination: ${destChecksum}`
-          );
-        }
+        await this.copyFileOp(sourcePath, snapshot.bytes, destPath, () => { created = true; });
+        await this.verifySnapshot(snapshot, destPath);
 
         // Set proper permissions
         try {
@@ -1037,13 +1057,13 @@ export class DefaultElementProvider {
         // Success - file copied and verified
         logger.debug(
           `[DefaultElementProvider] Successfully copied and verified: ${path.basename(sourcePath)}`,
-          { size: sourceStats.size, checksum: sourceChecksum.substring(0, 8) }
+          { size: snapshot.bytes.length, checksum: snapshot.checksum.substring(0, 8) }
         );
         outcome.copied = true;
         return;
 
       } catch (error) {
-        if (!created && (error as NodeJS.ErrnoException).code === 'EEXIST') throw error;
+        if (checking || (snapshot && !created && (error as NodeJS.ErrnoException).code === 'EEXIST')) throw error;
         outcome.lastError = error as Error;
 
         if (created) {

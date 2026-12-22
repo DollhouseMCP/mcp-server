@@ -88,7 +88,7 @@ import type { MetadataService } from '../../services/MetadataService.js';
 // Composed services
 import { type CachePublicationLease, ElementCache } from './ElementCache.js';
 import { ElementEventCoordinator } from './ElementEventCoordinator.js';
-import { ElementLoader } from './ElementLoader.js';
+import { ElementLoader, type ReaderObserver } from './ElementLoader.js';
 import { ElementPersister, type DefinitionSourceFrame } from './ElementPersister.js';
 import { ElementListOperations } from './ElementListOperations.js';
 import { ElementResolver, type CallerTextKind, type ResolvedDefinition } from './ElementResolver.js';
@@ -342,7 +342,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     element: T,
     filePath: string,
     parsedData?: { data: Record<string, unknown>; content: string },
-    options?: { suppressLoadPolicy?: boolean },
+    options?: { suppressLoadPolicy?: boolean; trial?: boolean },
   ): Promise<void>;
   protected beforeSave?(element: T, filePath: string): Promise<void>;
   protected captureLoadedContent?(element: T, content: string, filePath: string): void;
@@ -462,12 +462,12 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     const loaderHost = {
       get elementType() { return self.elementType; },
       get elementDir() { return self.elementDir; },
-      parseContent: (c: string) => this.parseContent(c),
+      parseContent: (c: string, observe?: ReaderObserver) => this.parseContent(c, observe),
       migrateMetadataDefaults: (d: Record<string, unknown>, fp: string) => this.migrateMetadataDefaults(d, fp),
-      parseMetadata: (d: any) => this.parseMetadata(d),
-      createElement: (m: T['metadata'], c: string, options?: { quietMemory?: boolean }) => this.createElement(m, c, options),
+      parseMetadata: (d: any, trial?: boolean) => this.parseStoredMetadata(d, trial),
+      createElement: (m: T['metadata'], c: string, options?: { quietMemory?: boolean; trial?: boolean }) => this.createElement(m, c, options),
       captureLoadedContent: (el: T, content: string, fp: string) => this.captureLoadedContent?.(el, content, fp),
-      afterLoad: (el: T, fp: string, pd?: { data: Record<string, unknown>; content: string }, options?: { suppressLoadPolicy?: boolean }) =>
+      afterLoad: (el: T, fp: string, pd?: { data: Record<string, unknown>; content: string }, options?: { suppressLoadPolicy?: boolean; trial?: boolean }) =>
         this.afterLoad ? this.afterLoad(el, fp, pd, options) : Promise.resolve(),
       onLoadError: (fp: string, err: unknown) => this.onLoadError?.(fp, err),
       getElementLabel: () => this.getElementLabel(),
@@ -498,7 +498,9 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
       canDelete: (el: T) => this.canDelete ? this.canDelete(el) : Promise.resolve({ allowed: true }),
       canDeleteRepair: (identity: string, reason: string, storedName?: string) => this.canDeleteRepair(identity, reason, storedName),
       onSaveError: (el: T, fp: string, err: unknown) => this.onSaveError?.(el, fp, err),
-      createBackupBeforeSave: (ap: string) => this.createBackupBeforeSave(ap),
+      normalizeReference: (fp: string) => this.normalizeReference(fp),
+      validateStoragePath: (ap: string, fp: string) => this.validateStoragePath(ap, fp),
+      createBackupBeforeSave: (ap: string, allocation?: ElementSaveOptions['generatedMemoryAllocation']) => this.createBackupBeforeSave(ap, allocation),
       createBackupBeforeDelete: (ap: string, onCommitted?: () => void) => this.createBackupBeforeDelete(ap, onCommitted),
       getElementLabel: () => this.getElementLabel(),
       getElementLabelCapitalized: () => this.getElementLabelCapitalized(),
@@ -749,15 +751,36 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
 
   /** Judge the writer's normalized metadata without publishing the candidate. */
   async validatePreparedRequest(element: T, reference = '', fieldPrefix = ''): Promise<void> {
-    await this.beforeSave?.(element, reference);
+    const serialized = await this.validatedSerialization(element, reference, fieldPrefix, true);
+    try {
+      await this.assertDefinitionReadable(serialized, reference);
+    } catch (error) {
+      if (!fieldPrefix || !(error instanceof ElementRequestValidationError)) throw error;
+      throw new ElementRequestValidationError(error.errors, error.issues.map(issue => ({
+        ...issue, path: this.requestIssuePath(issue.path, fieldPrefix),
+      })));
+    }
+  }
+
+  private requestIssuePath(field: string, prefix: string): string {
+    return field.startsWith(prefix) || ['name', 'metadata', 'content'].includes(field) ? field : prefix + field;
+  }
+
+  assertDefinitionReadable(content: string, reference: string): Promise<void> {
+    return this._loader.assertDefinitionReadable(content, reference);
+  }
+
+  private async validatedSerialization(element: T, reference: string, fieldPrefix: string, publication = false): Promise<string> {
+    if (publication) await this.prepareElementForSave(element, reference);
+    else await this.beforeSave?.(element, reference);
     const serialized = await this.serializeElement(element);
     try {
       this.validateSerializedContent(serialized);
+      return serialized;
     } catch (error) {
       const issue = contentRejectionIssue(error);
       if (!issue) throw error;
-      const path = issue.path === 'name' || issue.path === 'metadata' || issue.path === 'content'
-        ? issue.path : `${fieldPrefix}${issue.path}`;
+      const path = this.requestIssuePath(issue.path, fieldPrefix);
       throw refusedElementContent({...issue, path});
     }
   }
@@ -767,7 +790,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     let element: T;
     try {
       element = await this.prepareOrdinaryDefinition(content, write);
-      await this.validatePreparedRequest(element, write.kind === 'create' ? write.path ?? '' : write.target.path, fieldPrefix);
+      await this.validatedSerialization(element, write.kind === 'create' ? write.path ?? '' : write.target.path, fieldPrefix);
     }
     catch (cause) {
       if (cause instanceof ElementRequestValidationError) throw cause;
@@ -1308,7 +1331,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
    * Create a backup before overwriting an existing file.
    * Subclasses can override to no-op (e.g. MemoryManager has its own backup system).
    */
-  protected async createBackupBeforeSave(absolutePath: string): Promise<void> {
+  protected async createBackupBeforeSave(absolutePath: string, _allocation?: ElementSaveOptions['generatedMemoryAllocation']): Promise<void> {
     const backupService = this.resolveBackupService();
     if (!backupService) return;
     await backupService.backupBeforeSave(absolutePath, this.elementType);
@@ -1721,13 +1744,16 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
    */
   protected async normalizeAndValidatePath(filePath: string): Promise<{ relativePath: string; absolutePath: string }> {
     const paths = this.normalizeReference(filePath);
-    if (isWritableStorageLayer(this.storageLayer)) return paths;
+    if (!isWritableStorageLayer(this.storageLayer)) await this.validateStoragePath(paths.absolutePath, filePath);
+    return paths;
+  }
+
+  private async validateStoragePath(absolutePath: string, filePath: string): Promise<void> {
     try {
-      await PathValidator.validateElementPathOnly(paths.absolutePath, this.elementDir);
+      await PathValidator.validateElementPathOnly(absolutePath, this.elementDir);
     } catch (error) {
       throw callerReadFailure(this.pathRejection(error), filePath);
     }
-    return paths;
   }
 
   /**
@@ -1864,7 +1890,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
    * Default: SecureYamlParser.safeMatter() for markdown with YAML frontmatter.
    * Subclasses override for different formats (e.g., MemoryManager for pure YAML).
    */
-  protected parseContent(content: string): { data: Record<string, unknown>; content: string } {
+  protected parseContent(content: string, _observe?: ReaderObserver): { data: Record<string, unknown>; content: string } {
     const contentContext = ELEMENT_TYPE_TO_CONTEXT[this.elementType];
     const parsed = SecureYamlParser.safeMatter(content, undefined, { contentContext });
     return { data: parsed.data as Record<string, unknown>, content: parsed.content };
@@ -1959,11 +1985,15 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
    */
   protected abstract parseMetadata(data: any): Promise<T['metadata']>;
 
+  protected parseStoredMetadata(data: Record<string, unknown>, _trial?: boolean): Promise<T['metadata']> {
+    return this.parseMetadata(data);
+  }
+
   /**
    * Create an element instance from metadata and content.
    * Subclasses implement element-specific construction.
    */
-  protected abstract createElement(metadata: T['metadata'], content: string, options?: { quietMemory?: boolean }): T;
+  protected abstract createElement(metadata: T['metadata'], content: string, options?: { quietMemory?: boolean; trial?: boolean }): T;
 
   /**
    * Serialize an element to file content.

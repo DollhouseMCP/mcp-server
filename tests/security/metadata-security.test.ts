@@ -20,6 +20,7 @@ describe('Metadata Detection Security Tests', () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'metadata-security-test-'));
 
     provider = new DefaultElementProviderClass({
+      admitDefinition: () => Promise.resolve(),
       loadTestData: false,
       useDefaultPaths: false,
       customDataPaths: [tempDir]

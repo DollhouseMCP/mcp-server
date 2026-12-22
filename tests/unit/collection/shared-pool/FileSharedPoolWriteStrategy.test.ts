@@ -24,12 +24,30 @@ describe('FileSharedPoolWriteStrategy', () => {
   });
 
   beforeEach(async () => {
-    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'shared-pool-write-'));
-    strategy = new FileSharedPoolWriteStrategy(tmpDir);
+    tmpDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'shared-pool-write-')));
+    strategy = new FileSharedPoolWriteStrategy(tmpDir, () => Promise.resolve());
   });
 
   afterEach(async () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it.each(['dir/sub/entry', 'dir\\sub\\entry.md'])('checks the safe basename before creating a directory for %s', async name => {
+    const request = makeRequest({name});
+    const rejection = new Error('Definition cannot be loaded');
+    const guarded = new FileSharedPoolWriteStrategy(tmpDir, async (type, content, reference) => {
+      expect([type, content, reference]).toEqual(['personas', request.content, 'entry.md']);
+      throw rejection;
+    });
+    await expect(guarded.writeElement(request, 'a'.repeat(64))).rejects.toBe(rejection);
+    expect(await fs.readdir(tmpDir)).toEqual([]);
+  });
+
+  it('preserves the directory failure for a valid install into a blocked type directory', async () => {
+    const blocker = path.join(tmpDir, 'personas');
+    await fs.writeFile(blocker, 'occupied');
+    await expect(strategy.writeElement(makeRequest(), 'a'.repeat(64))).rejects.toMatchObject({syscall: 'mkdir', path: blocker});
+    expect(await fs.readFile(blocker, 'utf8')).toBe('occupied');
   });
 
   it('writes element content to shared/<type>/<name>.md', async () => {
@@ -97,7 +115,7 @@ describe('FileSharedPoolWriteStrategy', () => {
       'a'.repeat(64),
     )).rejects.toThrow('must contain a valid filename');
 
-    await expect(fs.readdir(path.join(tmpDir, 'personas'))).resolves.toEqual([]);
+    await expect(fs.readdir(path.join(tmpDir, 'personas'))).rejects.toMatchObject({code: 'ENOENT'});
   });
 
   it('rejects a type directory symlink that escapes the shared-pool root', async () => {

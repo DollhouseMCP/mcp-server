@@ -75,6 +75,28 @@ describe('TemplateManager', () => {
     delete process.env.DOLLHOUSE_PORTFOLIO_DIR;
   });
 
+  it('keeps ordinary path validation when passed a memory allocation marker', async () => {
+    const blocker = path.join(testDir, 'templates', 'blocked');
+    await fs.writeFile(blocker, 'occupied');
+    const template = new Template({name: 'Valid', description: 'A template'}, 'Content', metadataService);
+    const marker = {failed: false};
+    // A child of a regular file can look absent to lstat. Only then does
+    // ordinary path validation reach the native directory creation failure.
+    const inspection = await fs.lstat(path.join(blocker, 'valid.md')).then(
+      () => undefined, (error: NodeJS.ErrnoException) => error.code);
+    const save = manager.save(template, 'blocked/valid.md', {generatedMemoryAllocation: marker});
+    if (inspection === 'ENOENT') {
+      const failure = await save.catch((error: Error) => error);
+      expect(failure).toMatchObject({syscall: 'mkdir', path: blocker});
+      await expect(fs.mkdir(blocker, {recursive: true})).rejects.toMatchObject({ ...failure, message: (failure as Error).message });
+    } else {
+      expect(inspection).toBe('ENOTDIR');
+      await expect(save).rejects.toMatchObject({name: 'ElementUnreadableError'});
+    }
+    expect(marker.failed).toBe(false);
+    expect(await fs.readFile(blocker, 'utf8')).toBe('occupied');
+  });
+
   describe('importElement', () => {
     it('should import from JSON format', async () => {
       const jsonData = JSON.stringify({

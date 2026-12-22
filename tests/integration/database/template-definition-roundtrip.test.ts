@@ -49,16 +49,6 @@ describe.each(['file', 'database'])('%s template authored definition round trip'
     return layer.readContent(rows[0].filePath);
   }
 
-  function expectRoundTrip(actual: string, expected: string): void {
-    // Beta template load+save adds one separator newline before the body (#759).
-    // Remove exactly that one newline; every metadata and remaining body byte stays exact.
-    const delimiter = actual.indexOf('\n---\n');
-    expect(delimiter).toBeGreaterThan(0);
-    const bodyStart = delimiter + '\n---\n'.length;
-    expect(actual[bodyStart]).toBe('\n');
-    expect(actual.slice(0, bodyStart) + actual.slice(bodyStart + 1)).toBe(expected);
-  }
-
   it('preserves exact authored serialized bytes through create and replace', async () => {
     const element = await manager.writeDefinitionContent(serialized, {kind: 'create', path: filename});
     expect(element.instructions).toBe(instructions);
@@ -103,6 +93,6 @@ describe.each(['file', 'database'])('%s template authored definition round trip'
     expect(element.instructions).toBe(instructions);
     expect(element.metadata.created).toBe(created);
     await manager.save(element, filename);
-    expectRoundTrip(await stored(), serialized);
+    expect(await stored()).toBe(serialized);
   });
 });

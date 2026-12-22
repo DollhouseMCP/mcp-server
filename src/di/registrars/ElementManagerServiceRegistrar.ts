@@ -23,6 +23,8 @@ import { DatabaseTenantMemoryRegistry } from '../../storage/DatabaseTenantMemory
 
 import { PACKAGE_VERSION } from '../../generated/version.js';
 import { getValidatedMaxBackupsPerElement, STORAGE_LAYER_CONFIG } from '../../config/performance-constants.js';
+import { assertDefinitionReadable, type DefinitionAdmission } from '../../elements/base/ElementLoader.js';
+import { MemoryDefinitionReader } from '../../elements/memories/MemoryDefinitionReader.js';
 import { PortfolioManager, ElementType } from '../../portfolio/PortfolioManager.js';
 import { MigrationManager } from '../../portfolio/MigrationManager.js';
 import { PersonaManager } from '../../persona/PersonaManager.js';
@@ -75,6 +77,19 @@ export class ElementManagerServiceRegistrar {
     container.register('SessionElementEventDispatcher', () => container.resolve('ElementEventDispatcher'), { scope: 'session' });
 
     // PORTFOLIO & MANAGERS
+    container.register<DefinitionAdmission>('DefinitionAdmission', () => async (type, content, reference) => {
+      if (type === ElementType.MEMORY && container.hasRegistration('DatabaseTenantMemoryRegistry')) {
+        const reader = new MemoryDefinitionReader({
+          validationRegistry: container.resolve('ValidationRegistry'),
+          serializationService: container.resolve('SerializationService'),
+          metadataService: container.resolve('MetadataService'),
+        });
+        return assertDefinitionReadable(reader, content, reference);
+      }
+      const manager = container.resolve<ElementManagerLookup>('ElementManagerLookup').managerFor(type as ElementType);
+      return manager.assertDefinitionReadable(content, reference);
+    });
+
     container.register('PortfolioManager', () => {
       // Phase 4.5 follow-up: inject PathService + ContextTracker so
       // getElementDir(type) routes through the per-user resolver when a
@@ -96,7 +111,7 @@ export class ElementManagerServiceRegistrar {
       return new PortfolioManager(
         container.resolve('FileOperationsService'),
         config,
-        { pathService, contextTracker },
+        { pathService, contextTracker, admitDefinition: container.resolve('DefinitionAdmission') },
       );
     });
 

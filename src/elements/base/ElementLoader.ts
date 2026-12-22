@@ -9,6 +9,11 @@
  * Every stored-reference failure it meets is classified into the read contract (ElementReadError).
  */
 
+import { withOrdinaryReadPolicy } from '../../security/reviewedImportRules.js';
+import { contentRejectionIssue } from '../../security/contentRejection.js';
+import { refusedElementContent } from '../../services/validation/ElementRequestValidationError.js';
+import { ApplicationError, ErrorCategory } from '../../utils/ErrorHandler.js';
+import { ValidationErrorCodes } from '../../utils/errorCodes.js';
 import { randomUUID } from 'node:crypto';
 import { ElementMissingError, ElementReadError, clientReadFailureReason, elementReadFailure, isRejectedDefinition } from './ElementReadError.js';
 import { assertExactReferenceEvidence, couldHoldElementName } from './ElementNameEvidence.js';
@@ -32,12 +37,12 @@ export type ElementTypeToContext = Partial<Record<ElementType, 'persona' | 'skil
 export interface ElementLoaderHost<T extends IElement> {
   readonly elementType: ElementType;
   readonly elementDir: string;
-  parseContent(content: string): { data: Record<string, unknown>; content: string };
+  parseContent(content: string, observe?: ReaderObserver): { data: Record<string, unknown>; content: string };
   migrateMetadataDefaults(data: Record<string, unknown>, filePath: string): void;
-  parseMetadata(data: any): Promise<T['metadata']>;
-  createElement(metadata: T['metadata'], content: string, options?: { quietMemory?: boolean }): T;
+  parseMetadata(data: any, trial?: boolean): Promise<T['metadata']>;
+  createElement(metadata: T['metadata'], content: string, options?: ReconstructionOptions): T;
   captureLoadedContent?(element: T, content: string, filePath: string): void;
-  afterLoad?(element: T, filePath: string, parsedData?: { data: Record<string, unknown>; content: string }, options?: { suppressLoadPolicy?: boolean }): Promise<void>;
+  afterLoad?(element: T, filePath: string, parsedData?: { data: Record<string, unknown>; content: string }, options?: ReconstructionOptions): Promise<void>;
   onLoadError?(filePath: string, error: unknown): void;
   getElementLabel(): string;
   getElementLabelCapitalized(): string;
@@ -47,6 +52,62 @@ export interface ElementLoaderHost<T extends IElement> {
 // Diagnostic buckets are reconstructible: an evicted caller's next failed load
 // records the failure again. Bound namespace churn without retaining every user.
 export const MAX_LOAD_FAILURE_NAMESPACES = 128;
+
+export type DefinitionAdmission = (type: string, content: string, reference: string) => Promise<void>;
+
+export type ReaderObserver = (stage: 'agent-file-size' | 'frontmatter') => void;
+interface ReconstructionOptions {
+  quietMemory?: boolean;
+  suppressLoadPolicy?: boolean;
+  captureReadSnapshot?: boolean;
+  partial?: boolean;
+  trial?: boolean;
+  observe?: ReaderObserver;
+}
+
+export type DefinitionReader<T extends IElement> = Pick<ElementLoaderHost<T>,
+  'parseContent' | 'migrateMetadataDefaults' | 'parseMetadata' | 'createElement' | 'captureLoadedContent' | 'afterLoad'>;
+
+async function reconstructDefinition<T extends IElement>(host: DefinitionReader<T>, content: string,
+  reference: string, options?: ReconstructionOptions): Promise<T> {
+  const parsed = host.parseContent(content, options?.observe);
+  host.migrateMetadataDefaults(parsed.data, reference);
+  const metadata = await host.parseMetadata(parsed.data, options?.trial);
+  const element = host.createElement(metadata, parsed.content, options);
+  if (!options?.partial && options?.captureReadSnapshot !== false) host.captureLoadedContent?.(element, content, reference);
+  element.importDefinitionExtensions?.(parsed.data.extensions);
+  if (!options?.partial) await host.afterLoad?.(element, reference, parsed, options);
+  return element;
+}
+
+function refusalField(error: unknown, checkingSize: boolean): string | undefined {
+  if (checkingSize) return 'content';
+  const marked = contentRejectionIssue(error);
+  if (marked) return marked.path;
+  if (!(error instanceof ApplicationError) || error.category !== ErrorCategory.VALIDATION_ERROR) return undefined;
+  switch (error.code) {
+    case ValidationErrorCodes.TEMPLATE_TOO_LARGE: return 'content';
+    case ValidationErrorCodes.INVALID_INCLUDE_PATH: return 'metadata.includes';
+    case ValidationErrorCodes.TOO_MANY_VARIABLES: return 'metadata.variables';
+    default: return undefined;
+  }
+}
+
+export async function assertDefinitionReadable<T extends IElement>(host: DefinitionReader<T>, content: string,
+  reference: string): Promise<void> {
+  let checkingSize = false;
+  try {
+    // Read the text as UTF-8 storage returns it, with unpaired surrogates replaced by U+FFFD.
+    await withOrdinaryReadPolicy(() => reconstructDefinition(host, Buffer.from(content).toString(), reference, {
+      trial: true, quietMemory: true, captureReadSnapshot: false, suppressLoadPolicy: true,
+      observe: stage => { checkingSize = stage === 'agent-file-size'; },
+    }));
+  } catch (error) {
+    const path = refusalField(error, checkingSize);
+    if (!path) throw error;
+    throw refusedElementContent({path, reason: 'definition_unreadable', message: 'The saved definition could not be loaded.'});
+  }
+}
 
 export class ElementLoader<T extends IElement> {
   /** Elements that exist on disk but failed validation during load. */
@@ -141,16 +202,7 @@ export class ElementLoader<T extends IElement> {
       // Observed before the bytes are read: a later change makes the check fail, never pass stale.
       const version = await this.storageLayer.readCacheVersion(relativePath);
       const content = await this.readContent(relativePath);
-      const parsed = this.host.parseContent(content);
-      this.host.migrateMetadataDefaults(parsed.data, relativePath);
-      const metadata = await this.host.parseMetadata(parsed.data);
-      const element = this.host.createElement(metadata, parsed.content);
-      this.host.captureLoadedContent?.(element, content, relativePath);
-      element.importDefinitionExtensions?.(parsed.data.extensions);
-
-      if (this.host.afterLoad) {
-        await this.host.afterLoad(element, relativePath, parsed);
-      }
+      const element = await reconstructDefinition(this.host, content, relativePath);
 
       this.cache.cacheElement(element, relativePath, lease, version);
 
@@ -206,29 +258,20 @@ export class ElementLoader<T extends IElement> {
   /** Hydrate the exact bytes paired with a guarded update snapshot. */
   async loadDefinitionFromContent(content: string, relativePath: string): Promise<T> {
     try {
-      const parsed = this.host.parseContent(content);
-      this.host.migrateMetadataDefaults(parsed.data, relativePath);
-      const metadata = await this.host.parseMetadata(parsed.data);
-      const element = this.host.createElement(metadata, parsed.content);
-      element.importDefinitionExtensions?.(parsed.data.extensions);
-      return element;
+      return await reconstructDefinition(this.host, content, relativePath, { partial: true });
     } catch (cause) {
       throw elementReadFailure(cause, relativePath);
     }
   }
 
+  assertDefinitionReadable(content: string, reference: string): Promise<void> {
+    return assertDefinitionReadable(this.host, content, reference);
+  }
+
   /** Hydrate a same-read snapshot completely without reading storage or publishing cache state. */
   async hydrateDefinitionFromContent(content: string, relativePath: string, options?: { captureReadSnapshot?: boolean; suppressLoadPolicy?: boolean; quietMemory?: boolean }): Promise<T> {
     try {
-      const parsed = this.host.parseContent(content);
-      this.host.migrateMetadataDefaults(parsed.data, relativePath);
-      const metadata = await this.host.parseMetadata(parsed.data);
-      const element = this.host.createElement(metadata, parsed.content, options);
-      // Incoming definitions are not evidence of bytes observed in storage.
-      if (options?.captureReadSnapshot !== false) this.host.captureLoadedContent?.(element, content, relativePath);
-      element.importDefinitionExtensions?.(parsed.data.extensions);
-      if (this.host.afterLoad) await this.host.afterLoad(element, relativePath, parsed, options);
-      return element;
+      return await reconstructDefinition(this.host, content, relativePath, options);
     } catch (cause) {
       throw elementReadFailure(cause, relativePath);
     }
@@ -326,12 +369,7 @@ export class ElementLoader<T extends IElement> {
       if (cached) return cached;
 
       const raw = await this.readContent(reference);
-      const parsed = this.host.parseContent(raw);
-      this.host.migrateMetadataDefaults(parsed.data, reference);
-      const metadata = await this.host.parseMetadata(parsed.data);
-      const element = this.host.createElement(metadata, parsed.content);
-      element.importDefinitionExtensions?.(parsed.data.extensions);
-      return element;
+      return await reconstructDefinition(this.host, raw, reference, { partial: true });
     } catch (cause) {
       throw elementReadFailure(cause, reference);
     }

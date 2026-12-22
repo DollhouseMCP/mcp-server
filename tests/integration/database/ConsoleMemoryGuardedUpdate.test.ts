@@ -1,3 +1,4 @@
+import { rejectGuardedDefinition } from '../../helpers/guardedAdmission.js';
 /** Actual dormant console UPDATE on uniquely owned required-CI PostgreSQL fixtures. */
 import { describe, expect, it, jest } from '@jest/globals';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -249,6 +250,59 @@ requiredDescribe('actual guarded console memory UPDATE with owned PostgreSQL', (
     expect(response?.content).toBe(subsequent?.content);
     expect(legacy).not.toHaveBeenCalled();
     expect(importFallback).not.toHaveBeenCalled();
+  }));
+
+  it.each([['update', 'preview'], ['update', 'final'], ['import', 'preview'], ['import', 'final']])(
+    'checks guarded %s using the stored YAML name at %s', (route, phase) => isolated('reader-check', async context => {
+      const {f, manager, layer, store} = context;
+      const data = yaml.load(f.raw, {schema: yaml.JSON_SCHEMA}) as Record<string, unknown>;
+      const storedName = route === 'update' ? 'R&D' : 'RD';
+      data.name = storedName;
+      data.unique_id = f.memoryId;
+      await f.layer.writeContent('memories', f.name, yaml.dump(data),
+        {author: 'test-author', version: '1.0.0', description: '', tags: []});
+      await f.maintenance`UPDATE public.elements SET name='RD' WHERE id=${f.memoryId}::uuid`;
+      const observed = (await store.findByName(f.userId, 'memories', 'rd'))!;
+      const before = await f.snapshot();
+      const write = jest.spyOn(layer, 'writeHeadIfCurrent');
+      const check = rejectGuardedDefinition(manager, phase);
+      const publish = async () => {
+        if (route === 'update') return store.update({...input(context, observed.contentHash), canonicalName: 'rd', displayName: storedName});
+        const prepared = await store.prepareImport({userId: f.userId, type: 'memories', name: 'RD', displayName: storedName,
+          metadata: {description: 'Checked replacement'}, content: observed.content, tags: [], now: new Date()}, observed, true);
+        return prepared.publish();
+      };
+      try {
+        await expect(publish()).rejects.toThrow('Cannot reconstruct memory');
+        for (const text of check.verify()) expect(text).toContain(storedName);
+        expect(store.getPendingGuardedUpdate(f.userId, 'rd')?.status).toBe(phase === 'preview' ? undefined : 'refused');
+        expect(write).not.toHaveBeenCalled();
+        expect(await f.snapshot()).toEqual(before);
+      } finally { check.restore(); write.mockRestore(); }
+    }));
+
+  it('refuses a guarded import with distinct YAML and row names before admission', () => isolated('import-name', async context => {
+    const {f, manager, layer, store} = context;
+    const data = yaml.load(f.raw, {schema: yaml.JSON_SCHEMA}) as Record<string, unknown>;
+    await f.layer.writeContent('memories', f.name, yaml.dump({...data, name: 'R&D', unique_id: f.memoryId}),
+      {author: 'test-author', version: '1.0.0', description: '', tags: []});
+    await f.maintenance`UPDATE public.elements SET name='RD' WHERE id=${f.memoryId}::uuid`;
+    const observed = (await store.findByName(f.userId, 'memories', 'rd'))!;
+    expect(observed).toMatchObject({name: 'RD', displayName: 'R&D'});
+    const before = await f.snapshot();
+    const prepare = jest.spyOn(manager, 'prepareGuardedMemoryReplacement');
+    const admit = jest.spyOn(manager, 'assertDefinitionReadable');
+    const dispatch = jest.spyOn(manager, 'saveForGuardedOperation');
+    const write = jest.spyOn(layer, 'writeHeadIfCurrent');
+    await expect(store.prepareImport({userId: f.userId, type: 'memories', name: 'RD', displayName: 'R&D',
+      metadata: {description: 'Checked replacement'}, content: observed.content, tags: [], now: new Date()}, observed, true))
+      .rejects.toBeInstanceOf(PortfolioElementRenameUnsupportedError);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(admit).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(store.getPendingGuardedUpdate(f.userId, 'rd')).toBeUndefined();
+    expect(await f.snapshot()).toEqual(before);
   }));
 
   it('preserves legacy YAML name with admitted logical row identity and refuses a mismatched raw row', () => isolated('legacy-name', async context => {

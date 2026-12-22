@@ -124,7 +124,7 @@ it('memory populateLoadedMemory treats its entries hydration as a runtime copy',
   const manager = owners.lookup.managerFor(ElementType.MEMORY) as any;
   const memory = await manager.importElement(document(ElementType.MEMORY, {custom: 'kept'}));
   memory.extensions.lateRuntime = 'ephemeral';
-  manager.populateLoadedMemory(memory, {data: {entries: [{id: 'entry', content: 'Body', timestamp: '2020-01-01T00:00:00Z'}]}, content: ''});
+  await manager.afterLoad(memory, 'sample.yaml', {data: {entries: [{id: 'entry', content: 'Body', timestamp: '2020-01-01T00:00:00Z'}]}, content: ''});
   expect(memory.persistedExtensionFields()).toEqual({extensions: {custom: 'kept'}});
   expect((yaml.load(await manager.serializeElement(memory)) as any).extensions).toEqual({custom: 'kept'});
 });

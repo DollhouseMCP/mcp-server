@@ -1,3 +1,4 @@
+import { ElementRequestValidationError, refusedElementContent } from '../../../../src/services/validation/ElementRequestValidationError.js';
 import { ElementType } from '../../../../src/portfolio/types.js';
 import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 
@@ -56,6 +57,16 @@ describe('upgradeElement helper', () => {
       [ElementType.TEMPLATE]: mockContext.templateManager, [ElementType.AGENT]: mockContext.agentManager,
       [ElementType.MEMORY]: mockContext.memoryManager, [ElementType.ENSEMBLE]: mockContext.ensembleManager,
     } as Record<string, unknown>)[type];
+  });
+
+  it('preserves a loader refusal as a typed request error on upgrade', async () => {
+    const manager = makeManager(makeElement({instructions: 'Old instructions'}));
+    mockContext.skillManager = manager as any;
+    const refusal = refusedElementContent({reason: 'definition_unreadable', path: 'content', message: 'Cannot reload'});
+    manager.replaceEditedElement.mockRejectedValueOnce(refusal);
+    const result = upgradeElement(mockContext, {name: 'test-element', type: 'skills', instructions_override: 'Updated'});
+    await expect(result).rejects.toBeInstanceOf(ElementRequestValidationError);
+    await expect(result).rejects.toMatchObject({code: 'element_request_invalid', issues: refusal.issues});
   });
 
   it('clears a v1 override with an explicitly checked empty string', async () => {

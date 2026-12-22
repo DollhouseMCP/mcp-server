@@ -25,6 +25,7 @@ function createMockContainer(overrides?: {
       registrations.set(name, factory as () => unknown);
     },
     resolve<T>(name: string): T {
+      if (name === 'DefinitionAdmission') return (() => Promise.resolve()) as T;
       const factory = registrations.get(name);
       if (!factory) throw new Error(`Service '${name}' not registered`);
       return factory() as T;

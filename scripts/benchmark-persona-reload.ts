@@ -9,6 +9,8 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { StorageServiceRegistrar } from '../src/di/registrars/StorageServiceRegistrar.js';
+import { DollhouseContainer } from '../src/di/Container.js';
 import { PersonaManager } from '../src/persona/PersonaManager.js';
 import { PortfolioManager, ElementType } from '../src/portfolio/PortfolioManager.js';
 import { FileLockManager } from '../src/security/fileLockManager.js';
@@ -72,11 +74,24 @@ async function main() {
   // Setup - create dependencies
   await fs.mkdir(TEST_DIR, { recursive: true });
 
-  const fileLockManager = new FileLockManager();
-  const fileOperations = new FileOperationsService(fileLockManager);
-  const portfolioManager = new PortfolioManager(fileOperations, { baseDir: TEST_DIR });
-  await portfolioManager.initialize();
+  process.env.DOLLHOUSE_PORTFOLIO_DIR = TEST_DIR;
+  // The managers used to admit bundled defaults must not replay setup writes
+  // while the benchmark times explicit reloads on its own persona manager.
+  process.env.DOLLHOUSE_ENABLE_FILE_WATCHER = 'false';
+  const container = new DollhouseContainer();
+  try {
+    await new StorageServiceRegistrar().bootstrapAndRegister(container);
+    const portfolioManager = container.resolve<PortfolioManager>('PortfolioManager');
+    await portfolioManager.initialize();
+    await runBenchmark(portfolioManager, container.resolve('FileLockManager'), container.resolve('FileOperationsService'));
+  } finally {
+    await container.dispose();
+    await fs.rm(TEST_DIR, { recursive: true, force: true });
+    console.log('Cleaned up test directory\n');
+  }
+}
 
+async function runBenchmark(portfolioManager: PortfolioManager, fileLockManager: FileLockManager, fileOperations: FileOperationsService) {
   const personasDir = portfolioManager.getElementDir(ElementType.PERSONA);
   const personaImporter = new PersonaImporter(personasDir, null, fileLockManager, fileOperations);
   const notifier = new StateChangeNotifier();
@@ -181,8 +196,6 @@ async function main() {
   } finally {
     // Cleanup
     await personaManager.dispose();
-    await fs.rm(TEST_DIR, { recursive: true, force: true });
-    console.log('Cleaned up test directory\n');
   }
 }
 

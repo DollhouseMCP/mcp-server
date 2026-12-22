@@ -15,9 +15,13 @@ export function isReviewedImportRule(description: string): boolean {
   return reviewed.getStore()?.has(description) ?? false;
 }
 
+export function withOrdinaryReadPolicy<T>(read: () => Promise<T>): Promise<T> {
+  return reviewed.exit(read);
+}
+
 /** A subsequent read runs with normal validation, even for approved imports. */
 export async function verifyImportReadability(read: () => Promise<unknown>): Promise<void> {
-  if (reviewed.getStore()) await reviewed.exit(read);
+  if (reviewed.getStore()) await withOrdinaryReadPolicy(read);
 }
 
 /** Scope a detached preview or a verified write to the server's own findings. */

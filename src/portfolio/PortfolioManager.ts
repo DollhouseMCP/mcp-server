@@ -1,3 +1,4 @@
+import type { DefinitionAdmission } from '../elements/base/ElementLoader.js';
 /**
  * Portfolio Manager - Manages the portfolio directory structure for all element types
  */
@@ -43,6 +44,7 @@ export { ElementType };
 export type { PortfolioConfig };
 
 export interface PortfolioManagerOptions {
+  admitDefinition?: DefinitionAdmission;
   /**
    * PathService instance for per-user-aware path resolution. When
    * present AND a session context is active, `getElementDir(type)`
@@ -112,6 +114,7 @@ function checkComponents(root: string, canonical: string, target: string): void 
 }
 
 export class PortfolioManager {
+  private readonly admitDefinition?: DefinitionAdmission;
   private layoutAnchor?: string;
   private readonly initializing = new Map<string, Promise<void>>();
   private readonly baseDir: string;
@@ -140,6 +143,7 @@ export class PortfolioManager {
   ) {
     this.fileOperations = fileOperations;
     this.pathService = options?.pathService;
+    this.admitDefinition = options?.admitDefinition;
     this.contextTracker = options?.contextTracker ?? null;
     const approvedBase = this.pathService?.portfolioBase;
     const envDir = approvedBase === undefined ? process.env.DOLLHOUSE_PORTFOLIO_DIR?.trim() : undefined;
@@ -344,7 +348,8 @@ export class PortfolioManager {
     }
     if (process.env.NODE_ENV !== 'test') {
       try {
-        const defaultProvider = new DefaultElementProvider();
+        if (!this.admitDefinition) throw new Error('Default definition reader unavailable');
+        const defaultProvider = new DefaultElementProvider({admitDefinition: this.admitDefinition});
         await defaultProvider.populateDefaults(directory);
       } catch (error) {
         logger.error('[PortfolioManager] Error populating default elements:', error);

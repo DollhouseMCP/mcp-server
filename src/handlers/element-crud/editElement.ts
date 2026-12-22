@@ -887,18 +887,19 @@ async function prepareEditTarget(
   const candidate = observed ? observed.target?.element : await resolveElementByName(manager, name);
   if (!candidate) throw new ElementNotFoundError(getElementTypeLabel(normalizedType), name);
   const warnings: string[] = [];
-  const admission = await prepareEditPlan(candidate, input, normalizedType, name, context, manager, warnings);
+  const reference = observed?.target?.path ?? context.forkOnEditStrategy?.previewReference?.(candidate) ?? candidate.filePath ?? candidate.getFilePath?.() ?? '';
+  const admission = await prepareEditPlan(candidate, input, normalizedType, name, context, manager, { warnings, reference });
   if (admission.error || observed) return {...observed, ...admission, warnings};
   await resolveForkedElement(context, manager, normalizedType, candidate);
   const fresh = await findElementUpdateTarget(manager, name);
   if (fresh.error || !fresh.target) return fresh;
   // Snapshot evidence and any stored-value dependencies must describe the same read.
   const freshWarnings: string[] = [];
-  return {...fresh, ...await prepareEditPlan(fresh.target.element, input, normalizedType, name, context, manager, freshWarnings), warnings: freshWarnings};
+  return {...fresh, ...await prepareEditPlan(fresh.target.element, input, normalizedType, name, context, manager, { warnings: freshWarnings, reference: fresh.target.path }), warnings: freshWarnings};
 }
 
 async function prepareEditPlan(candidate: any, input: Record<string, unknown>, normalizedType: ElementType, name: string,
-  context: ElementCrudContext, manager: ElementManagerWithPersistence<any>, warnings: string[]): Promise<{error?: string; plan?: EditUpdatePlan}> {
+  context: ElementCrudContext, manager: ElementManagerWithPersistence<any>, {warnings, reference}: {warnings: string[]; reference: string}): Promise<{error?: string; plan?: EditUpdatePlan}> {
   await validateEditRequestInput(manager, candidate, input, normalizedType, context, warnings);
   const textIssues: {path: string; message: string}[] = [];
   const textError = normalizeEditText(input, normalizedType, textIssues);
@@ -909,13 +910,13 @@ async function prepareEditPlan(candidate: any, input: Record<string, unknown>, n
   const planError = validateEditPlan(candidate, plan, input, normalizedType);
   if (planError) return { error: planError };
   await preflightEnsembleEdit(candidate, plan, input, context);
-  await preflightPreparedFields(candidate, plan, input, normalizedType, manager);
+  await preflightPreparedFields(candidate, plan, input, normalizedType, manager, reference);
   return {plan};
 }
 
 /** Match final name/version and metadata normalization on a detached authoring object. */
 async function preflightPreparedFields(element: any, plan: EditUpdatePlan, input: Record<string, unknown>,
-  type: ElementType, manager: ElementManagerWithPersistence<any>): Promise<void> {
+  type: ElementType, manager: ElementManagerWithPersistence<any>, reference: string): Promise<void> {
   const candidate = Object.assign(Object.create(Object.getPrototypeOf(element)), element, {
     metadata: structuredClone(element.metadata), extensions: structuredClone(element.extensions),
   });
@@ -932,13 +933,20 @@ async function preflightPreparedFields(element: any, plan: EditUpdatePlan, input
       .map(path => ({path, message: elementUpdateErrorMessage(error)!})), 'Identity change refused:');
   }
   try {
-    await manager.validatePreparedRequest(candidate);
+    await manager.validatePreparedRequest(candidate, reference);
   } catch (error) {
     if (!(error instanceof ElementRequestValidationError)) throw error;
     const nested = input.metadata as Record<string, unknown> ?? {};
     const changes = {...input, ...nested};
-    const issues = error.issues.flatMap(issue => issue.path === 'metadata' ? [issue] : suppliedEditIssuePaths(issue.path, changes, input, nested)
-      .map(path => ({...issue, path: suppliedRequestFieldValue(changes, issue.path) === undefined ? `metadata.${path}` : path})));
+    const issues = error.issues.flatMap(issue => {
+      if (issue.path === 'metadata') return [issue];
+      const trial = issue.reason === 'definition_unreadable';
+      const field = trial ? issue.path.replace(/^metadata\./, '') : issue.path;
+      const derived = suppliedRequestFieldValue(changes, field) === undefined;
+      if (trial && derived) return [issue];
+      return suppliedEditIssuePaths(field, changes, input, nested)
+        .map(path => ({...issue, path: derived ? `metadata.${path}` : path}));
+    });
     throw new ElementRequestValidationError(error.errors, issues);
   }
 }

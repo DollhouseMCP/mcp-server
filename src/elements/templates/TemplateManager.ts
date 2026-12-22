@@ -80,6 +80,17 @@ export class TemplateManager extends BaseElementManager<Template> {
   }
 
   override async save(template: Template, filePath: string, options?: ElementSaveOptions): Promise<void> {
+    this.deriveVariables(template);
+    await super.save(template, filePath, options);
+    this.reportSavedTemplate(template, filePath);
+  }
+
+  override validatePreparedRequest(template: Template, reference = '', fieldPrefix = ''): Promise<void> {
+    this.deriveVariables(template);
+    return super.validatePreparedRequest(template, reference, fieldPrefix);
+  }
+
+  private deriveVariables(template: Template): void {
     // Auto-derive variables from content (#1896): ensures every {{placeholder}}
     // has a matching schema entry so render() never silently returns unfilled text.
     // Existing entries are never overwritten — user-set descriptions, types, and
@@ -91,9 +102,6 @@ export class TemplateManager extends BaseElementManager<Template> {
       );
     }
 
-    await super.save(template, filePath, options);
-
-    this.reportSavedTemplate(template, filePath);
   }
 
   protected override async saveDefinitionSource(template: Template, filePath: string, content: string,
@@ -412,7 +420,7 @@ export class TemplateManager extends BaseElementManager<Template> {
         ...template.persistedExtensionFields() },
       template.content || this.buildDefaultBody(template),
       {
-        method: 'manual',
+        exactBody: true, method: 'manual',
         schema: 'json',  // Fix #914: standardize on JSON schema across all managers
         cleanMetadata: false,
         cleaningStrategy: 'remove-both',  // Fix #913: standardize across all managers
