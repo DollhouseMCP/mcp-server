@@ -56,6 +56,29 @@ describePg('Companion producer credentials under PostgreSQL RLS', () => {
   });
   afterAll(closeTestDb);
 
+  it('keeps active, expired and revoked console history private to its owner', async () => {
+    const store = new CompanionIngestTokenStore(getTestDb(), getTestAdminDb());
+    const create = (label: string) => store.mint(owner, { label, source_scope: 'webhook', expires_in_days: 1 });
+    const active = await create('live');
+    const expired = await create('old');
+    const revoked = await create('stopped');
+    await getTestAdminDb().update(tokens).set({
+      createdAt: sql`now() - interval '2 days'`, expiresAt: sql`now() - interval '1 day'`,
+    }).where(eq(tokens.id, expired.token_id));
+    expect(await store.revoke(other, active.token_id)).toBe(false);
+    expect(await store.revoke(owner, revoked.token_id)).toBe(true);
+    await store.authenticate(active.token);
+    const history = await store.listForConsole(owner);
+    expect(history).toHaveLength(3);
+    expect(history).toEqual(expect.arrayContaining([
+      expect.objectContaining({ token_id: active.token_id, status: 'active', last_used_at: expect.any(Date) }),
+      expect.objectContaining({ token_id: expired.token_id, status: 'expired' }),
+      expect.objectContaining({ token_id: revoked.token_id, status: 'revoked' }),
+    ]));
+    expect(JSON.stringify(history)).not.toMatch(/dhc_ing_|tokenHash|token_hash/u);
+    expect(await store.listForConsole(other)).toEqual([]);
+  });
+
   it('returns the secret once, stores only a digest and revokes immediately for the owner', async () => {
     const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent').mockImplementation(() => {});
     const created = await mint();

@@ -1,4 +1,5 @@
 import type { ConsoleModuleDescriptor, ConsoleRouteDefinition } from '../../platform/ConsolePlatformTypes.js';
+import { companionTokenRoutes, type ConsoleTokenOptions } from '../companion/ConsoleTokenRoutes.js';
 import type { IConsoleOpaqueValueService } from '../../security/ConsoleOpaqueValues.js';
 import type { ISecretEncryptionService } from '../../security/SecretEncryption.js';
 import type { IIntegrationDescriptorStore } from '../../stores/IIntegrationDescriptorStore.js';
@@ -36,6 +37,7 @@ import {
 const SELF_CAPABILITY = 'console:self';
 
 export interface IntegrationModuleOptions {
+  readonly companionTokens?: ConsoleTokenOptions;
   readonly integrationStore: IUserIntegrationStore;
   readonly descriptorStore?: IIntegrationDescriptorStore | null;
   readonly openApiSpecStore?: IIntegrationOpenApiSpecStore | null;
@@ -90,6 +92,7 @@ export function createIntegrationModule(options: IntegrationModuleOptions): Cons
       },
     ],
     routes: [
+      ...companionTokenRoutes(options.companionTokens),
       {
         method: 'GET',
         path: '/api/v1/me/integrations',

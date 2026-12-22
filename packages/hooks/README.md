@@ -113,6 +113,27 @@ dollhouse-hooks install --platform HOST --endpoint HTTPS_URL --installation-id U
 
 Use the full evaluation URL ending in `/hooks/v1/evaluate` and the installation UUID supplied by the Console. Paste the one-time token at the hidden prompt within 60 seconds.
 
+### `companion token`
+
+Use this on a bridge host to send alerts to your Companion devices. For a browser-only flow, open **Integrations → Companion** in the Web Console.
+
+Sign in to the target Console. Supply its `dh_session` and matching `dh_csrf` cookie values through `DOLLHOUSE_CONSOLE_SESSION` and `DOLLHOUSE_CONSOLE_CSRF` in a private environment. These grant access to your account. Keep them out of command arguments, shell history and bridge configuration. Hook installation profiles only authorize hook evaluation.
+
+Replace the example origin with the Console you signed in to. The default is `https://mcp.dollhousemcp.com`. HTTP is accepted only for `localhost` and `127.0.0.1`.
+
+```sh
+console=https://beta.dollhousemcp.com
+dollhouse-hooks companion token mint --endpoint "$console" --label "Ops bridge" --source zulip --expires-days 30
+dollhouse-hooks companion token list --endpoint "$console" --json
+dollhouse-hooks companion token revoke TOKEN_ID --endpoint "$console"
+unset DOLLHOUSE_CONSOLE_SESSION DOLLHOUSE_CONSOLE_CSRF
+```
+
+Choose `zulip`, `agent`, or `webhook` to limit the source. Use `generic` for all sources. Expiration is 1–365 days and defaults to 30. Mint prints the token once. Save it as `DOLLHOUSE_COMPANION_INGEST_TOKEN` in the bridge’s secret manager. List shows active metadata only. Omit `--json` for a table.
+
+- **Pipelines** can add `--quiet` to mint for just the token and a newline on stdout.
+- **macOS** can add `--keychain` to store the token under service `DollhouseMCP.Companion` and the token ID as account. `--keychain-service my.bridge` selects a custom service and implies Keychain storage. This mode prints only the storage location and cannot be combined with `--quiet`.
+
 ### Help and version
 
 - `dollhouse-hooks --help` or `dollhouse-hooks -h` prints usage.

@@ -964,6 +964,9 @@ describe('WebConsoleRegistrar', () => {
     expect(composition.routesMounted).toBe(false);
     expect(composition.apiV1Mount).not.toBeNull();
     expect(Boolean(composition.companionRouter)).toBe(companionEnabled);
+    const tokenRoutes = composition.registry.createRouteManifest().routes
+      .filter(route => route.path.startsWith('/api/v1/me/companion/ingest-tokens'));
+    expect(tokenRoutes.map(route => route.method).sort()).toEqual(companionEnabled ? ['DELETE', 'GET', 'POST'] : []);
     expect(Boolean(composition.companionPush)).toBe(companionEnabled);
     expect(container.hasRegistration('ApprovalNotifier')).toBe(companionEnabled);
     if (composition.companionPush) {

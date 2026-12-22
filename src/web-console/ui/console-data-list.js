@@ -124,6 +124,7 @@ function pager(list, position) {
  * filters, signal } and returns { items, page: { next_cursor } }. The cursor
  * anchors the current result set even for an arbitrary numbered jump.
  * renderDetail(item, signal, highlight) returns a node or a promise of one.
+ * renderAction(item) returns an optional button, only triggered explicitly.
  * Selection is opt-in, keyed by stable item IDs across pages.
  */
 export class ConsoleDataList {
@@ -258,6 +259,7 @@ export class ConsoleDataList {
       header.append(th);
     }
     if (this.config.renderDetail) header.append(element('th', 'data-list-action', 'Details'));
+    if (this.config.renderAction) header.append(element('th', 'data-list-action', 'Action'));
   }
 
   highlightField(key) {
@@ -375,9 +377,14 @@ export class ConsoleDataList {
       if (event.target.closest('button, input')) return;
       const field = event.target.closest('td')?.dataset.field;
       if (field) this.highlightField(field);
-      row.querySelector('button')?.click();
+      row.querySelector('button[aria-expanded]')?.click();
     });
     if (this.config.renderDetail) this.addDisclosure(row, item);
+    if (this.config.renderAction) {
+      const cell = row.insertCell();
+      const action = this.config.renderAction(item);
+      if (action) cell.append(action);
+    }
     return row;
   }
 
@@ -467,6 +474,7 @@ export class ConsoleDataList {
   }
 
   rowKey(event, row) {
+    if (event.target.closest('button')) return;
     const index = nextIndex(event.key, this.rows.indexOf(row), this.rows.length);
     if (index >= 0) {
       event.preventDefault();
@@ -474,7 +482,7 @@ export class ConsoleDataList {
     } else if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       const selectRow = event.key === ' ' && this.config.selectable;
-      row.querySelector(selectRow ? 'input' : 'button')?.click();
+      row.querySelector(selectRow ? 'input' : 'button[aria-expanded]')?.click();
     }
   }
 }

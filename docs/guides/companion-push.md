@@ -100,6 +100,12 @@ The alert uses the request ID for collapse and expires with the request. Tool in
 
 ## Scoped integration credentials
 
+For a server bridge, sign in on the workstation and open **Integrations → Companion**. Choose a label, the narrowest source scope the bridge needs and an expiration. Select **Mint token** and save the one-time value in your secret manager. **Copy environment variable** copies a `DOLLHOUSE_COMPANION_INGEST_TOKEN` assignment. Dismissing the card or leaving the panel clears it. You can also use [the hooks CLI](../../packages/hooks/README.md#companion-token).
+
+The panel and CLI use the signed-in user's `/api/v1/me/companion/ingest-tokens` routes. The console lists active, expired and revoked tokens with their last use. For rotation, switch the bridge to a new token, check its last use, then revoke the old token.
+
+### Mobile API
+
 1. Call `POST /api/v1/companion/ingest-tokens` with the mobile grant. For a Zulip watcher, send `{"label":"Team mentions","source_scope":"zulip","expires_in_days":30}` (1 KiB maximum). Labels are trimmed, NFC-normalized and 1–128 characters long. Choose `zulip`, `agent`, `webhook` or `generic`. Expiration is an integer from 1 to 365 days, default 30.
 2. Save the `token` from the 201 response directly in the producer's secret store. It is shown once. Only a SHA-256 digest is stored. The response also includes `token_id`, `label`, `source_scope`, `created_at` and `expires_at`.
 3. Use `GET /api/v1/companion/ingest-tokens` to read those metadata fields plus `last_used_at` under `tokens`. Unrevoked entries include expired credentials. Rotate by minting a replacement and switching the producer before revoking the old credential.
