@@ -150,6 +150,10 @@ async function loadMissingProviderStatuses(controller, version) {
 }
 
 function shell(showDescriptorNav, showCompanionNav) {
+  const descriptorTab = showDescriptorNav
+    ? '<button class="int-nav-item" data-int-view="descriptors" role="tab" aria-selected="false" type="button">Custom integrations</button>' : '';
+  const companionTab = showCompanionNav
+    ? '<button class="int-nav-item" data-int-view="companion" role="tab" aria-selected="false" aria-controls="int-companion" type="button">Companion</button>' : '';
   return `
     <div class="int-bar">
       <span class="int-title">Integrations</span>
@@ -159,8 +163,8 @@ function shell(showDescriptorNav, showCompanionNav) {
     ${showDescriptorNav || showCompanionNav ? `
       <div class="int-nav" role="tablist" aria-label="Integration views">
         <button class="int-nav-item is-active" data-int-view="connections" role="tab" aria-selected="true" type="button">Connections</button>
-        ${showDescriptorNav ? '<button class="int-nav-item" data-int-view="descriptors" role="tab" aria-selected="false" type="button">Custom integrations</button>' : ''}
-        ${showCompanionNav ? '<button class="int-nav-item" data-int-view="companion" role="tab" aria-selected="false" aria-controls="int-companion" type="button">Companion</button>' : ''}
+        ${descriptorTab}
+        ${companionTab}
       </div>` : ''}
     <div id="int-connections"></div>
     <div id="int-descriptors" hidden></div>

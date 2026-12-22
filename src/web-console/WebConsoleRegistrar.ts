@@ -534,6 +534,19 @@ export class WebConsoleRegistrar {
     ] : [];
   }
 
+  private companionPushServices(appDb: DatabaseInstance | undefined, system: DatabaseInstance | undefined,
+    push: ApnsPushDispatcher | undefined, windows: IRateLimitStore) {
+    if (!appDb || !system || !push) return {};
+    const base = this.options.publicBaseUrl;
+    const challenges = base && new URL(base).protocol === 'https:'
+      ? new AuthChallenges(new CompanionAuthChallengeStore(appDb, system), base, windows, push) : undefined;
+    const ingest = {
+      tokens: new CompanionIngestTokenStore(appDb, system), push,
+      alerts: new RecentAlerts(env.DOLLHOUSE_COMPANION_ALERT_STORE_BODY),
+    };
+    return { challenges, ingest };
+  }
+
   private companionMount(container: DiContainerFacade, identity: IConsoleIdentityResolver, windows: IRateLimitStore | null) {
     if (!env.DOLLHOUSE_COMPANION_API_ENABLED || !this.options.enableApiV1Mount) return {};
     if (!windows || !container.hasRegistration('AuthProvider')) {
@@ -549,13 +562,7 @@ export class WebConsoleRegistrar {
       ? container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver') : undefined;
     const approvals = appDb && system ? new PostgresCompanionApprovalStore(appDb, system, auditHmac) : undefined;
     const companionPush = devices ? new ApnsPushDispatcher(devices) : undefined;
-    const base = this.options.publicBaseUrl;
-    const challenges = appDb && system && companionPush && base && new URL(base).protocol === 'https:'
-      ? new AuthChallenges(new CompanionAuthChallengeStore(appDb, system), base, windows, companionPush) : undefined;
-    const ingest = appDb && system && companionPush ? {
-      tokens: new CompanionIngestTokenStore(appDb, system), push: companionPush,
-      alerts: new RecentAlerts(env.DOLLHOUSE_COMPANION_ALERT_STORE_BODY),
-    } : undefined;
+    const { challenges, ingest } = this.companionPushServices(appDb, system, companionPush, windows);
     if (companionPush) container.register('ApprovalNotifier', () => createApprovalNotifier(companionPush));
     if (companionPush && container.hasRegistration('LifecycleService')) {
       container.resolve<LifecycleService>('LifecycleService').registerCleanup(() => {

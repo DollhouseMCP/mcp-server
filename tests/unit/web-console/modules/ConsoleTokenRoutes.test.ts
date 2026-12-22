@@ -122,9 +122,35 @@ describe('Companion token self-service', () => {
     expect(JSON.stringify(log.mock.calls)).not.toMatch(/dhc_ing_|private-digest|Café|dh_session/u);
   });
 
+  it('replays a successful DELETE only for the original idempotency key', async () => {
+    const { client, store } = await fixture();
+    const revoke = jest.spyOn(store, 'revoke');
+    const created = await client.post(path).set(headers()).send(input).expect(201);
+    const target = path + '/' + created.body.token_id;
+    const auth = headers();
+    const result = { revoked: true, token_id: created.body.token_id };
+    await client.delete(target).set(auth).expect(200, result);
+    await client.delete(target).set(auth).expect(200, result);
+    expect(revoke).toHaveBeenCalledTimes(1);
+
+    const missing = await client.delete(target).set(headers()).expect(404);
+    expect(missing.body.code).toBe('token_not_found');
+    expect(revoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('shares the per-user rate limit across list and mint and blocks the write before storage', async () => {
+    const { client, rows } = await fixture();
+    for (let i = 0; i < 60; i++) await client.get(path).set(headers()).expect(200);
+    const limited = await client.post(path).set(headers()).send(input).expect(429);
+    expect(limited.body.code).toBe('companion_rate_limited');
+    expect(rows).toHaveLength(0);
+    await client.post(path).set(headers(other)).send(input).expect(201);
+  });
+
   it('rejects invalid or tenant-selecting input, accepts the boundaries and hides adapter errors', async () => {
     const { client, store, rows } = await fixture();
     for (const bad of [{ label: ' ' }, { label: 'x'.repeat(129) }, { label: 'a\u202eb' }, { source_scope: 'all' },
+      { label: 'a\u2028b' }, { label: 'a\u2029b' }, { label: '\u2028a' }, { label: 'b\u2029' },
       { expires_in_days: 0 }, { expires_in_days: 366 }, { expires_in_days: 1.5 }, { user_id: other }, { label: token() }]) {
       await client.post(path).set(headers()).send({ ...input, ...bad }).expect(400);
     }

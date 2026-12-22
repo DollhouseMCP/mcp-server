@@ -14,7 +14,9 @@ function text(max: number) {
 }
 
 export const tokenRequest = z.strictObject({
-  label: text(128),
+  // Reject separators before trim can hide them at either end of a label.
+  label: z.string().regex(/^[^\p{Zl}\p{Zp}]+$/u).pipe(text(128))
+    .refine(label => !/dhc_ing_[A-Za-z0-9_-]{43}/u.test(label)),
   source_scope: source,
   expires_in_days: z.number().int().min(1).max(365).default(30),
 });

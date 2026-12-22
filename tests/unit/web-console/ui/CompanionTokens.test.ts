@@ -41,8 +41,8 @@ async function mount(tokens = [first], available = true) {
   await settle();
 }
 
-function submit() {
-  find<HTMLInputElement>('[name=label]').value = ' Cafe\u0301 ';
+function submit(label = ' Cafe\u0301 ') {
+  find<HTMLInputElement>('[name=label]').value = label;
   click('Mint token');
 }
 
@@ -52,7 +52,7 @@ beforeEach(() => {
     addEventListener: window.addEventListener.bind(window),
   })) Object.defineProperty(globalThis, key, { configurable: true, value });
   window.document.body.innerHTML = '<main></main>';
-  post.mockResolvedValue({ status: 201, body: { token: secret } });
+  post.mockResolvedValue({ status: 201, body: { token: secret, token_id: first.token_id } });
 });
 
 afterEach(() => {
@@ -70,12 +70,58 @@ describe('Integrations → Companion', () => {
     expect(window.document.querySelector('[data-int-view=companion]')).toBeNull();
   });
 
+  it('blocks invalid labels and pasted tokens before sending a mint request', async () => {
+    await mount([]);
+    for (const invalid of ['x'.repeat(129), 'a\u2028b', 'a\u2029b', '\u2028a', 'b\u2029']) {
+      submit(invalid);
+      expect(find('.int-form-error').textContent).toContain('visible characters');
+    }
+    submit('bridge ' + secret + ' backup');
+    expect(find('.int-form-error').textContent).toContain('Remove the ingest token');
+    expect(find('main').textContent).not.toContain(secret);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: 400, message: 'Check the label, source scope and expiration' },
+    { status: 401, message: 'Sign in again' },
+    { status: 403, message: 'Sign in again' },
+    { status: 429, message: 'Too many requests' },
+  ])('explains HTTP $status without reloading the token list', async ({ status, message }) => {
+    await mount();
+    get.mockClear();
+    post.mockResolvedValueOnce({ status, body: { detail: secret } });
+    submit();
+    await settle();
+    expect(find('.int-form-error').textContent).toContain(message);
+    expect(find('main').textContent).not.toContain(secret);
+    expect(find<HTMLButtonElement>('.int-token-form button').disabled).toBe(false);
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { outcome: 'a server error', response: { status: 503 } },
+    { outcome: 'a network failure', response: null },
+    { outcome: 'a missing token', response: { status: 201, body: {} } },
+    { outcome: 'a malformed token', response: { status: 201, body: { token: [secret], token_id: first.token_id } } },
+    { outcome: 'a missing ID', response: { status: 201, body: { token: secret } } },
+  ])('warns and reloads once after $outcome', async ({ response }) => {
+    await mount();
+    get.mockClear();
+    if (response) post.mockResolvedValueOnce(response);
+    else post.mockRejectedValueOnce(new Error('Network failure'));
+    submit();
+    await settle();
+    expect(find('.int-form-error').textContent).toContain('Check the list before retrying');
+    expect(find('main').textContent).not.toContain(secret);
+    expect(find<HTMLButtonElement>('.int-token-form button').disabled).toBe(false);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(get).toHaveBeenCalledWith(path, expect.anything());
+  });
+
   it('normalizes labels, reveals once, copies locally and clears on dismissal and navigation', async () => {
     await mount([]);
     expect(find('.data-list-status').textContent).toContain('No tokens yet');
-    find<HTMLInputElement>('[name=label]').value = 'x'.repeat(129);
-    click('Mint token');
-    expect(post).not.toHaveBeenCalled();
     submit();
     await settle();
     expect(post).toHaveBeenCalledWith(path, expect.objectContaining({
@@ -108,7 +154,7 @@ describe('Integrations → Companion', () => {
     submit();
     click('Connections');
     click('Companion');
-    finish({ status: 201, body: { token: secret } });
+    finish({ status: 201, body: { token: secret, token_id: first.token_id } });
     await settle();
     expect(post.mock.calls[0][1]?.signal?.aborted).toBe(true);
     expect(find('main').textContent).not.toContain(secret);

@@ -57,6 +57,29 @@ function mintForm() {
   return { form, label, scope, days, submit };
 }
 
+function labelError(raw, normalized) {
+  if (!normalized || normalized.length > 128 || /[\p{Cc}\p{Cs}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(raw)) {
+    return 'Use a label with 1–128 visible characters on one line.';
+  }
+  if (/dhc_ing_[A-Za-z0-9_-]{43}/u.test(normalized)) return 'Remove the ingest token from the label.';
+  return '';
+}
+
+function mintRejection(status) {
+  switch (status) {
+    case 400: return 'Check the label, source scope and expiration.';
+    case 401:
+    case 403: return 'Sign in again before minting a token.';
+    case 429: return 'Too many requests. Wait a minute before trying again.';
+    default: return '';
+  }
+}
+
+function validMint(body) {
+  return typeof body?.token === 'string' && /^dhc_ing_[A-Za-z0-9_-]{43}$/u.test(body.token) &&
+    typeof body.token_id === 'string' && /^[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(body.token_id);
+}
+
 function reveal(container, token, notify, dismiss) {
   const card = element('section', 'int-card int-token-card int-token-reveal');
   const title = element('h3', 'int-card-name', 'Copy your token now');
@@ -136,22 +159,26 @@ export function mountCompanionTokens(host, notify) {
     event.preventDefault();
     if (submit.disabled) return;
     const normalized = label.value.normalize('NFC').trim();
-    if (!normalized || normalized.length > 128 || /[\p{Cc}\p{Cs}\p{Bidi_Control}]/u.test(label.value)) {
-      error.textContent = 'Use a label with 1–128 visible characters.';
+    error.textContent = labelError(label.value, normalized);
+    if (error.textContent) {
       label.focus();
       return;
     }
-    error.textContent = '';
     submit.disabled = true;
     const body = { label: normalized, source_scope: scope.value, expires_in_days: days.valueAsNumber };
     const response = await post(PATH, { body, signal, idempotencyKey: null }).catch(() => null);
     if (signal.aborted) return;
-    if (response?.status === 201 && /^dhc_ing_[A-Za-z0-9_-]{43}$/u.test(response.body?.token)) {
+    if (response?.status === 201 && validMint(response.body)) {
       revealedId = response.body.token_id;
       reveal(secret, response.body.token, notify, dismiss);
       label.value = '';
     } else {
       submit.disabled = false;
+      const rejection = mintRejection(response?.status);
+      if (rejection) {
+        error.textContent = rejection;
+        return;
+      }
       error.textContent = 'Could not show a new token. Check the list before retrying.';
     }
     list.resetPage();

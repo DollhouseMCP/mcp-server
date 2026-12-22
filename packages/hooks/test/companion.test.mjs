@@ -95,10 +95,21 @@ test('list allowlists only active metadata, revoke addresses the UUID and sends 
   assert.ok(requests[2].headers['idempotency-key']);
 });
 
+test('list keeps legacy labels on one line without dropping other tokens', async t => {
+  const legacy = { ...row, token_id: randomUUID(), label: 'Ops\u2028night\u2029shift' };
+  const { origin } = await server(t, () => ({ status: 200, body: { tokens: [legacy, row] } }));
+  const json = await cli(origin, ['list', '--json']);
+  assert.deepEqual(JSON.parse(json.stdout).tokens, [{ ...legacy, label: 'Ops night shift' }, row]);
+  const text = await cli(origin, ['list']);
+  assert.match(text.stdout, /Ops night shift/u);
+  assert.doesNotMatch(text.stdout, /[\u2028\u2029]/u);
+});
+
 test('fails closed before sending invalid inputs or credentials and never follows redirects', async t => {
   const { origin, requests } = await server(t, () => ({ status: 307, location: origin + '/leak', body: { token } }));
   for (const args of [
     ['mint'], ['mint', '--label', 'x'.repeat(129), '--source', 'agent'], ['mint', '--label', 'a\nb', '--source', 'agent'],
+    ...['a\u2028b', 'a\u2029b', '\u2028a', 'b\u2029', 'bridge ' + token].map(label => ['mint', '--label', label, '--source', 'agent']),
     ['mint', '--label', 'x', '--source', 'unknown'], ['revoke', '../x'], ['list', '--quiet'], ['list', '--json', '--json'],
     ...['0', '366', '1.4', '3e1'].map(value => [...mint, '--expires-days', value]),
   ]) await failsSafely(cli(origin, args), /label|source|expires-days|companion token/u);

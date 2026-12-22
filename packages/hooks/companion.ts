@@ -32,10 +32,10 @@ function parse(args: string[]) {
   try {
     const { values, tokens, positionals } = parseArgs({ args: rest, options, tokens: true, allowPositionals: true });
     for (const token of tokens) {
-      if (token.kind === 'option' && !allowed.delete(token.name)) throw new Error();
+      if (token.kind === 'option' && !allowed.delete(token.name)) throw new Error('Unexpected or duplicate Companion option.');
     }
     if (action === 'revoke' ? positionals.length !== 1 || !uuid.test(positionals[0]) : positionals.length !== 0) {
-      throw new Error();
+      throw new Error('Invalid positional arguments for Companion token command.');
     }
     return { action, values, id: positionals[0] };
   } catch {
@@ -146,7 +146,9 @@ function timestamp(value: unknown) {
 }
 
 function activeToken(row: Record<string, unknown>) {
-  const { token_id, label, source_scope, created_at, expires_at, last_used_at } = row;
+  const { token_id, source_scope, created_at, expires_at, last_used_at } = row;
+  // Older servers accepted Unicode line and paragraph separators in labels.
+  const label = typeof row.label === 'string' ? row.label.replaceAll(/[\p{Zl}\p{Zp}]/gu, ' ') : row.label;
   if (typeof token_id !== 'string' || !uuid.test(token_id) || !validLabel(label) ||
       typeof source_scope !== 'string' || !sources.has(source_scope)) throw new HookCliError(invalid);
   return {

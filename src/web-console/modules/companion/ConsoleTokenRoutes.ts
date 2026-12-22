@@ -42,7 +42,7 @@ async function execute(store: ConsoleTokenOptions['store'], action: Action, user
   }
   if (action === 'mint') {
     const input = tokenRequest.safeParse(req.body);
-    if (!input.success || /dhc_ing_[A-Za-z0-9_-]{43}/u.test(input.data.label)) {
+    if (!input.success) {
       return problem(400, 'invalid_token_request', 'Check the label, source scope and expiration.');
     }
     const body = await store.mint(userId, input.data);

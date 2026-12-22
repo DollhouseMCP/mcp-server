@@ -79,6 +79,7 @@ describe('Companion integration alerts', () => {
   it('bounds token requests before calling the store', async () => {
     const mint = () => f.client.post(tokensPath).set(mobile);
     for (const invalid of [{ label: '' }, { label: 'x'.repeat(129) }, { label: '\u202Ex' }, { label: 'a\n' },
+      { label: 'a\u2028b' }, { label: 'a\u2029b' }, { label: 'bridge ' + token },
       { source_scope: 'other' }, { expires_in_days: 0 }, { expires_in_days: 366 }, { expires_in_days: 1.1 }, { user_id: 'x' }]) {
       await mint().send({ label: 'Test', source_scope: 'agent', ...invalid }).expect(400);
     }
