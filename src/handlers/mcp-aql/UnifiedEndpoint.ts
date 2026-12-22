@@ -196,13 +196,13 @@ export function getOperationHelp(): string {
   return `
 ## MCP-AQL Unified Endpoint Operations (CRUDE)
 
-### CREATE Operations (additive, non-destructive)
+### CREATE Operations (including synchronization)
 - create_element: Create a new element
 - import_element: Import an element from exported data
 - addEntry: Add an entry to a memory element
 - activate_element: Activate an element for use in session
 
-### READ Operations (safe, read-only)
+### READ Operations (including activation and configuration)
 - list_elements: List elements with filtering and pagination
 - get_element: Retrieve a single element by name
 - get_element_details: Get detailed information about an element

@@ -208,9 +208,9 @@ describe('ToolClassification', () => {
           'render', 'export_element', 'browse_collection',
           'search_collection', 'search_collection_enhanced',
           'get_collection_content', 'get_collection_cache_health',
-          'portfolio_status', 'portfolio_config', 'search_portfolio',
+          'portfolio_status', 'search_portfolio',
           'search_all', 'check_github_auth', 'oauth_helper_status',
-          'dollhouse_config', 'get_build_info', 'get_cache_budget_report',
+          'get_build_info', 'get_cache_budget_report',
           'query_logs', 'find_similar_elements', 'get_element_relationships',
           'search_by_verb', 'get_relationship_stats',
           'get_effective_cli_policies',
@@ -222,6 +222,25 @@ describe('ToolClassification', () => {
           expect(result.riskLevel).toBe('safe');
           expect(result.reason).toContain('Read-only');
         }
+      });
+
+      it.each(['mcp_aql_read', 'mcp_aql'])('distinguishes reads from configuration and activation changes on %s', endpoint => {
+        const tool = 'mcp__DollhouseMCP__' + endpoint;
+        const config = (action: string) => ({ operation: 'dollhouse_config', params: { action } });
+        expect(classifyTool(tool, config('get'))).toMatchObject({ behavior: 'allow', riskLevel: 'safe' });
+        expect(classifyTool(tool, { operation: 'portfolio_config', params: {} }).riskLevel).toBe('safe');
+        for (const input of [
+          config('set'), config('delete'), config('reset'), config('import'), config('unknown'),
+          { operation: 'dollhouse_config' }, { operation: 'portfolio_config', params: { auto_sync: false } },
+          { operation: 'activate_element' }, { ...config('get'), operations: [config('set')] },
+        ]) {
+          expect(classifyTool(tool, input)).toMatchObject({ behavior: 'evaluate', riskLevel: 'moderate' });
+        }
+      });
+
+      it.each(['mcp_aql_create', 'mcp_aql'])('evaluates mirror pulls on %s', endpoint => {
+        const input = { operation: 'sync_portfolio', params: { direction: 'pull', mode: 'mirror' } };
+        expect(classifyTool('mcp__DollhouseMCP__' + endpoint, input).behavior).toBe('evaluate');
       });
 
       it('should still evaluate mutating MCP operations not in safe list', () => {

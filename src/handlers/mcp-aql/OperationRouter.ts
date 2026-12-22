@@ -8,6 +8,9 @@
  * operations to the appropriate handlers based on their semantic meaning.
  */
 
+// All currently published endpoints can modify or delete state.
+export const ENDPOINT_SAFETY = Object.freeze({ readOnly: false, destructive: true });
+
 export type CRUDEndpoint = 'CREATE' | 'READ' | 'UPDATE' | 'DELETE' | 'EXECUTE';
 
 /**
@@ -38,15 +41,12 @@ export interface OperationRoute {
 /**
  * Complete mapping of MCP operations to their CRUDE endpoints and handlers.
  *
- * Endpoint semantics (CRUDE = CRUD + Execute):
- * - CREATE: Operations that create new state (readOnly: false, destructive: false)
- * - READ: Operations that only read existing state (readOnly: true, destructive: false)
- * - UPDATE: Operations that modify existing state (readOnly: false, destructive: true)
- * - DELETE: Operations that remove state (readOnly: false, destructive: true)
- * - EXECUTE: Operations for runtime execution lifecycle (readOnly: false, destructive: false, stateful: true)
+ * CRUDE groups operations for routing. The READ group includes writes to
+ * configuration, and a CREATE sync can remove data. See operation introspection
+ * for safety metadata and MCPAQLTools for physical tool annotations.
  */
 export const OPERATION_ROUTES: Record<string, OperationRoute> = {
-  // ===== CREATE endpoint (readOnly: false, destructive: false) =====
+  // ===== CREATE endpoint =====
   create_element: {
     endpoint: 'CREATE',
     handler: 'ElementCRUD.create',
@@ -183,7 +183,7 @@ export const OPERATION_ROUTES: Record<string, OperationRoute> = {
     description: 'Safe-trigger the full danger zone verification pipeline for testing purposes',
   },
 
-  // ===== READ endpoint (readOnly: true, destructive: false) =====
+  // ===== READ endpoint =====
   // Unified search operation (Issue #243)
   search: {
     endpoint: 'READ',
@@ -251,7 +251,7 @@ export const OPERATION_ROUTES: Record<string, OperationRoute> = {
     description: 'Get a high-level map of all server capabilities grouped by user intent',
   },
 
-  // ===== UPDATE endpoint (readOnly: false, destructive: true) =====
+  // ===== UPDATE endpoint =====
   edit_element: {
     endpoint: 'UPDATE',
     handler: 'ElementCRUD.edit',
@@ -263,7 +263,7 @@ export const OPERATION_ROUTES: Record<string, OperationRoute> = {
     description: 'Upgrade element from v1 single-body to v2 dual-field format (instructions + content)',
   },
 
-  // ===== DELETE endpoint (readOnly: false, destructive: true) =====
+  // ===== DELETE endpoint =====
   delete_element: {
     endpoint: 'DELETE',
     handler: 'ElementCRUD.delete',

@@ -25,7 +25,7 @@ import { formatOperationCall } from '../../utils/operationCall.js';
 import { type OperationRegistry } from './OperationRegistry.js';
 import { resolveOperationName, type CRUDEndpoint } from './OperationRouter.js';
 import { getMcpAqlEndpointMode } from '../../config/env.js';
-import { PermissionGuard, type EndpointPermissions } from './PermissionGuard.js';
+import type { EndpointPermissions } from './PermissionGuard.js';
 import { ElementType } from './types.js';
 import { getAllowedGroupByFields } from '../../services/query/AggregationService.js';
 import { VALIDATION_PATTERNS } from '../../security/constants.js';
@@ -244,7 +244,7 @@ const TYPE_DEFINITIONS: Record<string, TypeDetails> = {
   EndpointPermissions: {
     name: 'EndpointPermissions',
     kind: 'object',
-    description: 'Permission flags for CRUD endpoints',
+    description: 'Safety across the supported inputs of this operation',
     fields: [
       {
         name: 'readOnly',
@@ -290,6 +290,22 @@ function normalizeTypeName(name: unknown): string | undefined {
     return lower;
   }
   return PLURAL_TO_TYPE[lower];
+}
+
+// Introspection describes all legal inputs of one operation. The routing group
+// alone cannot tell a client whether an operation changes state.
+const STATEFUL_READS = new Set([
+  'activate_element', 'deactivate_element', 'permission_prompt',
+  'open_portfolio_browser', 'open_logs', 'open_metrics', 'open_permissions', 'open_setup',
+]);
+const DESTRUCTIVE_OPERATIONS = new Set([
+  'dollhouse_config', 'portfolio_config', 'sync_portfolio', 'portfolio_element_manager',
+  'import_persona', 'import_element', 'configure_oauth', 'setup_github_auth', 'install_collection_content',
+]);
+
+function operationPermissions(name: string, endpoint: CRUDEndpoint): EndpointPermissions {
+  const destructive = DESTRUCTIVE_OPERATIONS.has(name) || ['UPDATE', 'DELETE', 'EXECUTE'].includes(endpoint);
+  return { readOnly: endpoint === 'READ' && !destructive && !STATEFUL_READS.has(name), destructive };
 }
 
 const SHARED_NAMING = [
@@ -735,7 +751,7 @@ export class IntrospectionResolver {
       endpoint: schema.endpoint,
       mcpTool: getMcpAqlEndpointMode() === 'single' ? 'mcp_aql' : `mcp_aql_${schema.endpoint.toLowerCase()}`,
       description: schema.description,
-      permissions: PermissionGuard.getPermissions(schema.endpoint as CRUDEndpoint),
+      permissions: operationPermissions(name, schema.endpoint as CRUDEndpoint),
       parameters: schemaToParameterInfo(schema.params),
       returns,
       examples: schema.examples || [],

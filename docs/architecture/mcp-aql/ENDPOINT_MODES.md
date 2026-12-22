@@ -91,16 +91,16 @@ Each CRUDE endpoint exposes operations matching its semantic category:
 #### mcp_aql_create
 
 ```typescript
-// Additive, non-destructive operations
+// Creation, import and synchronization operations
 {
   name: 'mcp_aql_create',
-  description: `Additive, non-destructive operations.
+  description: `Creation, import and synchronization operations.
 
 Supported operations: create_element, import_element, addEntry, verify_challenge, release_deadlock, request_blocked_agent_reset, request_policy_override, beetlejuice_beetlejuice_beetlejuice, record_execution_step, install_collection_content, submit_collection_content, init_portfolio, sync_portfolio, portfolio_element_manager, setup_github_auth, configure_oauth, import_persona
 
 Element types: persona, skill, template, agent, memory, ensemble
 
-These operations add new data without removing or overwriting existing content.`,
+A sync_portfolio mirror pull can delete local elements missing from the remote portfolio.`,
   inputSchema: {
     type: 'object',
     properties: {
@@ -303,8 +303,8 @@ sequenceDiagram
 
 1. **Client Responsibility** - Client must choose correct endpoint
 2. **Endpoint Mismatch Detection** - Gatekeeper throws on wrong endpoint
-3. **Semantic Grouping** - Dangerous operations isolated to DELETE/EXECUTE
-4. **Permission Flags** - Each endpoint has defined readOnly/destructive flags
+3. **Semantic Grouping** - READ can write configuration and CREATE mirror pulls can delete local elements
+4. **Permission Flags** - Every physical endpoint can mutate state. Inspect the individual operation and its inputs before granting access.
 
 ### Single Mode Security
 
@@ -391,7 +391,7 @@ export function getOperationHelp(): string {
   return `
 ## MCP-AQL Unified Endpoint Operations (CRUDE)
 
-### CREATE Operations (additive, non-destructive)
+### CREATE Operations (including synchronization)
 - create_element: Create a new element
 - import_element: Import an element from exported data
 - addEntry: Add an entry to a memory element

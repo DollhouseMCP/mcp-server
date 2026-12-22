@@ -184,13 +184,13 @@ describe('PermissionGuard', () => {
       it('should include permission reason in error for CREATE violation', () => {
         expect(() => {
           PermissionGuard.validate('create_element', 'READ');
-        }).toThrow(/additive, non-destructive nature/);
+        }).toThrow(/creation or synchronization route/);
       });
 
       it('should include permission reason in error for READ violation', () => {
         expect(() => {
           PermissionGuard.validate('get_element', 'CREATE');
-        }).toThrow(/read-only, safe nature/);
+        }).toThrow(/read, activation or configuration route/);
       });
 
       it('should include permission reason in error for UPDATE violation', () => {
@@ -212,15 +212,15 @@ describe('PermissionGuard', () => {
       const permissions = PermissionGuard.getPermissions('CREATE');
       expect(permissions).toEqual({
         readOnly: false,
-        destructive: false,
+        destructive: true,
       });
     });
 
     it('should return correct permissions for READ endpoint', () => {
       const permissions = PermissionGuard.getPermissions('READ');
       expect(permissions).toEqual({
-        readOnly: true,
-        destructive: false,
+        readOnly: false,
+        destructive: true,
       });
     });
 
@@ -258,18 +258,9 @@ describe('PermissionGuard', () => {
       });
     });
 
-    it('should ensure only READ endpoint is marked as readOnly', () => {
-      expect(PermissionGuard.getPermissions('CREATE').readOnly).toBe(false);
-      expect(PermissionGuard.getPermissions('READ').readOnly).toBe(true);
-      expect(PermissionGuard.getPermissions('UPDATE').readOnly).toBe(false);
-      expect(PermissionGuard.getPermissions('DELETE').readOnly).toBe(false);
+    it.each(['CREATE', 'READ', 'UPDATE', 'DELETE', 'EXECUTE'] as const)('reports conservative %s safety', endpoint => {
+      expect(PermissionGuard.getPermissions(endpoint)).toEqual({ readOnly: false, destructive: true });
     });
 
-    it('should ensure UPDATE and DELETE endpoints are marked as destructive', () => {
-      expect(PermissionGuard.getPermissions('CREATE').destructive).toBe(false);
-      expect(PermissionGuard.getPermissions('READ').destructive).toBe(false);
-      expect(PermissionGuard.getPermissions('UPDATE').destructive).toBe(true);
-      expect(PermissionGuard.getPermissions('DELETE').destructive).toBe(true);
-    });
   });
 });

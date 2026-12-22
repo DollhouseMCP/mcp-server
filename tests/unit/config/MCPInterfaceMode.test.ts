@@ -163,6 +163,9 @@ describe('Tool Registration by Endpoint Mode', () => {
 
       expect(tools).toHaveLength(1);
       expect(tools[0].tool.name).toBe('mcp_aql');
+      expect(tools[0].tool.annotations).toMatchObject({
+        readOnlyHint: false, destructiveHint: true, idempotentHint: false,
+      });
     });
 
     // Issue #244: Renamed to CRUDE to include EXECUTE
@@ -182,37 +185,14 @@ describe('Tool Registration by Endpoint Mode', () => {
       } as any;
 
       const tools = getMCPAQLTools(mockHandler);
-      const toolMap = new Map(tools.map(t => [t.tool.name, t.tool]));
-
-      // CREATE: additive, non-destructive
-      expect(toolMap.get('mcp_aql_create')?.annotations).toEqual({
-        readOnlyHint: false,
-        destructiveHint: false,
-      });
-
-      // READ: safe, read-only
-      expect(toolMap.get('mcp_aql_read')?.annotations).toEqual({
-        readOnlyHint: true,
-        destructiveHint: false,
-      });
-
-      // UPDATE: modifying, destructive
-      expect(toolMap.get('mcp_aql_update')?.annotations).toEqual({
-        readOnlyHint: false,
-        destructiveHint: true,
-      });
-
-      // DELETE: destructive
-      expect(toolMap.get('mcp_aql_delete')?.annotations).toEqual({
-        readOnlyHint: false,
-        destructiveHint: true,
-      });
-
-      // EXECUTE: potentially destructive - agents can perform any action (Issue #244)
-      expect(toolMap.get('mcp_aql_execute')?.annotations).toEqual({
-        readOnlyHint: false,
-        destructiveHint: true,
-      });
+      expect(tools).toHaveLength(5);
+      for (const { tool } of tools) {
+        expect(tool.annotations).toMatchObject({
+          readOnlyHint: false, destructiveHint: true, idempotentHint: false,
+        });
+      }
+      expect(tools.find(({ tool }) => tool.name === 'mcp_aql_create')?.tool.description).toContain('can delete');
+      expect(tools.find(({ tool }) => tool.name === 'mcp_aql_read')?.tool.description).toContain('dollhouse_config');
     });
   });
 });

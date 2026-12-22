@@ -281,13 +281,13 @@ verify_challenge: CREATE AUTO_APPROVE override"
       it('should include permission reason in error for CREATE violation', () => {
         expect(() => {
           legacyGatekeeper.validate('create_element', 'READ');
-        }).toThrow(/additive, non-destructive nature/);
+        }).toThrow(/creation or synchronization route/);
       });
 
       it('should include permission reason in error for READ violation', () => {
         expect(() => {
           legacyGatekeeper.validate('get_element', 'CREATE');
-        }).toThrow(/read-only, safe nature/);
+        }).toThrow(/read, activation or configuration route/);
       });
 
       it('should include permission reason in error for UPDATE violation', () => {
@@ -309,15 +309,15 @@ verify_challenge: CREATE AUTO_APPROVE override"
       const permissions = Gatekeeper.getPermissions('CREATE');
       expect(permissions).toEqual({
         readOnly: false,
-        destructive: false,
+        destructive: true,
       });
     });
 
     it('should return correct permissions for READ endpoint', () => {
       const permissions = Gatekeeper.getPermissions('READ');
       expect(permissions).toEqual({
-        readOnly: true,
-        destructive: false,
+        readOnly: false,
+        destructive: true,
       });
     });
 
@@ -960,19 +960,10 @@ verify_challenge: CREATE AUTO_APPROVE override"
       });
     });
 
-    it('should ensure only READ endpoint is marked as readOnly', () => {
-      expect(Gatekeeper.getPermissions('CREATE').readOnly).toBe(false);
-      expect(Gatekeeper.getPermissions('READ').readOnly).toBe(true);
-      expect(Gatekeeper.getPermissions('UPDATE').readOnly).toBe(false);
-      expect(Gatekeeper.getPermissions('DELETE').readOnly).toBe(false);
+    it.each(['CREATE', 'READ', 'UPDATE', 'DELETE', 'EXECUTE'] as const)('reports conservative %s safety', endpoint => {
+      expect(Gatekeeper.getPermissions(endpoint)).toEqual({ readOnly: false, destructive: true });
     });
 
-    it('should ensure UPDATE and DELETE endpoints are marked as destructive', () => {
-      expect(Gatekeeper.getPermissions('CREATE').destructive).toBe(false);
-      expect(Gatekeeper.getPermissions('READ').destructive).toBe(false);
-      expect(Gatekeeper.getPermissions('UPDATE').destructive).toBe(true);
-      expect(Gatekeeper.getPermissions('DELETE').destructive).toBe(true);
-    });
 
     it('should log audit events to SecurityMonitor for denied operations', () => {
       const gatekeeper = new Gatekeeper();

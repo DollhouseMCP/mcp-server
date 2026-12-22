@@ -20,7 +20,7 @@ import { getMcpAqlEndpointMode } from '../../config/env.js';
 import type { IntegrationEntryPoint } from '../../security/IntegrationEntryPoint.js';
 import { isIntegrationPolicyOperation } from './IntegrationManagementOperations.js';
 import { type OperationRegistry } from './OperationRegistry.js';
-import { getRoute } from './OperationRouter.js';
+import { ENDPOINT_SAFETY, getRoute } from './OperationRouter.js';
 import type { CRUDEndpoint } from './OperationRouter.js';
 import { logger } from '../../utils/logger.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
@@ -141,18 +141,6 @@ export class Gatekeeper {
   private readonly sessionRegistry: GatekeeperSessionRegistry;
   private readonly contextTracker?: ContextTracker;
   private readonly defaultClientInfo?: ClientInfo;
-
-  /**
-   * Permission flags for each CRUDE endpoint.
-   * These define the security characteristics of each endpoint.
-   */
-  private static readonly ENDPOINT_PERMISSIONS: Record<CRUDEndpoint, EndpointPermissions> = {
-    CREATE: { readOnly: false, destructive: false },
-    READ: { readOnly: true, destructive: false },
-    UPDATE: { readOnly: false, destructive: true },
-    DELETE: { readOnly: false, destructive: true },
-    EXECUTE: { readOnly: false, destructive: true },
-  };
 
   constructor(
     clientInfo?: ClientInfo,
@@ -558,8 +546,8 @@ export class Gatekeeper {
    * @param endpoint - The CRUD endpoint to get permissions for
    * @returns The permission flags for the endpoint
    */
-  static getPermissions(endpoint: CRUDEndpoint): EndpointPermissions {
-    return Gatekeeper.ENDPOINT_PERMISSIONS[endpoint];
+  static getPermissions(_endpoint: CRUDEndpoint): EndpointPermissions {
+    return ENDPOINT_SAFETY;
   }
 
   /**
@@ -613,9 +601,9 @@ export class Gatekeeper {
   private static getPermissionReasonStatic(endpoint: CRUDEndpoint): string {
     switch (endpoint) {
       case 'CREATE':
-        return 'additive, non-destructive nature';
+        return 'creation or synchronization route';
       case 'READ':
-        return 'read-only, safe nature';
+        return 'read, activation or configuration route';
       case 'UPDATE':
         return 'data modification capabilities';
       case 'DELETE':

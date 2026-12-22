@@ -1,5 +1,5 @@
 # GraphQL schema for MCP-AQL (MCP Agent Query Language)
-# This schema defines 4 CRUD endpoints that consolidate all element operations
+# This schema defines five CRUDE endpoints that consolidate all element operations
 # into a streamlined query interface for AI agents.
 
 scalar JSON
@@ -46,19 +46,18 @@ type OperationResult {
 
 type Mutation {
   """
-  Additive, non-destructive operations.
+  Creation and synchronization operations including mirror pulls with deletions.
 
   Safety annotations:
   - readOnly: false
-  - destructive: false
+  - destructive: true
+  - idempotent: false
 
   Supported operations:
   - create_element: Create a new element
   - import_element: Import an element from exported data
   - addEntry: Add an entry to a memory element
-  - activate_element: Activate an element for use in session
-
-  These operations add new data or state without removing or overwriting existing content.
+  - sync_portfolio: A mirror pull can delete local elements missing from the remote portfolio.
   """
   mcp_aql_create(input: OperationInput!): OperationResult!
 
@@ -68,6 +67,7 @@ type Mutation {
   Safety annotations:
   - readOnly: false
   - destructive: true
+  - idempotent: false
 
   Supported operations:
   - edit_element: Modify an existing element's fields
@@ -82,16 +82,26 @@ type Mutation {
   Safety annotations:
   - readOnly: false
   - destructive: true
+  - idempotent: false
 
   Supported operations:
   - delete_element: Permanently delete an element
-  - execute_agent: Run an agent (may modify multiple elements)
   - clear: Clear entries from a memory element
 
   These operations remove data or trigger complex workflows with side effects.
   Use with caution.
   """
   mcp_aql_delete(input: OperationInput!): OperationResult!
+
+  """
+  Execution and approval operations, including execute_agent.
+
+  Safety annotations:
+  - readOnly: false
+  - destructive: true
+  - idempotent: false
+  """
+  mcp_aql_execute(input: OperationInput!): OperationResult!
 }
 
 type Query {
@@ -99,10 +109,12 @@ type Query {
   Read, search, activation and configuration operations.
 
   Safety annotations:
-  - readOnly: true
-  - destructive: false
+  - readOnly: false
+  - destructive: true
+  - idempotent: false
 
   Supported operations:
+  - activate_element: Activate an element for use in session
   - list_elements: List elements with filtering and pagination
   - get_element: Retrieve a single element by name
   - search_elements: Full-text search across elements

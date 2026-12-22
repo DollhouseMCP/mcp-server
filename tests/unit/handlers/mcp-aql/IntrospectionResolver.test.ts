@@ -438,6 +438,14 @@ describe('IntrospectionResolver', () => {
   });
 
   describe('Permission validation', () => {
+    it.each([
+      ['activate_element', 'READ', false], ['deactivate_element', 'READ', false],
+      ['dollhouse_config', 'READ', true], ['portfolio_config', 'READ', true], ['sync_portfolio', 'CREATE', true],
+    ] as const)('reports %s safety independently of the %s route', (name, endpoint, destructive) => {
+      const { operation } = IntrospectionResolver.resolve({ query: 'operations', name }, BASE_OPERATION_REGISTRY);
+      expect(operation).toMatchObject({ endpoint, permissions: { readOnly: false, destructive } });
+    });
+
     it('should return correct permissions for CREATE operations', () => {
       const result = IntrospectionResolver.resolve({
         query: 'operations',

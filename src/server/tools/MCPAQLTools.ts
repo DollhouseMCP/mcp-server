@@ -17,14 +17,9 @@
  * 1. **User Comprehension**: CRUDE extends CRUD with Execute for non-idempotent
  *    operations, making it easy for users to reason about what each endpoint can do.
  *
- * 2. **Platform Annotations**: MCP platforms like ChatGPT's apps require
- *    tool annotations that describe safety and destructiveness. The 5-endpoint
- *    split maps directly to distinct permission levels:
- *    - CREATE: additive, non-destructive (readOnlyHint: false, destructiveHint: false)
- *    - READ: reads plus activation and configuration (readOnlyHint: true, destructiveHint: false); see the tool description
- *    - UPDATE: modifying, potentially destructive (readOnlyHint: false, destructiveHint: true)
- *    - DELETE: destructive (readOnlyHint: false, destructiveHint: true)
- *    - EXECUTE: non-idempotent, potentially destructive (readOnlyHint: false, destructiveHint: true)
+ * 2. **Platform Annotations**: Every tool can mutate state. READ includes
+ *    configuration resets, and CREATE includes mirror pulls with deletions.
+ *    Advertise the most consequential reachable behavior on each tool.
  *
  * 3. **Granular Permission Control**: Clients can set separate permissions for
  *    each endpoint. READ includes activation and configuration changes.
@@ -76,11 +71,17 @@
 
 import type { MCPAQLHandler } from '../../handlers/mcp-aql/MCPAQLHandler.js';
 import { UnifiedEndpoint } from '../../handlers/mcp-aql/UnifiedEndpoint.js';
-import { type CRUDEndpoint } from '../../handlers/mcp-aql/OperationRouter.js';
+import { ENDPOINT_SAFETY, type CRUDEndpoint } from '../../handlers/mcp-aql/OperationRouter.js';
 import { ElementType } from '../../handlers/mcp-aql/types.js';
 import type { ToolDefinition, ToolHandler } from '../../handlers/types/ToolTypes.js';
 import { getMcpAqlEndpointMode } from '../../config/env.js';
 import { ELEMENT_ROLES } from '../../elements/ensembles/constants.js';
+
+const ENDPOINT_ANNOTATIONS = Object.freeze({
+  readOnlyHint: ENDPOINT_SAFETY.readOnly,
+  destructiveHint: ENDPOINT_SAFETY.destructive,
+  idempotentHint: false,
+});
 
 // ============================================================================
 // Dynamic Description Generation
@@ -221,12 +222,7 @@ Discover all operations:
         name: "mcp_aql",
         description,
         inputSchema: operationInputSchema,
-        annotations: {
-          // Unified endpoint can perform any operation, so we use conservative hints
-          // The actual operation's safety is enforced server-side by Gatekeeper
-          readOnlyHint: false,
-          destructiveHint: true // Conservative: some operations are destructive
-        }
+        annotations: ENDPOINT_ANNOTATIONS
       },
       handler: async (args: any) => {
         const result = await unifiedEndpoint.handle(args);
@@ -255,17 +251,17 @@ function getCRUDETools(handler: MCPAQLHandler): Array<{ tool: ToolDefinition; ha
   const elementTypes = getElementTypesString();
 
   return [
-    // mcp_aql_create - Additive, non-destructive operations
+    // mcp_aql_create - Creation, import and synchronization operations
     {
       tool: {
         name: "mcp_aql_create",
-        description: `Additive, non-destructive operations.
+        description: `Creation, import and synchronization operations.
 
 Supported operations: ${getOperationsString('CREATE', handler)}
 
 Element types: ${elementTypes}
 
-These operations add new data without removing or overwriting existing content.
+A sync_portfolio mirror pull can delete local elements missing from the remote portfolio.
 
 Quick start examples:
 { operation: "create_element", element_type: "persona", params: { element_name: "MyPersona", description: "A helpful assistant", instructions: "You ARE a helpful assistant. ALWAYS provide clear, accurate responses." } }
@@ -311,10 +307,7 @@ Discover required parameters — use mcp_aql_read:
 Discover element format specs (required fields, syntax, examples) — use mcp_aql_read:
 { operation: "introspect", params: { query: "format", name: "template" } }`,
         inputSchema: operationInputSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false
-        }
+        annotations: ENDPOINT_ANNOTATIONS
       },
       handler: async (args: any) => {
         const result = await handler.handleCreate(args);
@@ -416,10 +409,7 @@ Discover all operations and parameters:
 { operation: "get_capabilities", params: { category: "Element Lifecycle" } }
 { operation: "introspect", params: { query: "operations" } }`,
         inputSchema: operationInputSchema,
-        annotations: {
-          readOnlyHint: true,
-          destructiveHint: false
-        }
+        annotations: ENDPOINT_ANNOTATIONS
       },
       handler: async (args: any) => {
         const result = await handler.handleRead(args);
@@ -457,10 +447,7 @@ Quick start example:
 Discover required parameters — use mcp_aql_read:
 { operation: "introspect", params: { query: "operations", name: "edit_element" } }`,
         inputSchema: operationInputSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true
-        }
+        annotations: ENDPOINT_ANNOTATIONS
       },
       handler: async (args: any) => {
         const result = await handler.handleUpdate(args);
@@ -497,10 +484,7 @@ Quick start examples:
 Discover required parameters — use mcp_aql_read:
 { operation: "introspect", params: { query: "operations", name: "delete_element" } }`,
         inputSchema: operationInputSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true
-        }
+        annotations: ENDPOINT_ANNOTATIONS
       },
       handler: async (args: any) => {
         const result = await handler.handleDelete(args);
@@ -560,10 +544,7 @@ ${schemaExample(handler, 'resume_from_handoff')}
 Discover required parameters — use mcp_aql_read:
 { operation: "introspect", params: { query: "operations", name: "execute_agent" } }`,
         inputSchema: operationInputSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true  // Potentially destructive - agents can perform any action
-        }
+        annotations: ENDPOINT_ANNOTATIONS
       },
       handler: async (args: any) => {
         const result = await handler.handleExecute(args);

@@ -10,7 +10,7 @@
  * based on their permission requirements.
  */
 
-import { CRUDEndpoint, getRoute } from './OperationRouter.js';
+import { CRUDEndpoint, ENDPOINT_SAFETY, getRoute } from './OperationRouter.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 
 export interface EndpointPermissions {
@@ -19,18 +19,6 @@ export interface EndpointPermissions {
 }
 
 export class PermissionGuard {
-  /**
-   * Permission flags for each CRUDE endpoint.
-   * These define the security characteristics of each endpoint.
-   */
-  private static readonly ENDPOINT_PERMISSIONS: Record<CRUDEndpoint, EndpointPermissions> = {
-    CREATE:  { readOnly: false, destructive: false },
-    READ:    { readOnly: true,  destructive: false },
-    UPDATE:  { readOnly: false, destructive: true },
-    DELETE:  { readOnly: false, destructive: true },
-    EXECUTE: { readOnly: false, destructive: true },  // Potentially destructive - agents can perform any action
-  };
-
   /**
    * Validates that an operation is being called via the correct endpoint.
    * Throws an error if the operation doesn't exist or is called via wrong endpoint.
@@ -96,14 +84,14 @@ export class PermissionGuard {
    * @example
    * ```typescript
    * const perms = PermissionGuard.getPermissions('READ');
-   * // { readOnly: true, destructive: false }
+   * // { readOnly: false, destructive: true }
    *
    * const deletePerms = PermissionGuard.getPermissions('DELETE');
    * // { readOnly: false, destructive: true }
    * ```
    */
-  static getPermissions(endpoint: CRUDEndpoint): EndpointPermissions {
-    return this.ENDPOINT_PERMISSIONS[endpoint];
+  static getPermissions(_endpoint: CRUDEndpoint): EndpointPermissions {
+    return ENDPOINT_SAFETY;
   }
 
   /**
@@ -115,8 +103,8 @@ export class PermissionGuard {
    */
   private static getPermissionReason(endpoint: CRUDEndpoint): string {
     switch (endpoint) {
-      case 'CREATE': return 'additive, non-destructive nature';
-      case 'READ': return 'read-only, safe nature';
+      case 'CREATE': return 'creation or synchronization route';
+      case 'READ': return 'read, activation or configuration route';
       case 'UPDATE': return 'data modification capabilities';
       case 'DELETE': return 'destructive potential';
       case 'EXECUTE': return 'runtime execution lifecycle (stateful, non-idempotent)';

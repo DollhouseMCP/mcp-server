@@ -197,28 +197,6 @@ export interface OperationSafety {
 }
 
 /**
- * Map of endpoint names to their safety annotations
- */
-export const ENDPOINT_SAFETY: Record<string, OperationSafety> = {
-  mcp_aql_create: {
-    readOnly: false,
-    destructive: false,
-  },
-  mcp_aql_read: {
-    readOnly: true,
-    destructive: false,
-  },
-  mcp_aql_update: {
-    readOnly: false,
-    destructive: true,
-  },
-  mcp_aql_delete: {
-    readOnly: false,
-    destructive: true,
-  },
-};
-
-/**
  * Operation names grouped by endpoint
  */
 export const ENDPOINT_OPERATIONS = {

@@ -870,7 +870,7 @@ export class MCPAQLHandler {
   }
 
   /**
-   * Handle CREATE operations (additive, non-destructive)
+   * Handle CREATE operations, including mirror synchronization with deletions.
    *
    * CREATE endpoint operations:
    * - create_element: Create new elements
@@ -890,7 +890,7 @@ export class MCPAQLHandler {
   }
 
   /**
-   * Handle READ operations (read-only, safe)
+   * Handle READ operations, including activation and configuration changes.
    *
    * READ endpoint operations:
    * - list_elements: List elements with filtering

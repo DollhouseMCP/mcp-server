@@ -98,12 +98,10 @@ const SAFE_MCP_OPERATIONS = new Set([
   'get_collection_content',
   'get_collection_cache_health',
   'portfolio_status',
-  'portfolio_config',
   'search_portfolio',
   'search_all',
   'check_github_auth',
   'oauth_helper_status',
-  'dollhouse_config',
   'get_build_info',
   'get_cache_budget_report',
   'query_logs',
@@ -328,6 +326,12 @@ export function classifyTool(
   return { riskLevel: 'moderate', behavior: 'evaluate', reason: `Unknown tool '${toolName}', requires policy evaluation` };
 }
 
+// Only inspect parameters after isSingleOperation has ruled out batches and malformed envelopes.
+function isConfigRead(operation: string, params: unknown): boolean {
+  if (operation === 'portfolio_config') return Object.keys(params ?? {}).length === 0;
+  return operation === 'dollhouse_config' && (params as Record<string, unknown> | undefined)?.action === 'get';
+}
+
 /** Classify an `mcp__*` tool call by its operation. */
 function classifyMcpToolCall(normalizedName: string, toolInput: Record<string, unknown>): ToolClassificationResult {
   const operation = isSingleOperation(toolInput) && typeof toolInput.operation === 'string' ? toolInput.operation : '';
@@ -340,7 +344,7 @@ function classifyMcpToolCall(normalizedName: string, toolInput: Record<string, u
       reason: `Gatekeeper-essential operation '${operation}' — cannot be blocked by permission_prompt`,
     };
   }
-  if (operation && SAFE_MCP_OPERATIONS.has(operation)) {
+  if (operation && (SAFE_MCP_OPERATIONS.has(operation) || isConfigRead(operation, toolInput.params))) {
     return {
       riskLevel: 'safe',
       behavior: 'allow',
