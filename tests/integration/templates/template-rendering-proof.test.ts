@@ -233,9 +233,9 @@ Foo {{foo}}`;
         templateContent
       );
 
-      const originalFind = templateManager.find.bind(templateManager);
-      jest.spyOn(templateManager, 'find').mockImplementation(async predicate => {
-        const template = await originalFind(predicate);
+      const originalFind = templateManager.findByName.bind(templateManager);
+      jest.spyOn(templateManager, 'findByName').mockImplementation(async name => {
+        const template = await originalFind(name);
         if (template && template.metadata.name === 'invalid-return') {
           const patched = Object.create(
             Object.getPrototypeOf(template),

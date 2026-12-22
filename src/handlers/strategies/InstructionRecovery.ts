@@ -25,7 +25,7 @@ const ACTIVE_TYPES = [
   ElementType.AGENT, ElementType.MEMORY, ElementType.TEMPLATE,
 ];
 
-function instructionsFor(element: BaseElement): string {
+export function instructionsFor(element: BaseElement): string {
   if (element.instructions?.trim()) return element.instructions;
   // Legacy personas used the body for directives. Templates can be body-only.
   // Never fall back to memory.content (entry data), agent state or reference material.

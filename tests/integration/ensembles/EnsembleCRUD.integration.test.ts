@@ -67,16 +67,18 @@ describe('Ensemble CRUD Operations (Integration)', () => {
 
   async function createTestSkill(name: string): Promise<void> {
     // Use server methods to ensure consistency with the same DI container instance
-    await server.createElement({
+    const result = await server.createElement({
       name,
       type: ElementType.SKILL,
       description: `Test skill ${name}`,
+      instructions: `Run the checks for ${name}.`,
       metadata: {
         usage: 'test',
         domain: 'testing',
         proficiency: 3
       }
     });
+    expect(result.content[0].text).toContain('✅');
   }
 
   async function createTestTemplate(name: string): Promise<void> {
@@ -642,6 +644,15 @@ elements:
   // ====================================================================
 
   describe('validateElement', () => {
+    it('rejects an ensemble with an unresolved member', async () => {
+      await createTestEnsemble('incomplete-ensemble', [
+        { element_name: 'missing-skill', element_type: 'skill', role: 'primary', priority: 80, activation: 'always' },
+      ]);
+      const result = await server.validateElement({ name: 'incomplete-ensemble', type: ElementType.ENSEMBLE });
+      expect(result.content[0].text).toContain('Status: Invalid');
+      expect(result.content[0].text).toContain("Missing member skill 'missing-skill'");
+    });
+
     it('should validate a valid ensemble', async () => {
       await createTestSkill('valid-skill');
       await createTestEnsemble('valid-ensemble', [

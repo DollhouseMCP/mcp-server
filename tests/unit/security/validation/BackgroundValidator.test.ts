@@ -27,6 +27,7 @@ describe('BackgroundValidator', () => {
       findMemoriesWithUntrustedEntries: () => [],
       updateMemory: () => Promise.resolve(),
       list: () => Promise.resolve([]),
+      listReport: async () => ({ items: await mockMemoryManager.list(), complete: true, failures: [] }),
       save: () => Promise.resolve(),
     };
 
@@ -349,6 +350,21 @@ describe('BackgroundValidator', () => {
   });
 
   describe('Batch Processing', () => {
+    it('reports the unreadable file and still validates healthy entries', async () => {
+      const entry = { id: 'e', content: '!!python/object', trustLevel: TRUST_LEVELS.UNTRUSTED };
+      const memory = { id: 'ok', getEntriesByTrustLevel: () => [entry] };
+      mockMemoryManager.listReport = async () => ({
+        complete: false, items: [memory],
+        failures: [{ reference: 'legacy.yaml', error: new Error('Unavailable', { cause: 'private' }) }],
+      });
+      const warn = jest.spyOn(logger, 'warn');
+      await validator.processUntrustedMemories();
+      expect(entry.trustLevel).toBe(TRUST_LEVELS.FLAGGED);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('unreadable'), {
+        complete: false, failures: [{ reference: 'legacy.yaml', reason: 'Unavailable' }],
+      });
+    });
+
     it('should handle empty memory list', async () => {
       // Process empty list should complete successfully
       await validator.processUntrustedMemories();

@@ -33,7 +33,7 @@ export class ElementCRUDDispatcher {
           name: p.name as string,
           type: elementType || (p.type as string),
           strict: p.strict as boolean | undefined,
-        });
+        }, { blockedTypes: this.handlers.blockedInstructionTypes });
       case 'delete':
         return this.handlers.elementCRUD.deleteElement({
           name: p.name as string,

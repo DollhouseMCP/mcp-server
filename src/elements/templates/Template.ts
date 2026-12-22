@@ -21,6 +21,7 @@ import { ErrorHandler, ErrorCategory } from '../../utils/ErrorHandler.js';
 import { ValidationErrorCodes } from '../../utils/errorCodes.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
 import { sanitizeProseContent } from '../../security/proseContent.js';
+import { inspectTemplate } from './templateLints.js';
 import { safeSetProperty } from '../../utils/securityUtils.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
@@ -931,7 +932,7 @@ export class Template extends BaseElement implements IElement {
   /**
    * Template-specific validation
    */
-  public override validate(): ElementValidationResult {
+  public override validate(review?: { strict: boolean }): ElementValidationResult {
     const result = super.validate();
 
     // Capture arrays as locals so TypeScript knows they're always defined
@@ -1004,20 +1005,23 @@ export class Template extends BaseElement implements IElement {
       });
     }
 
-    // Check if all tokens have corresponding variable definitions
-    const compiled = this.compile();
-    const definedVars = new Set(this.metadata.variables?.map(v => v.name) || []);
-    const usedVars = new Set(compiled.tokens.map(t => t.variable));
-
-    usedVars.forEach(varName => {
-      if (!definedVars.has(varName)) {
-        warnings.push({
-          field: 'variables',
-          message: `Template uses undefined variable '${varName}'`,
-          severity: 'medium'
-        });
+    // Loading/editing must remain possible for legacy templates. An explicit
+    // validate_element review enforces parity even in standard mode.
+    const checks = inspectTemplate(tokenCheckContent, this.metadata);
+    for (const name of checks.undeclared) {
+      const message = `Template uses undefined variable '${name}'`;
+      if (review) errors.push({ field: 'variables', message, code: 'UNDECLARED_VARIABLE' });
+      else warnings.push({ field: 'variables', message, severity: 'medium' });
+    }
+    if (review) {
+      for (const name of checks.unused) {
+        errors.push({ field: 'variables', message: `Required variable '${name}' is never referenced`, code: 'UNUSED_REQUIRED' });
       }
-    });
+      for (const name of checks.fragile) {
+        warnings.push({ field: 'variables', severity: 'medium',
+          message: `Multiline variable '${name}' can break a Markdown table cell. Render whole rows or use a single line.` });
+      }
+    }
     
     // Warnings for best practices
     // FIX: Remove unnecessary non-null assertion (SonarCloud S4325)
@@ -1029,12 +1033,10 @@ export class Template extends BaseElement implements IElement {
       });
     }
 
-    if (!this.metadata.examples || this.metadata.examples.length === 0) {
-      result.warnings.push({
-        field: 'examples',
-        message: 'Adding examples improves template usability',
-        severity: 'medium'
-      });
+    if (!checks.hasExample) {
+      const message = 'Provide at least one worked example with sample variables or output.';
+      if (review?.strict) errors.push({ field: 'examples', message, code: 'MISSING_EXAMPLE' });
+      else warnings.push({ field: 'examples', message, severity: 'medium' });
     }
     
     // Update the valid flag based on final errors

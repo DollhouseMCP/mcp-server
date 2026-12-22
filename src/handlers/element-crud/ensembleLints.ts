@@ -1,0 +1,80 @@
+import type { EnsembleElement, EnsembleMetadata } from '../../elements/ensembles/types.js';
+import { ElementType } from '../../portfolio/types.js';
+import { normalizeElementType, toSingularLabel } from '../../utils/elementTypeNormalization.js';
+import { visitSequentially } from '../../utils/visitSequentially.js';
+import type { ElementCrudContext } from './types.js';
+import { instructionsFor } from '../strategies/InstructionRecovery.js';
+
+function hasPriorityInversion(metadata: EnsembleMetadata, members: EnsembleElement[]): boolean {
+  if (metadata.activationStrategy !== 'sequential' || metadata.conflictResolution !== 'last-write') return false;
+  return members.length > 1 && members[0].priority > members[members.length - 1].priority
+    && members.every(({ priority }, index) =>
+      Number.isFinite(priority) && (index === 0 || priority <= members[index - 1].priority));
+}
+
+function priorityWarnings(members: EnsembleElement[], description: string): string[] {
+  const warnings: string[] = [];
+  const core = members.filter(m => m.role === 'core' || m.role === 'primary').sort((a, b) => a.priority - b.priority)[0];
+  const support = members.find(m => m.role === 'support' && core && m.priority > core.priority);
+  if (support) {
+    warnings.push(`Support member '${support.element_name}' outranks core member '${core.element_name}'. Review their priorities.`);
+  }
+
+  const skills = members.filter(m => normalizeElementType(m.element_type) === ElementType.SKILL);
+  const highest = Math.max(...skills.map(skill => skill.priority));
+  const entry = /\b(?:start with|begin with|starting skill|entry(?: point| skill)?)\b[\s:=\x60"'-]{1,16}([\w.-]+)/i.exec(description);
+  const name = entry?.[1].toLowerCase().replace(/\.$/, '');
+  const first = skills.find(skill => skill.element_name.toLowerCase() === name);
+  if (first && first.priority < highest) {
+    warnings.push(`Entry skill '${first.element_name}' has lower priority than another skill. Check the starting order.`);
+  }
+  return warnings;
+}
+
+function wiringWarnings(metadata: EnsembleMetadata, members: EnsembleElement[]): string[] {
+  const warnings = priorityWarnings(members, metadata.description ?? '');
+  if (hasPriorityInversion(metadata, members)) {
+    warnings.push('Sequential activation with descending priorities and last-write risks priority inversion. Later, lower-priority members win conflicts. Use conflictResolution: priority.');
+  }
+  const personas = members.filter(m => normalizeElementType(m.element_type) === ElementType.PERSONA && m.activation === 'always');
+  if (personas.length > 1) {
+    warnings.push('Multiple always-active personas can conflict (' + personas.map(m => m.element_name).join(', ') +
+      '). Use conditional activation or separate sessions.');
+  }
+  return warnings;
+}
+
+/** Inspect each direct reference once, without activation, recursive expansion or disclosing failure details. */
+export async function inspectEnsemble(
+  metadata: EnsembleMetadata, context: ElementCrudContext, strict: boolean, blockedTypes?: ReadonlySet<string>
+) {
+  const members = metadata.elements ?? [];
+  const wiring = wiringWarnings(metadata, members);
+  const errors: string[] = strict ? wiring : [];
+  const warnings: string[] = strict ? [] : wiring;
+  await visitSequentially(members.values(), async member => {
+    const type = normalizeElementType(member.element_type);
+    const label = `${member.element_type} '${member.element_name}'`;
+    if (!type) {
+      errors.push('Unknown member type for ' + label);
+      return;
+    }
+    if (blockedTypes?.has(toSingularLabel(type))) {
+      warnings.push('Scope policy prevents checking ' + label);
+      return;
+    }
+    try {
+      const manager = context.getManagerForType(type);
+      if (!manager) {
+        warnings.push('Portfolio unavailable for ' + label);
+        return;
+      }
+      const element = await manager.findByName(member.element_name);
+      if (!element) errors.push('Missing member ' + label);
+      else if (!instructionsFor(element)?.trim()) warnings.push('Empty instructions for ' + label);
+    } catch {
+      errors.push('Could not resolve member ' + label + '. Check its definition and permissions.');
+    }
+  });
+  return { errors, warnings };
+}

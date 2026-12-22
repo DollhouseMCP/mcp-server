@@ -333,6 +333,8 @@ describe('Template', () => {
 
       it.each([
         'A(B)C', 'A;B', "Acme's A'B", 'A"B"', 'A|B`C`', 'A[B]{C}', 'A<B>C&D',
+        '| C1 | F | (>0) | (<3) |', 'lake clean && lake build', '`lake clean && lake build`',
+        '```sh\nlake clean && lake build\n```',
         'A:B,C.D!E?F/G-H_I*J#K%L$M—N·O', '! ? * $ ~ \\', 'A\nB\\C', '\tA\r\nB\rC\n',
         "Acme's Q1 summary (draft); is $100 *final*?",
         '| Item | Cost |\n| --- | ---: |\n| Draft | $100 |\n\n```ts\n\tlog("ok");\n```\n',
@@ -340,6 +342,15 @@ describe('Template', () => {
       ])('preserves %j in strings, arrays and nested objects', async note => {
         const template = new Template({ name: 'Prose', variables }, body, metadataService);
         expect(await template.render(values(note))).toBe([note, note, note, note].join(' / '));
+      });
+
+      it('keeps nested template syntax inert and escapes active Markdown markup', async () => {
+        const template = new Template({ name: 'Report', variables }, '{{note}}', metadataService);
+        const nested = '{{data.secret}} {{> ../../private}}';
+        expect(await template.render({ note: nested, data: { secret: 'sensitive' } })).toBe(nested);
+        const rendered = await template.render({ note: '<script>alert(1)</script><img src=x onerror=alert(1)>' });
+        expect(rendered).not.toMatch(/<(?:script|img)/i);
+        expect(rendered).toContain('&lt;script&gt;');
       });
 
       it('normalizes Unicode and removes controls and invisible overrides at every level', async () => {
@@ -522,6 +533,42 @@ describe('Template', () => {
           code: 'INVALID_REGEX'
         })
       );
+    });
+
+    it('requires parity during explicit reviews, even in standard mode', () => {
+      const template = new Template({ name: 'Review', variables: [
+        { name: 'ignored', type: 'string', required: true },
+        { name: 'optional', type: 'string' },
+      ] }, '<template>{{missing}} {{missing}}</template><style>{{ignored}}</style>', metadataService);
+      const result = template.validate({ strict: false });
+      expect(result.valid).toBe(false);
+      expect(result.errors?.map(error => error.code)).toEqual(['UNDECLARED_VARIABLE', 'UNUSED_REQUIRED']);
+      expect(result.warnings).toContainEqual(expect.objectContaining({ field: 'examples' }));
+    });
+
+    it('understands object inputs, block locals, helpers, and raw sections', () => {
+      const template = new Template({ name: 'Review', variables: [
+        { name: 'person', type: 'object', required: true },
+        { name: 'rows', type: 'array', required: true },
+      ], examples: [{ title: 'Demo', variables: { person: { name: 'A' }, rows: ['B'] } }] },
+      '<template>{{#if person}}{{person.name}}{{else}}{{! nothing }}{{/if}}' +
+        '{{#each rows}}{{@index}}{{this}} {{label}}{{/each}}</template><style>{{ignored}}</style>', metadataService);
+      expect(template.validate({ strict: true }).errors).toEqual([]);
+    });
+
+    it('warns only for fragile cells and requires more than an example title in strict mode', () => {
+      const template = new Template({ name: 'Table', variables: [
+        { name: 'rows', type: 'string', description: 'Multiple rows' },
+        { name: 'commands', type: 'string', description: 'List of commands' },
+        { name: 'status', type: 'string' },
+      ], examples: [{ title: 'Empty', variables: {} }] },
+      '| {{status}} | {{ commands }} |\n{{rows}}', metadataService);
+      const standard = template.validate({ strict: false });
+      expect(standard.valid).toBe(true);
+      expect(standard.warnings?.filter(w => w.field === 'variables')).toEqual([
+        expect.objectContaining({ message: expect.stringContaining("'commands'") }),
+      ]);
+      expect(template.validate({ strict: true }).errors).toContainEqual(expect.objectContaining({ code: 'MISSING_EXAMPLE' }));
     });
 
     it('should warn about undefined variables', () => {

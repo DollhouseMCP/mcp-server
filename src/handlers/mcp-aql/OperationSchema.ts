@@ -896,6 +896,9 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
       // --- Agent V2 goal (required for execute_agent) ---
       goal: { type: 'object', description: 'For agents: Goal configuration REQUIRED for execute_agent. Contains template (string with {param} placeholders), parameters (array of {name, type, required, description}), and optional successCriteria (or success_criteria, string array). Snake_case keys are auto-normalized.' },
       // --- Common fields — all element types (Issue #722) ---
+      generation_method: { type: 'string', description: 'Persona provenance. Defaults to mcp-aql when unspecified.' },
+      complexity: { type: 'string', description: 'Skill difficulty (beginner, intermediate, advanced, expert).' },
+      proficiency_level: { type: 'number', description: 'Skill proficiency from 0 to 100.' },
       // Routed in SchemaDispatcher.buildArgs → namedWithType for any element_type.
       tags: { type: 'string[]', description: 'Tags for categorization and search (all element types). Example: ["code-review", "security", "automation"]' },
       triggers: { type: 'string[]', description: 'Action verbs that trigger this element (all element types). Example: ["review", "audit", "analyze"]' },
@@ -1130,7 +1133,7 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
         description: DESC.ELEMENT_TYPE,
         sources: [SRC.INPUT_ELEMENT_TYPE_SNAKE, SRC.INPUT_ELEMENT_TYPE_CAMEL, SRC.PARAMS_ELEMENT_TYPE],
       },
-      strict: { type: 'boolean', description: 'Use strict validation' },
+      strict: { type: 'boolean', description: 'Require worked template examples and treat ensemble wiring warnings as errors.' },
     },
     returns: { name: 'ValidationResult', kind: 'object', description: 'Validation result: { valid, errors?, warnings?, info? }' },
     examples: ['{ operation: "validate_element", element_type: "template", params: { element_name: "BugReport", strict: true } }'],

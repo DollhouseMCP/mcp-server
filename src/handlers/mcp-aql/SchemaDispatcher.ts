@@ -554,10 +554,26 @@ function buildNamedWithTypeArgs(
   const resolvedType = result.elementType || result.type || inputElementType;
   mergeEnsembleParams(result, params, resolvedType);
   mergeCommonMetadataParams(result, params);
+  mergeAuthoringParams(result, params, resolvedType);
   mergeTemplateParams(result, params, resolvedType);
   mergeAgentParams(result, params, resolvedType);
   mergeGatekeeperParam(result, params);
   return [filterDispatchOnlyParams(result)];
+}
+
+function mergeAuthoringParams(
+  result: Record<string, unknown>, params: Record<string, unknown>, type: unknown
+): void {
+  const fields = type === ElementType.SKILL || type === 'skill'
+    ? ['complexity', 'proficiency_level']
+    : [];
+  if (type === ElementType.PERSONA || type === 'persona') fields.push('generation_method');
+  for (const field of fields) {
+    const metadata = result.metadata as Record<string, unknown> | undefined;
+    if (params[field] !== undefined && metadata?.[field] === undefined) {
+      result.metadata = { ...metadata, [field]: params[field] };
+    }
+  }
 }
 
 function mergeEnsembleParams(
@@ -1125,7 +1141,8 @@ export class SchemaDispatcher {
     // Build arguments based on argBuilder type (with input context if needed)
     const args = buildArgs(params, schema, mappedParams, inputContext);
 
-    if (schema.method === 'getElementDetails' && mappedParams.expand_members === true) {
+    if ((schema.method === 'getElementDetails' && mappedParams.expand_members === true)
+        || (schema.method === 'validateElement' && registry.blockedInstructionTypes)) {
       args.push({ blockedTypes: registry.blockedInstructionTypes });
     }
 
