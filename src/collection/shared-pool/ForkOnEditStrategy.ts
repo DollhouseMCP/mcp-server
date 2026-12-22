@@ -85,7 +85,7 @@ export class ForkOnEditStrategy {
    * (this class focuses on file mode; DB mode fork is handled by RLS
    *  blocking the direct write, which triggers the fork path).
    */
-  private isSharedElement(ctx: ForkContext): boolean {
+  private isSharedElement(ctx: Pick<ForkContext, 'element'>): boolean {
     const filePath = ctx.element.getFilePath?.();
     if (!filePath) return false;
 
@@ -94,6 +94,10 @@ export class ForkOnEditStrategy {
 
     return resolvedPath.startsWith(resolvedShared + path.sep) ||
            resolvedPath === resolvedShared;
+  }
+
+  previewReference(element: ForkContext['element']): string | undefined {
+    return this.isSharedElement({ element }) ? path.basename(element.getFilePath?.() ?? '') : undefined;
   }
 
   private async materializeFork(ctx: ForkContext): Promise<ForkResult> {

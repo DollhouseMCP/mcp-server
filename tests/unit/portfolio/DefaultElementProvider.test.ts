@@ -1,3 +1,6 @@
+import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
+import { FileOperationsService } from '../../../src/services/FileOperationsService.js';
+import { FileLockManager } from '../../../src/security/fileLockManager.js';
 /**
  * Tests for DefaultElementProvider
  * Ensures proper functionality of default element population
@@ -48,6 +51,7 @@ class TestableDefaultElementProvider extends DefaultElementProvider {
   
   constructor(dataSearchPaths: string[], loadTestData: boolean = true) {
     super({
+      admitDefinition: () => Promise.resolve(),
       customDataPaths: dataSearchPaths,
       useDefaultPaths: false,
       loadTestData: loadTestData  // Enable test data loading for tests
@@ -83,7 +87,7 @@ describe('DefaultElementProvider', () => {
     (DefaultElementProvider as any).cachedDataDir = null;
     
     // Create provider with test data loading enabled for tests
-    provider = new DefaultElementProvider({
+    provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(),
       loadTestData: true
     });
   });
@@ -107,7 +111,7 @@ describe('DefaultElementProvider', () => {
     const register = jest.spyOn(ContentValidator, 'registerBundledHash');
 
     try {
-      new DefaultElementProvider();
+      new DefaultElementProvider({admitDefinition: () => Promise.resolve()});
       expect(manifest.files[entry]).toBe(hash);
       expect(register).toHaveBeenCalledWith(hash);
       expect(ContentValidator.isBundledContent(bundled)).toBe(true);
@@ -191,13 +195,65 @@ describe('DefaultElementProvider', () => {
   });
   
   describe('copyFileWithVerification', () => {
+    it.each([true, false])('preserves the copy audit for service-backed writes only, service=%s', async service => {
+      const source = path.join(tempDir, 'audit-source.md');
+      await fs.writeFile(source, 'Checked bytes');
+      const copy = new DefaultElementProvider({admitDefinition: () => Promise.resolve(),
+        fileOperations: service ? new FileOperationsService(new FileLockManager()) : undefined});
+      const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+      try {
+        await copy['copyFileWithVerification'](source, path.join(tempDir, 'copied.md'), ElementType.PERSONA, 'copied.md');
+        const writes = audit.mock.calls.filter(([event]) => event.type === 'FILE_WRITTEN' && event.source === 'DefaultElementProvider.copyFileOp');
+        expect(writes).toHaveLength(service ? 1 : 0);
+        if (service) expect(writes[0][0]).toMatchObject({source: 'DefaultElementProvider.copyFileOp', severity: 'LOW',
+          details: 'File copied: audit-source.md -> copied.md'});
+      } finally { audit.mockRestore(); }
+    });
+
+    it.each(['change', 'remove'])('shares the retry budget and preserves checked bytes on source %s', async mutation => {
+      const source = path.join(tempDir, 'source.md');
+      const dest = path.join(tempDir, 'target.md');
+      const bytes = Buffer.from([0x61, 0xfe, 0x62]);
+      await fs.writeFile(source, bytes);
+      const admit = jest.fn<() => Promise<void>>().mockResolvedValue(undefined);
+      const copy = new DefaultElementProvider({ admitDefinition: admit });
+      const reads = jest.spyOn(copy as unknown as {readSnapshot(source: string): Promise<Buffer>}, 'readSnapshot')
+        .mockRejectedValueOnce(new Error('transient read'));
+      const checksum = jest.spyOn(copy as unknown as {calculateChecksum(file: string): Promise<string>}, 'calculateChecksum')
+        .mockImplementationOnce(async () => {
+          if (mutation === 'change') await fs.writeFile(source, 'other bytes');
+          else await fs.unlink(source);
+          throw new Error('transient verification');
+        });
+      await copy['copyFileWithVerification'](source, dest, ElementType.PERSONA, 'target.md');
+      expect(reads).toHaveBeenCalledTimes(2);
+      expect(checksum).toHaveBeenCalledTimes(2);
+      expect(admit).toHaveBeenCalledTimes(1);
+      expect(admit).toHaveBeenCalledWith(ElementType.PERSONA, bytes.toString(), 'target.md');
+      expect(await fs.readFile(dest)).toEqual(bytes);
+    });
+
+    it('exhausts source retries but never retries admission', async () => {
+      const source = path.join(tempDir, 'broken.md');
+      const dest = path.join(tempDir, 'never.md');
+      const admit = jest.fn<() => Promise<void>>().mockRejectedValue(new Error('reader refusal'));
+      const copy = new DefaultElementProvider({ admitDefinition: admit });
+      const run = () => copy['copyFileWithVerification'](source, dest, ElementType.PERSONA, 'never.md');
+      await expect(run()).rejects.toThrow('Failed to copy broken.md after 3 attempts');
+      expect(admit).not.toHaveBeenCalled();
+      await fs.writeFile(source, 'reader rejects this');
+      await expect(run()).rejects.toThrow('reader refusal');
+      expect(admit).toHaveBeenCalledTimes(1);
+      await expect(fs.stat(dest)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
     it('leaves a destination created after the initial check alone', async () => {
       const sourceFile = path.join(tempDir, 'source.md');
       const destFile = path.join(tempDir, 'dest.md');
       await fs.writeFile(sourceFile, 'Bundled content');
       await fs.writeFile(destFile, 'User content');
 
-      await expect(provider['copyFileWithVerification'](sourceFile, destFile)).rejects.toMatchObject({ code: 'EEXIST' });
+      await expect(provider['copyFileWithVerification'](sourceFile, destFile, ElementType.PERSONA, 'dest.md')).rejects.toMatchObject({ code: 'EEXIST' });
       await expect(fs.readFile(destFile, 'utf8')).resolves.toBe('User content');
     });
 
@@ -227,7 +283,7 @@ describe('DefaultElementProvider', () => {
       await fs.writeFile(sourceFile, 'Test content');
       
       // Create a corrupted copy by writing after copy
-      const provider = new DefaultElementProvider({ loadTestData: true });
+      const provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(), loadTestData: true });
 
       // Override copyFile on the instance
       provider['copyFileWithVerification'] = async function(src: string, dest: string) {
@@ -247,7 +303,7 @@ describe('DefaultElementProvider', () => {
       };
       
       await expect(
-        provider['copyFileWithVerification'](sourceFile, destFile)
+        provider['copyFileWithVerification'](sourceFile, destFile, ElementType.PERSONA, 'dest.md')
       ).rejects.toThrow('File copy verification failed');
       
       // Verify corrupted file was deleted
@@ -258,7 +314,7 @@ describe('DefaultElementProvider', () => {
   describe('production metadata admission', () => {
     beforeEach(() => {
       jest.replaceProperty(process, 'env', { ...process.env, FORCE_PRODUCTION_MODE: 'true', DOLLHOUSE_LOAD_TEST_DATA: '' });
-      provider = new DefaultElementProvider({ loadTestData: false });
+      provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(), loadTestData: false });
       jest.spyOn(provider as any, 'isProductionEnvironment').mockReturnValue(true);
     });
     afterEach(() => jest.restoreAllMocks());
@@ -312,7 +368,7 @@ describe('DefaultElementProvider', () => {
     });
 
     it('preserves explicit test data loading', async () => {
-      provider = new DefaultElementProvider({ loadTestData: true });
+      provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(), loadTestData: true });
       const parse = jest.spyOn(SecureYamlParser, 'parse');
       const source = path.join(dataDir, 'personas');
       const destination = path.join(portfolioDir, 'personas');
@@ -323,6 +379,16 @@ describe('DefaultElementProvider', () => {
   });
 
   describe('copyElementFiles', () => {
+    it('returns zero when a file blocks the destination directory', async () => {
+      const source = path.join(dataDir, 'personas');
+      const destination = path.join(portfolioDir, 'personas');
+      await fs.mkdir(portfolioDir, {recursive: true});
+      await fs.writeFile(destination, 'occupied');
+      await fs.writeFile(path.join(source, 'valid.md'), '---\nname: valid\ndescription: A persona\n---\nInstructions');
+      expect(await provider['copyElementFiles'](source, destination, ElementType.PERSONA)).toBe(0);
+      expect(await fs.readFile(destination, 'utf8')).toBe('occupied');
+    });
+
     it('should copy markdown files from source to destination', async () => {
       const sourceDir = path.join(dataDir, 'personas');
       const destDir = path.join(portfolioDir, 'personas');
@@ -519,7 +585,7 @@ describe('DefaultElementProvider', () => {
       await fs.writeFile(path.join(customDataDir, 'personas', 'custom.md'), '---\nname: Custom\n---\nCustom content');
       
       // Create provider with custom config
-      const provider = new DefaultElementProvider({
+      const provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(),
         customDataPaths: [customDataDir],
         useDefaultPaths: false,
         loadTestData: true  // Enable test data loading for tests
@@ -610,7 +676,7 @@ describe('default element directory probes', () => {
       if (directory === path.join(deniedDir, 'personas')) throw denied;
       return true;
     });
-    const provider = new DefaultElementProvider({ fileOperations: files, customDataPaths: [deniedDir, healthyDir], useDefaultPaths: false });
+    const provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(), fileOperations: files, customDataPaths: [deniedDir, healthyDir], useDefaultPaths: false });
     const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
     await expect(provider['findDataDirectory']()).resolves.toBe(healthyDir);
     expect(warn).toHaveBeenCalledTimes(1);
@@ -629,7 +695,7 @@ describe('default element directory probes', () => {
       if (directory === path.join(deniedDir, 'personas')) throw Object.assign(new Error('Not a directory'), { code: 'ENOTDIR' });
       return true;
     });
-    const provider = new DefaultElementProvider({ fileOperations: files, customDataPaths: [deniedDir, healthyDir], useDefaultPaths: false });
+    const provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(), fileOperations: files, customDataPaths: [deniedDir, healthyDir], useDefaultPaths: false });
     const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
     await expect(provider['findDataDirectory']()).resolves.toBe(deniedDir);
     expect(warn).not.toHaveBeenCalled();
@@ -639,7 +705,7 @@ describe('default element directory probes', () => {
     DefaultElementProvider['cachedDataDir'] = null;
     const files = createMockFileOperationsService();
     files.stat.mockRejectedValue(Object.assign(new Error('gone'), { code: 'ENOENT' }));
-    const provider = new DefaultElementProvider({ fileOperations: files, customDataPaths: [path.resolve('missing-data')], useDefaultPaths: false });
+    const provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(), fileOperations: files, customDataPaths: [path.resolve('missing-data')], useDefaultPaths: false });
     const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
     await expect(provider['findDataDirectory']()).resolves.toBeNull();
     expect(warn).toHaveBeenCalledTimes(1);
@@ -648,7 +714,7 @@ describe('default element directory probes', () => {
 
   it('delegates directory kind checks and propagates denied access', async () => {
     const files = createMockFileOperationsService();
-    const provider = new DefaultElementProvider({ fileOperations: files });
+    const provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(), fileOperations: files });
     files.directoryExists.mockResolvedValue(false);
     await expect(provider['directoryExists'](path.resolve('not-a-directory'))).resolves.toBe(false);
     expect(files.directoryExists).toHaveBeenCalledWith(path.resolve('not-a-directory'));

@@ -20,7 +20,7 @@ import { ElementType } from '../../portfolio/types.js';
 import { IElementMetadata } from '../../types/elements/IElement.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import crypto from 'crypto';
-import { SecurityMonitor } from '../../security/securityMonitor.js';
+import { SecurityMonitor, type SecurityEvent } from '../../security/securityMonitor.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
 import { MetadataService } from '../../services/MetadataService.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
@@ -204,6 +204,17 @@ export class Memory extends BaseElement implements IElement {
   private readonly _retentionPolicyRef?: { shouldEnforceOnLoad(): boolean; isEnabled(): boolean };
   private readonly metadataServiceRef: MetadataService;
   private readonly appendCandidate: boolean;
+  private importEvents?: SecurityEvent[];
+
+  /** Hold mutation notices until the installer has admitted the replacement. */
+  collectImportEvents(events?: SecurityEvent[]): void {
+    this.importEvents = events;
+  }
+
+  private reportMutation(event: SecurityEvent): void {
+    if (this.importEvents) this.importEvents.push(event);
+    else SecurityMonitor.logSecurityEvent(event);
+  }
 
   /**
    * @deprecated Issue #1948: Use constructor injection instead.
@@ -297,6 +308,7 @@ export class Memory extends BaseElement implements IElement {
     /** Issue #1948: RetentionPolicyService ref for retention enforcement. */
     retentionPolicyRef?: { shouldEnforceOnLoad(): boolean; isEnabled(): boolean },
     appendCandidate = false,
+    quietInitialization = false,
   ) {
     // SECURITY FIX: Sanitize all inputs during construction
     const sanitizedMetadata = {
@@ -350,6 +362,7 @@ export class Memory extends BaseElement implements IElement {
     // Initialize LRU caches with size limits to prevent memory leaks
     this.sanitizationCache = new LRUCache<string>({
       name: 'memory-sanitization',
+      quietInitialization,
       maxSize: Memory.MAX_SANITIZATION_CACHE_SIZE,
       maxMemoryMB: Memory.MAX_SANITIZATION_CACHE_MEMORY_MB,
     });
@@ -485,7 +498,7 @@ export class Memory extends BaseElement implements IElement {
     }
 
     // Log memory addition
-    if (!this.appendCandidate) SecurityMonitor.logSecurityEvent({
+    if (!this.appendCandidate) this.reportMutation({
       type: MEMORY_SECURITY_EVENTS.MEMORY_ADDED,
       severity: 'LOW',
       source: 'Memory.addEntry',
@@ -794,7 +807,7 @@ export class Memory extends BaseElement implements IElement {
       return;
     }
     this._isDirty = true;
-    if (!this.appendCandidate) SecurityMonitor.logSecurityEvent({
+    if (!this.appendCandidate) this.reportMutation({
       type: MEMORY_SECURITY_EVENTS.RETENTION_POLICY_ENFORCED,
       severity: 'MEDIUM',
       source,
@@ -1116,7 +1129,7 @@ export class Memory extends BaseElement implements IElement {
 
     if (deletedCount > 0) {
       this._isDirty = true;
-      if (!this.appendCandidate) SecurityMonitor.logSecurityEvent({
+      if (!this.appendCandidate) this.reportMutation({
         type: MEMORY_SECURITY_EVENTS.RETENTION_POLICY_ENFORCED,
         severity: 'LOW',
         source: 'Memory.enforceRetentionPolicy',

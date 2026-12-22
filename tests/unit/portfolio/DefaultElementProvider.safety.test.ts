@@ -48,7 +48,7 @@ describe('DefaultElementProvider - Test Data Safety', () => {
       
       try {
         // Create a new provider AFTER setting environment variables
-        const devProvider = new DefaultElementProvider({ loadTestData: true });
+        const devProvider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(), loadTestData: true });
         
         // Try to populate defaults
         await devProvider.populateDefaults(tempDir);
@@ -65,7 +65,7 @@ describe('DefaultElementProvider - Test Data Safety', () => {
         if (dirExists) {
           const files = await fs.readdir(personasDir);
           // Should be empty or very minimal
-          expect(files.length).toBe(0);
+          expect(files).toHaveLength(0);
         }
       } finally {
         // Restore environment
@@ -85,7 +85,7 @@ describe('DefaultElementProvider - Test Data Safety', () => {
     it('should load test data when environment variable is set', async () => {
       process.env.DOLLHOUSE_LOAD_TEST_DATA = 'true';
       
-      provider = new DefaultElementProvider({ loadTestData: true });
+      provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(), loadTestData: true });
       
       // This would attempt to populate, but might not find data in test environment
       // The important part is that it doesn't skip due to development mode
@@ -98,7 +98,7 @@ describe('DefaultElementProvider - Test Data Safety', () => {
         call.some(arg => typeof arg === 'string' && arg.includes('Skipping default element population'))
       );
       
-      expect(skippingCalls.length).toBe(0);
+      expect(skippingCalls).toHaveLength(0);
       
       consoleSpy.mockRestore();
     });
@@ -107,7 +107,7 @@ describe('DefaultElementProvider - Test Data Safety', () => {
       delete process.env.DOLLHOUSE_LOAD_TEST_DATA;
       
       // Explicitly enable test data via config
-      provider = new DefaultElementProvider({
+      provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(),
         loadTestData: true
       });
       
@@ -120,34 +120,22 @@ describe('DefaultElementProvider - Test Data Safety', () => {
         call.some(arg => typeof arg === 'string' && arg.includes('Skipping default element population'))
       );
       
-      expect(skippingCalls.length).toBe(0);
+      expect(skippingCalls).toHaveLength(0);
       
       consoleSpy.mockRestore();
     });
 
-    it('should respect explicit config to disable', async () => {
+    it('allows the test data environment setting to override a disabled config', () => {
       process.env.DOLLHOUSE_LOAD_TEST_DATA = 'true';
-      
-      // Explicitly disable test data via config (config overrides env)
-      provider = new DefaultElementProvider({
-        loadTestData: false
-      });
-      
-      const consoleSpy = jest.spyOn(console, 'log');
-
-      await provider.populateDefaults(tempDir);
-
-      // Note: This behavior might vary based on implementation priorities
-      // The test documents the expected behavior
-
-      consoleSpy.mockRestore();
+      provider = new DefaultElementProvider({admitDefinition: () => Promise.resolve(), loadTestData: false});
+      expect(provider.isTestDataLoadingEnabled).toBe(true);
     });
   });
 
   describe('Environment Variable Parsing', () => {
     it('should accept "true" as enabling test data', async () => {
       process.env.DOLLHOUSE_LOAD_TEST_DATA = 'true';
-      provider = new DefaultElementProvider({ loadTestData: true });
+      provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(), loadTestData: true });
       
       // The provider should be configured to load test data
       expect(provider['config'].loadTestData).toBe(true);
@@ -155,7 +143,7 @@ describe('DefaultElementProvider - Test Data Safety', () => {
 
     it('should accept "1" as enabling test data', async () => {
       process.env.DOLLHOUSE_LOAD_TEST_DATA = '1';
-      provider = new DefaultElementProvider({ loadTestData: true });
+      provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(), loadTestData: true });
       
       // The provider should be configured to load test data
       expect(provider['config'].loadTestData).toBe(true);
@@ -171,7 +159,7 @@ describe('DefaultElementProvider - Test Data Safety', () => {
       
       try {
         // Create a new provider AFTER setting environment variables
-        const devProvider = new DefaultElementProvider({ loadTestData: true });
+        const devProvider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(), loadTestData: true });
         
         // In development mode with "false" value, should not load test data
         expect(devProvider['config'].loadTestData).toBe(false);

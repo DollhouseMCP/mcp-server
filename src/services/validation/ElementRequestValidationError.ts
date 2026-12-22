@@ -1,6 +1,7 @@
 import type { ContentRejectionReason } from '../../security/contentRejection.js';
 
 export type ElementRequestFailureReason = ContentRejectionReason
+  | 'definition_unreadable'
   | 'name_changes_on_load'
   | 'system_owned_entry_field'
   | 'security_content_rejected';
@@ -35,4 +36,8 @@ export function refuseElementRequestIssues(issues: {path: string; message: strin
 /** Preserve the content validator's classification when adding request context. */
 export function refusedElementContent(issue: ElementRequestIssue): ElementRequestValidationError {
   return new ElementRequestValidationError([issue.message], [{...issue, reason: issue.reason ?? 'security_content_rejected'}]);
+}
+
+export function isUnreadableDefinition(error: unknown): error is ElementRequestValidationError {
+  return error instanceof ElementRequestValidationError && error.issues[0]?.reason === 'definition_unreadable';
 }

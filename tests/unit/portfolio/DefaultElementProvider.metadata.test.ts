@@ -18,7 +18,7 @@ describe('DefaultElementProvider - Metadata-based Test Detection', () => {
 
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dollhouse-metadata-test-'));
-    provider = new DefaultElementProvider({
+    provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(),
       loadTestData: true  // Enable test data loading for tests
     });
   });
@@ -34,7 +34,7 @@ describe('DefaultElementProvider - Metadata-based Test Detection', () => {
 
     it.each([5000, SECURITY_LIMITS.MAX_YAML_LENGTH + 1])('applies the parser limit to %s characters in production', async length => {
       jest.replaceProperty(process, 'env', { ...process.env, FORCE_PRODUCTION_MODE: 'true', DOLLHOUSE_LOAD_TEST_DATA: 'false' });
-      provider = new DefaultElementProvider({ loadTestData: false });
+      provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(), loadTestData: false });
       const source = path.join(tempDir, 'source');
       const destination = path.join(tempDir, 'destination');
       await fs.mkdir(source);
@@ -264,7 +264,7 @@ Content`;
       try {
         // Create a new provider AFTER setting the environment variable
         // This ensures the production detection override is applied
-        const productionProvider = new DefaultElementProvider({
+        const productionProvider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(),
           loadTestData: false  // Must be false for production safety check to activate
         });
 

@@ -70,6 +70,7 @@ const LEGACY_ELEMENT_FIELD_REPLACEMENTS = {
 type LegacyElementField = keyof typeof LEGACY_ELEMENT_FIELD_REPLACEMENTS;
 
 interface ConditionPolicy {
+  trial?: boolean;
   source: 'stored' | 'import';
   limit: number;
 }
@@ -270,14 +271,18 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
    * @param source - Only existing definitions may retain legacy condition syntax for repair.
    * @returns Validated EnsembleMetadata
    */
-  protected override parseMetadata(data: any, source: ConditionPolicy['source'] = 'stored'): Promise<EnsembleMetadata> {
+  protected override parseStoredMetadata(data: Record<string, unknown>, trial?: boolean): Promise<EnsembleMetadata> {
+    return this.parseMetadata(data, 'stored', trial);
+  }
+
+  protected override parseMetadata(data: any, source: ConditionPolicy['source'] = 'stored', trial = false): Promise<EnsembleMetadata> {
     const name = this.parseName(data);
     const activationStrategy = this.parseActivationStrategy(data);
     const conflictResolution = this.parseConflictResolution(data);
     const contextSharing = this.parseContextSharing(data);
     const resourceLimits = this.parseResourceLimits(data, source);
     const { MAX_CONDITION_LENGTH } = getEffectiveLimits({ maxConditionLength: resourceLimits?.maxConditionLength });
-    const elements = this.parseElements(data, name, { source, limit: MAX_CONDITION_LENGTH });
+    const elements = this.parseElements(data, name, { source, limit: MAX_CONDITION_LENGTH, trial });
     if (elements.length > ENSEMBLE_LIMITS.MAX_ELEMENTS) {
       throw markContentRejection(new Error(ENSEMBLE_ERRORS.TOO_MANY_ELEMENTS), 'elements');
     }
@@ -395,12 +400,12 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
   }
 
   private parseElement(element: any, index: number, ensembleName: string, policy: ConditionPolicy): EnsembleElement {
-    const elementName = this.parseElementName(element, index, ensembleName);
-    const role = this.parseElementRole(element.role, index, ensembleName, elementName);
+    const elementName = this.parseElementName(element, index, ensembleName, policy.trial);
+    const role = this.parseElementRole(element.role, index, ensembleName, elementName, policy.trial);
     const activation = this.parseElementActivation(element, index);
     return {
       element_name: elementName,
-      element_type: this.parseElementType(element, index, ensembleName),
+      element_type: this.parseElementType(element, index, ensembleName, policy.trial),
       role,
       priority: this.parseElementPriority(element),
       activation,
@@ -410,26 +415,26 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     };
   }
 
-  private parseElementName(element: any, index: number, ensembleName: string): string {
+  private parseElementName(element: any, index: number, ensembleName: string, trial = false): string {
     const rawName = effectiveEnsembleMemberName(element);
     if (!rawName) {
       throw markContentRejection(new Error(`Element at index ${index} must have element_name (or name for backwards compatibility)`), 'elements');
     }
-    if (element.name && !element.element_name) {
+    if (!trial && element.name && !element.element_name) {
       this.warnOnceForLegacyElementField(ensembleName, index, 'name');
     }
     return this.sanitizeText(rawName, SECURITY_LIMITS.MAX_NAME_LENGTH, true, `Invalid element name at index ${index}`);
   }
 
-  private parseElementType(element: any, index: number, ensembleName: string): string {
+  private parseElementType(element: any, index: number, ensembleName: string, trial = false): string {
     const rawType = element.element_type || element.type || 'skill';
-    if (element.type && !element.element_type) {
+    if (!trial && element.type && !element.element_type) {
       this.warnOnceForLegacyElementField(ensembleName, index, 'type');
     }
     return this.sanitizeText(rawType, SECURITY_LIMITS.MAX_TAG_LENGTH, false, `Invalid element type at index ${index}`);
   }
 
-  private parseElementRole(rawRole: unknown, index: number, ensembleName: string, elementName: string): ElementRole {
+  private parseElementRole(rawRole: unknown, index: number, ensembleName: string, elementName: string, trial = false): ElementRole {
     const role = this.sanitizeText(
       rawRole || ENSEMBLE_DEFAULTS.ELEMENT_ROLE,
       SECURITY_LIMITS.MAX_ENUM_FIELD_LENGTH,
@@ -438,6 +443,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     );
     const replacement = LEGACY_ELEMENT_ROLES.get(role);
     if (replacement) {
+      if (trial) return replacement;
       this.warnOnceForLegacyElement(
         [ensembleName, elementName, role],
         `Ensemble '${ensembleName}' element '${elementName}' uses deprecated role '${role}'. Use '${replacement}' instead.`,
@@ -658,7 +664,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     const body = element.content || this.buildDefaultBody(element);
     return Promise.resolve(this.serializationService.createFrontmatter({ ...this.serializationService.cleanMetadata(frontmatter, { strategy: 'remove-both' }),
         ...element.persistedExtensionFields() }, body, {
-      method: 'manual',
+      exactBody: true, method: 'manual',
       schema: 'json',  // Fix #914: standardize on JSON schema across all managers
       cleanMetadata: false,  // Fix #913: standardize across all managers
       cleaningStrategy: 'remove-both',

@@ -742,10 +742,16 @@ export class AgentManager extends BaseElementManager<Agent> {
       maxSourceLength: MAX_FILE_SIZE, maxMetadataLength: MAX_YAML_SIZE };
   }
 
-  protected override parseContent(content: string): { data: Record<string, unknown>; content: string } {
+  private assertAgentFileSize(content: string): void {
     if (content.length > MAX_FILE_SIZE) {
       throw new Error(`Agent file exceeds maximum size of ${MAX_FILE_SIZE} bytes`);
     }
+  }
+
+  protected override parseContent(content: string, observe?: import('../base/ElementLoader.js').ReaderObserver): { data: Record<string, unknown>; content: string } {
+    observe?.('agent-file-size');
+    this.assertAgentFileSize(content);
+    observe?.('frontmatter');
     const result = this.serializationService.parseFrontmatter(content, {
       maxYamlSize: MAX_YAML_SIZE,
       validateContent: false,
@@ -765,7 +771,10 @@ export class AgentManager extends BaseElementManager<Agent> {
   protected override async afterLoad(
     agent: Agent,
     filePath: string,
+    _parsedData?: unknown,
+    options?: { suppressLoadPolicy?: boolean; trial?: boolean },
   ): Promise<void> {
+    if (options?.trial) return;
     const definitionPath = filePath || this.getElementFilename(agent.metadata.name);
     this.bindAgentStorageIdentity(agent, definitionPath);
     if (isWritableStorageLayer(this.storageLayer)) {

@@ -52,6 +52,7 @@ describe('Metadata Test Detection - Integration Tests', () => {
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'metadata-integration-test-'));
     provider = new DefaultElementProvider({
+      admitDefinition: () => Promise.resolve(),
       loadTestData: true  // Enable test data loading for tests
     });
     originalEnv = process.env.NODE_ENV;
