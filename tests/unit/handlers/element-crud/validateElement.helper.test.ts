@@ -53,10 +53,10 @@ describe('validateElement helper', () => {
   describe('ensemble wiring', () => {
     const member = (element_name: string, element_type: string, role: string, priority: number, activation = 'always') =>
       ({ element_name, element_type, role, priority, activation });
-    function setMembers(elements: ReturnType<typeof member>[]) {
+    function setMembers(elements: (ReturnType<typeof member> & { dependencies?: string[] })[], description = 'Start with setup') {
       mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue({
         metadata: {
-          name: 'team', description: 'Start with setup', elements,
+          name: 'team', description, elements,
           activationStrategy: 'sequential', conflictResolution: 'last-write',
         },
         validate: () => ({ valid: true }),
@@ -76,6 +76,20 @@ describe('validateElement helper', () => {
       expect(await review(true)).toContain('Errors (2)');
     });
 
+    it('allows a higher-priority core that runs after its support dependency', async () => {
+      setMembers([{ ...member('core', 'skill', 'core', 90), dependencies: ['support'] },
+        member('support', 'skill', 'support', 50)]);
+      mockContext.skillManager.findByName = jest.fn().mockResolvedValue({ instructions: 'Check results.' });
+      expect(await review(true)).toContain('Status: Valid');
+    });
+
+    it('detects descending priorities introduced by dependency order', async () => {
+      setMembers([{ ...member('support', 'skill', 'support', 50), dependencies: ['core'] },
+        member('core', 'skill', 'core', 90)]);
+      mockContext.skillManager.findByName = jest.fn().mockResolvedValue({ instructions: 'Check results.' });
+      expect(await review()).toContain('priority inversion');
+    });
+
     it('identifies lower-priority core and entry skills', async () => {
       setMembers([member('setup', 'skill', 'core', 50), member('check', 'skill', 'support', 51)]);
       mockContext.skillManager.findByName = jest.fn().mockResolvedValue({ instructions: 'Check results.' });
@@ -83,6 +97,17 @@ describe('validateElement helper', () => {
       expect(report).toContain("outranks core member 'setup'");
       expect(report).toContain("Entry skill 'setup'");
       expect(report).not.toContain('priority inversion');
+    });
+
+    it.each([
+      ['Start with the setup skill', true],
+      ['Entry point: SETUP before check.', true],
+      ['Begin with check before setup.', false],
+      ['Start with pre-setup. Use setup later.', false],
+    ])('matches the first declared skill in the entry clause "%s"', async (description, warns) => {
+      setMembers([member('check', 'skill', 'core', 90), member('setup', 'skill', 'support', 50)], description);
+      mockContext.skillManager.findByName = jest.fn().mockResolvedValue({ instructions: 'Check results.' });
+      expect((await review()).includes("Entry skill 'setup'")).toBe(warns);
     });
 
     it('compares the entry skill with finite priorities even when another priority is NaN', async () => {

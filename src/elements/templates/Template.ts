@@ -999,7 +999,12 @@ export class Template extends BaseElement implements IElement {
       });
     }
 
-    this.validatePlaceholders(checks, errors, warnings, review !== undefined);
+    // Keep legacy templates editable. Explicit reviews enforce parity even in standard mode.
+    if (review) {
+      this.reviewPlaceholders(checks, errors, warnings);
+    } else {
+      this.validatePlaceholders(checks, (field, message) => warnings.push({ field, message, severity: 'medium' }));
+    }
 
     // Warnings for best practices
     if (!this.metadata.tags?.length) {
@@ -1015,7 +1020,7 @@ export class Template extends BaseElement implements IElement {
       if (review?.strict) errors.push({ field: 'examples', message, code: 'MISSING_EXAMPLE' });
       else warnings.push({ field: 'examples', message, severity: 'medium' });
     }
-    
+
     // Update the valid flag based on final errors
     result.valid = errors.length === 0;
     
@@ -1023,13 +1028,8 @@ export class Template extends BaseElement implements IElement {
   }
 
   private validatePlaceholders(
-    checks: ReturnType<typeof inspectTemplate>, errors: ValidationError[], warnings: ValidationWarning[], review: boolean
+    checks: ReturnType<typeof inspectTemplate>, report: (field: string, message: string, code: string) => void
   ): void {
-    // Keep legacy templates editable. Explicit reviews enforce parity even in standard mode.
-    const report = (field: string, message: string, code: string) => {
-      if (review) errors.push({ field, message, code });
-      else warnings.push({ field, message, severity: 'medium' });
-    };
     if (checks.unsupported) {
       report('content', 'Unsupported template expression. Use {{name}} or {{object.field}}. Handlebars blocks and helpers are not rendered.',
         'UNSUPPORTED_EXPRESSION');
@@ -1037,7 +1037,12 @@ export class Template extends BaseElement implements IElement {
     for (const name of checks.undeclared) {
       report('variables', `Template uses undefined variable '${name}'`, 'UNDECLARED_VARIABLE');
     }
-    if (!review) return;
+  }
+
+  private reviewPlaceholders(
+    checks: ReturnType<typeof inspectTemplate>, errors: ValidationError[], warnings: ValidationWarning[]
+  ): void {
+    this.validatePlaceholders(checks, (field, message, code) => errors.push({ field, message, code }));
     for (const name of checks.unused) {
       errors.push({ field: 'variables', message: `Required variable '${name}' is never referenced`, code: 'UNUSED_REQUIRED' });
     }

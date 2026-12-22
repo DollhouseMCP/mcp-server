@@ -554,6 +554,17 @@ describe('Template', () => {
       expect(template.validate({ strict: true }).errors).toEqual([]);
     });
 
+    it('keeps the rendered root in use when saving derives a dotted declaration', async () => {
+      const body = '{{person.name}}';
+      const variables = Template.deriveVariablesFromContent(body, [{ name: 'person', type: 'object', required: true }]);
+      expect(variables).toContainEqual(expect.objectContaining({ name: 'person.name', required: false }));
+      const inputs = { person: { name: 'Alice' } };
+      const template = new Template({ name: 'Saved', variables, examples: [{ title: 'Demo', variables: inputs }] }, body, metadataService);
+      expect(await template.render(inputs)).toBe('Alice');
+      expect(template.validate({ strict: false }).errors).toEqual([]);
+      expect(template.validate({ strict: true }).errors).toEqual([]);
+    });
+
     it('checks the actual substitutions inside unsupported each blocks', async () => {
       const template = new Template({ name: 'Rows', variables: [
         { name: 'rows', type: 'array', required: true },
@@ -592,6 +603,31 @@ describe('Template', () => {
       expect(template.validate({ strict: true }).errors).toContainEqual(expect.objectContaining({ code: 'MISSING_EXAMPLE' }));
     });
 
+    it.each([
+      ['| Status | {{commands}}', 'commands'],
+      ['{{rows}} | Status', 'rows'],
+      ['{{rows}}', undefined],
+    ])('checks only actual table cells in %s', (body, name) => {
+      const template = new Template({ name: 'Table', variables: [
+        { name: 'rows', type: 'array' }, { name: 'commands', type: 'array' },
+      ] }, body, metadataService);
+      const warnings = template.validate({ strict: false }).warnings?.filter(w => w.field === 'variables');
+      expect(warnings).toEqual(name ? [expect.objectContaining({ message: expect.stringContaining(`'${name}'`) })] : []);
+    });
+
+    it.each([
+      { variables: { irrelevant: 'x' }, output: '  ', valid: false },
+      { variables: { rows: undefined }, output: '', valid: false },
+      { variables: { rows: 'item' }, output: '', valid: true },
+      { variables: {}, output: 'Rendered item', valid: true },
+    ])('checks required example inputs or output in strict mode (%j)', ({ variables, output, valid }) => {
+      const template = new Template({ name: 'Example', variables: [
+        { name: 'rows', type: 'string', required: true },
+        { name: 'count', type: 'number', required: true, default: 0 },
+      ], examples: [{ title: 'Demo', variables, output }] }, '{{rows}} {{count}}', metadataService);
+      expect(template.validate({ strict: true }).errors?.map(error => error.code)).toEqual(valid ? [] : ['MISSING_EXAMPLE']);
+    });
+
     it('should warn about undefined variables', () => {
       const template = new Template({
         name: 'Undefined Vars',
@@ -611,11 +647,10 @@ describe('Template', () => {
       );
     });
 
-    it('should not warn for dot-notation variables registered with their full path', () => {
-      // deriveVariablesFromContent stores 'user.name' as the variable name;
-      // validate() must match against the full path, not just the root 'user'.
+    it('accepts exact dotted declarations when no root is declared', () => {
       const template = new Template({
         name: 'Dot Notation Vars',
+        examples: [{ title: 'Demo', variables: {}, output: 'Hello Alice, your email is alice@example.com.' }],
         variables: [
           { name: 'user.name', type: 'string' },
           { name: 'user.email', type: 'string' }
@@ -627,6 +662,8 @@ describe('Template', () => {
         w => w.field === 'variables' && w.message.includes('undefined variable')
       );
       expect(undefinedVarWarnings).toHaveLength(0);
+      expect(template.validate({ strict: false }).errors).toEqual([]);
+      expect(template.validate({ strict: true }).errors).toEqual([]);
     });
 
     it('should suggest best practices', () => {

@@ -1,5 +1,7 @@
+import { sequentialActivationOrder } from '../../elements/ensembles/ensembleConfiguration.js';
 import type { EnsembleElement, EnsembleMetadata } from '../../elements/ensembles/types.js';
 import { ElementType } from '../../portfolio/types.js';
+import { escapeRegex } from '../../security/dosProtection.js';
 import { normalizeElementType, toSingularLabel } from '../../utils/elementTypeNormalization.js';
 import { visitSequentially } from '../../utils/visitSequentially.js';
 import type { ElementCrudContext } from './types.js';
@@ -7,10 +9,28 @@ import { instructionsFor } from '../strategies/InstructionRecovery.js';
 
 function hasPriorityInversion(metadata: EnsembleMetadata, members: EnsembleElement[]): boolean {
   if (metadata.activationStrategy !== 'sequential' || metadata.conflictResolution !== 'last-write') return false;
-  const last = members.at(-1);
-  return last !== undefined && members[0].priority > last.priority
-    && members.every(({ priority }, index) =>
-      Number.isFinite(priority) && (index === 0 || priority <= members[index - 1].priority));
+  const order = sequentialActivationOrder(members);
+  const last = order.at(-1);
+  return last !== undefined && order[0].priority > last.priority
+    && order.every(({ priority }, index) =>
+      Number.isFinite(priority) && (index === 0 || priority <= order[index - 1].priority));
+}
+
+function entrySkill(skills: EnsembleElement[], description: string): EnsembleElement | undefined {
+  const entry = /\b(?:start with|begin with|starting skill|entry point|entry skill)\b/i.exec(description);
+  if (!entry) return undefined;
+  const clause = description.slice(entry.index + entry[0].length).split(/[,;!?\r\n]|\.(?!\w)/, 1)[0];
+  let first: EnsembleElement | undefined;
+  let earliest = clause.length;
+  for (const skill of skills) {
+    const literal = escapeRegex(skill.element_name);
+    const index = clause.search(new RegExp(String.raw`(?<![\w-])${literal}(?![\w-])`, 'i'));
+    if (index >= 0 && index < earliest) {
+      first = skill;
+      earliest = index;
+    }
+  }
+  return first;
 }
 
 function priorityWarnings(members: EnsembleElement[], description: string): string[] {
@@ -24,9 +44,7 @@ function priorityWarnings(members: EnsembleElement[], description: string): stri
   const skills = members.filter(m => normalizeElementType(m.element_type) === ElementType.SKILL);
   const priorities = skills.map(skill => skill.priority).filter(Number.isFinite);
   const highest = priorities.length ? Math.max(...priorities) : undefined;
-  const entry = /\b(?:start with|begin with|starting skill|entry(?: point| skill)?)\b[\s:=\x60"'-]{1,16}([\w.-]+)/i.exec(description);
-  const name = entry?.[1].toLowerCase().replace(/\.$/, '');
-  const first = skills.find(skill => skill.element_name.toLowerCase() === name);
+  const first = entrySkill(skills, description);
   if (first && Number.isFinite(first.priority) && highest !== undefined && first.priority < highest) {
     warnings.push(`Entry skill '${first.element_name}' has lower priority than another skill. Check the starting order.`);
   }
