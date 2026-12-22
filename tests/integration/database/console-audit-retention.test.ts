@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 import { randomUUID } from 'node:crypto';
 import { inArray, sql } from 'drizzle-orm';
-import { users } from '../../../src/database/schema/index.js';
+import { hookCredentials, users } from '../../../src/database/schema/index.js';
 import { ConsoleStoreCleanupScheduler } from '../../../src/web-console/lifecycle/ConsoleStoreCleanupScheduler.js';
+import { createHookCredential, parseHookCredentialInput } from '../../../src/web-console/modules/hooks/HookTypes.js';
 import { PostgresConsoleAuditRetentionStore } from '../../../src/web-console/stores/PostgresConsoleAuditRetentionStore.js';
 import { closeTestDb, getTestAdminDb, getTestDb } from './test-db-helpers.js';
 
@@ -21,6 +22,7 @@ function sweep() {
       idempotencyStore: unused,
       sessionActivityStore: new PostgresConsoleAuditRetentionStore(db(), 'sessionActivityEvents'),
       approvalAuditStore: new PostgresConsoleAuditRetentionStore(db(), 'approvalAuditEvents'),
+      hookDecisionStore: new PostgresConsoleAuditRetentionStore(db(), 'hookDecisions'),
       sessionActivationStore: new PostgresConsoleAuditRetentionStore(db(), 'sessionActivationEvents'),
       dangerZoneBlockStore: new PostgresConsoleAuditRetentionStore(db(), 'dangerZoneBlocks'),
     },
@@ -29,7 +31,7 @@ function sweep() {
 
 function counts(count: number) {
   return {
-    sessionActivityEvents: count, approvalAuditEvents: count,
+    sessionActivityEvents: count, approvalAuditEvents: count, hookDecisions: count,
     sessionActivationEvents: count, dangerZoneBlocks: count,
   };
 }
@@ -47,6 +49,10 @@ async function seed(userId: string, ages: number[], copies = 1) {
     ), approval AS (
       INSERT INTO approval_audit_events (id, user_id, session_id, occurred_at, account_correlation_id, tool_name, result)
       SELECT gen_random_uuid()::text, owner, label, at, gen_random_uuid(), 'test', 'approved' FROM events
+    ), hooks AS (
+      INSERT INTO hook_decisions (id, user_id, credential_id, installation_id, tool_name, input_hash, decision, reason_code, created_at)
+      SELECT gen_random_uuid(), owner, c.id, c.installation_id, label, 'fixture', 'allow', 'policy', at
+      FROM events JOIN hook_credentials c ON c.user_id = owner
     ), activation AS (
       INSERT INTO session_activation_events (user_id, session_id, occurred_at, element_type, element_name, action)
       SELECT owner, label, at, 'skills', 'test', 'activated' FROM events
@@ -60,6 +66,7 @@ async function survivors(userId: string) {
   const rows = await db().execute(sql`
     SELECT session_id AS label FROM session_activity_events WHERE user_id = ${userId}
     UNION ALL SELECT session_id FROM approval_audit_events WHERE user_id = ${userId}
+    UNION ALL SELECT tool_name FROM hook_decisions WHERE user_id = ${userId}
     UNION ALL SELECT session_id FROM session_activation_events WHERE user_id = ${userId}
     UNION ALL SELECT agent_name FROM danger_zone_blocks WHERE user_id = ${userId}
   `);
@@ -71,6 +78,8 @@ required('scheduled PostgreSQL audit retention', () => {
   const ids = [free, pro, fallback, zero, high, queue];
   beforeAll(async () => {
     await db().insert(users).values(ids.map(id => ({ id, username: `ttl-${id}` })));
+    const input = parseHookCredentialInput({ hostPlatform: 'custom' });
+    await db().insert(hookCredentials).values(ids.map(id => createHookCredential(id, input, 1).credential));
     await db().execute(sql`
       INSERT INTO entitlements (user_id, effective_tier, retention_days, max_elements, max_storage_bytes,
         max_sessions, supervision_credits_monthly, over_limit_policy, policy_digest)
@@ -96,7 +105,7 @@ required('scheduled PostgreSQL audit retention', () => {
     await seed(high, [90, 91]);
     await expect(sweep()).resolves.toMatchObject({ errors: [], removed: counts(5) });
     for (const [id, age] of [[free, 7], [pro, 15], [fallback, 90], [zero, 1], [high, 90]] as const) {
-      expect(await survivors(id)).toEqual(Array(4).fill(`${age}-1`));
+      expect(await survivors(id)).toEqual(Array(5).fill(`${age}-1`));
     }
   });
 
@@ -104,16 +113,17 @@ required('scheduled PostgreSQL audit retention', () => {
     await seed(queue, [100], 5002);
     await db().transaction(async tx => {
       await tx.execute(sql`SELECT 1 FROM danger_zone_blocks WHERE user_id = ${queue} AND agent_name = '100-1' FOR UPDATE`);
+      await tx.execute(sql`SELECT 1 FROM hook_decisions WHERE user_id = ${queue} AND tool_name = '100-1' FOR UPDATE`);
       await expect(sweep()).resolves.toMatchObject({ errors: [], removed: counts(5000) });
-      await expect(sweep()).resolves.toMatchObject({ errors: [], removed: { ...counts(2), dangerZoneBlocks: 1 } });
+      await expect(sweep()).resolves.toMatchObject({ errors: [], removed: { ...counts(2), dangerZoneBlocks: 1, hookDecisions: 1 } });
     });
-    expect(await survivors(queue)).toEqual(['100-1']);
-    await expect(sweep()).resolves.toMatchObject({ errors: [], removed: { ...counts(0), dangerZoneBlocks: 1 } });
+    expect(await survivors(queue)).toEqual(['100-1', '100-1']);
+    await expect(sweep()).resolves.toMatchObject({ errors: [], removed: { ...counts(0), dangerZoneBlocks: 1, hookDecisions: 1 } });
     expect(await survivors(queue)).toEqual([]);
   });
 
-  it('refuses to run under the tenant role', async () => {
-    const store = new PostgresConsoleAuditRetentionStore(getTestDb(), 'approvalAuditEvents');
+  it.each(['approvalAuditEvents', 'hookDecisions'] as const)('refuses to sweep %s under the tenant role', async target => {
+    const store = new PostgresConsoleAuditRetentionStore(getTestDb(), target);
     await expect(store.sweepExpired(before)).rejects.toThrow('BYPASSRLS');
   });
 });

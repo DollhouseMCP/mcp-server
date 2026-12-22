@@ -74,6 +74,7 @@ describe('ConsoleStoreCleanupScheduler', () => {
         sessionActivationEvents: 0,
         dangerZoneBlocks: 0,
         companionAuthChallenges: 0,
+        hookDecisions: 0,
       },
       errors: [],
     });
@@ -130,6 +131,7 @@ describe('ConsoleStoreCleanupScheduler', () => {
         sessionActivationEvents: 0,
         dangerZoneBlocks: 0,
         companionAuthChallenges: 0,
+        hookDecisions: 0,
       },
       errors: [{ store: 'consoleSessions', error: failure }],
     });
@@ -164,6 +166,7 @@ describe('ConsoleStoreCleanupScheduler', () => {
         sessionActivationEvents: 0,
         dangerZoneBlocks: 0,
         companionAuthChallenges: 0,
+        hookDecisions: 0,
       },
       errors: [
         { store: 'consoleSessions', error: sessionFailure },
@@ -180,6 +183,7 @@ describe('ConsoleStoreCleanupScheduler', () => {
     const activation = jest.fn<Sweep>(async () => 7);
     const blocks = jest.fn<Sweep>(async () => 8);
     const challenges = jest.fn<Sweep>(async () => 9);
+    const hooks = jest.fn<Sweep>(async () => 10);
     const scheduler = new ConsoleStoreCleanupScheduler({
       stores: {
         ...stores({ activity }),
@@ -187,6 +191,7 @@ describe('ConsoleStoreCleanupScheduler', () => {
         sessionActivationStore: { sweepExpired: activation },
         dangerZoneBlockStore: { sweepExpired: blocks },
         companionChallengeStore: { sweepExpired: challenges },
+        hookDecisionStore: { sweepExpired: hooks },
       },
       now: () => NOW,
     });
@@ -199,9 +204,10 @@ describe('ConsoleStoreCleanupScheduler', () => {
       sessionActivationEvents: 7,
       dangerZoneBlocks: 8,
       companionAuthChallenges: 9,
+      hookDecisions: 10,
     });
     expect(result?.errors).toEqual([{ store: 'approvalAuditEvents', error: failure }]);
-    for (const sweep of [activity, approval, activation, blocks, challenges]) {
+    for (const sweep of [activity, approval, activation, blocks, challenges, hooks]) {
       expect(sweep).toHaveBeenCalledWith(NOW);
     }
   });

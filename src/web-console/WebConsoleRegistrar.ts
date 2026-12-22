@@ -1333,6 +1333,7 @@ export class WebConsoleRegistrar {
         ...stores,
         sessionActivityStore: retentionStore('sessionActivityEvents'),
         approvalAuditStore: retentionStore('approvalAuditEvents'),
+        hookDecisionStore: retentionStore('hookDecisions'),
         sessionActivationStore: retentionStore('sessionActivationEvents'),
         dangerZoneBlockStore: retentionStore('dangerZoneBlocks'),
         companionChallengeStore: database ? new CompanionChallengeRetentionStore(database) : undefined,

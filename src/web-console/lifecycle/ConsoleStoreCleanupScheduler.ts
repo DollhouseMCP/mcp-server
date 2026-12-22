@@ -13,6 +13,7 @@ export interface ConsoleStoreCleanupStores {
   readonly runtimeSessionControlStore?: Pick<IRuntimeSessionControlStore, 'sweepStalePresence'>;
   readonly sessionActivityStore?: SweepStore;
   readonly approvalAuditStore?: SweepStore;
+  readonly hookDecisionStore?: SweepStore;
   readonly sessionActivationStore?: SweepStore;
   readonly dangerZoneBlockStore?: SweepStore;
   readonly companionChallengeStore?: SweepStore;
@@ -48,6 +49,7 @@ type ConsoleStoreCleanupStoreName =
   | 'runtimeSessionPresence'
   | 'sessionActivityEvents'
   | 'approvalAuditEvents'
+  | 'hookDecisions'
   | 'sessionActivationEvents'
   | 'dangerZoneBlocks'
   | 'companionAuthChallenges';
@@ -94,6 +96,7 @@ export class ConsoleStoreCleanupScheduler {
       runtimeSessionPresence: 0,
       sessionActivityEvents: 0,
       approvalAuditEvents: 0,
+      hookDecisions: 0,
       sessionActivationEvents: 0,
       dangerZoneBlocks: 0,
       companionAuthChallenges: 0,
@@ -106,6 +109,7 @@ export class ConsoleStoreCleanupScheduler {
       removed.idempotencyRecords = await this.sweep('idempotencyRecords', this.stores.idempotencyStore, before, errors);
       removed.sessionActivityEvents = await this.sweep('sessionActivityEvents', this.stores.sessionActivityStore, before, errors);
       removed.approvalAuditEvents = await this.sweep('approvalAuditEvents', this.stores.approvalAuditStore, before, errors);
+      removed.hookDecisions = await this.sweep('hookDecisions', this.stores.hookDecisionStore, before, errors);
       removed.sessionActivationEvents = await this.sweep('sessionActivationEvents', this.stores.sessionActivationStore, before, errors);
       removed.dangerZoneBlocks = await this.sweep('dangerZoneBlocks', this.stores.dangerZoneBlockStore, before, errors);
       removed.companionAuthChallenges = await this.sweep('companionAuthChallenges', this.stores.companionChallengeStore, before, errors);

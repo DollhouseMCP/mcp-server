@@ -1,6 +1,7 @@
 import { sql, type SQL } from 'drizzle-orm';
 import { withSystemContext } from '../../../database/admin.js';
 import type { DatabaseInstance } from '../../../database/connection.js';
+import { isUuid } from '../../stores/ConsoleStoreValidation.js';
 import { browsePage, searchFields, type AuditBrowse, type AuditFeed } from './AuditBrowse.js';
 import type { AuditPageDto } from './AuditDtos.js';
 import type { AuditListQuery } from './AuditQueries.js';
@@ -14,18 +15,33 @@ function identityString(key: string): SQL {
 
 // Reuse the elevated approval metadata projection. No device label, arguments,
 // input hash, credential or free-form policy reason enters the admin feed.
-export const approvalAuditSource = sql`
+const approvalEvents = sql`
   SELECT id, occurred_at, account_correlation_id, session_id, tool_name, operation,
-    result, decision_source, correlation_id, NULL::jsonb AS model_integrity FROM approval_audit_events
-  UNION ALL
+    result, decision_source, correlation_id, NULL::jsonb AS model_integrity FROM approval_audit_events`;
+
+const hookEvents = sql`
   SELECT 'hook-' || d.id, d.created_at, u.account_correlation_id,
-    CASE jsonb_array_length(d.session_ids)
-      WHEN 0 THEN 'no session' WHEN 1 THEN d.session_ids ->> 0 ELSE 'multiple sessions' END,
+    CASE
+      WHEN jsonb_typeof(d.session_ids) IS DISTINCT FROM 'array' THEN 'no session'
+      WHEN jsonb_array_length(d.session_ids) > 1 THEN 'multiple sessions'
+      WHEN jsonb_typeof(d.session_ids -> 0) = 'string' THEN d.session_ids ->> 0
+      ELSE 'no session'
+    END,
     CASE WHEN d.tool_name ~ '^[[:alnum:]_.:/-]{1,200}$' THEN d.tool_name ELSE 'Other tool' END,
     'evaluate_permission', d.decision, 'hook:' || c.host_platform, NULL::uuid, d.model_integrity
   FROM hook_decisions d
   JOIN hook_credentials c ON c.id = d.credential_id AND c.user_id = d.user_id AND c.installation_id = d.installation_id
   JOIN users u ON u.id = d.user_id`;
+
+export const approvalAuditSource = sql`${approvalEvents} UNION ALL ${hookEvents}`;
+
+export function approvalAuditDetail(id: string): SQL {
+  // Ordinary approval IDs are free-form text, including possible hook- prefixes.
+  const approval = sql`${approvalEvents} WHERE id = ${id}`;
+  const hookId = id.startsWith('hook-') ? id.slice('hook-'.length) : '';
+  if (!isUuid(hookId)) return approval;
+  return sql`${approval} UNION ALL ${hookEvents} WHERE d.id = ${hookId}::uuid LIMIT 1`;
+}
 
 const sources = {
   admin: sql`SELECT e.*, e.actor_sub AS actor, coalesce(e.target_user_id::text, e.resource_id) AS target

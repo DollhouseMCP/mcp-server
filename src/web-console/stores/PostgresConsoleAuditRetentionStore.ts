@@ -4,6 +4,7 @@ import type { DatabaseInstance } from '../../database/connection.js';
 import {
   approvalAuditEvents,
   dangerZoneBlocks,
+  hookDecisions,
   sessionActivationEvents,
   sessionActivityEvents,
 } from '../../database/schema/index.js';
@@ -15,6 +16,7 @@ const MAX_BATCHES = 10;
 const targets = {
   sessionActivityEvents: { table: sessionActivityEvents, timestamp: sql`event.occurred_at` },
   approvalAuditEvents: { table: approvalAuditEvents, timestamp: sql`event.occurred_at` },
+  hookDecisions: { table: hookDecisions, timestamp: sql`event.created_at` },
   sessionActivationEvents: { table: sessionActivationEvents, timestamp: sql`event.occurred_at` },
   dangerZoneBlocks: { table: dangerZoneBlocks, timestamp: sql`event.blocked_at` },
 };

@@ -25,6 +25,7 @@ describe('PostgresConsoleAuditRetentionStore.sweepExpired', () => {
   it.each([
     ['sessionActivityEvents', 'session_activity_events', 'occurred_at'],
     ['approvalAuditEvents', 'approval_audit_events', 'occurred_at'],
+    ['hookDecisions', 'hook_decisions', 'created_at'],
     ['sessionActivationEvents', 'session_activation_events', 'occurred_at'],
     ['dangerZoneBlocks', 'danger_zone_blocks', 'blocked_at'],
   ] as const)('batches %s in separate system transactions and stops on a short batch', async (target, table, column) => {

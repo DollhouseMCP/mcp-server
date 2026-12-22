@@ -1,4 +1,6 @@
 import { describe, expect, it, jest } from '@jest/globals';
+import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 
 const withSystemContextMock = jest.fn(async (
   db: unknown,
@@ -135,6 +137,28 @@ describe('production audit query adapters', () => {
     });
   });
 
+  it('binds the bare hook UUID against the primary key', async () => {
+    const db = executeDb([]);
+    const query = new PostgresApprovalAuditQuery(db as unknown as AuditQueryDatabase);
+    const id = 'hook-' + CORRELATION_ID;
+    await expect(query.getApprovalAudit(id)).resolves.toBeNull();
+    const statement = new PgDialect().sqlToQuery(db.execute.mock.calls[0][0]);
+    expect(statement.sql).toContain('WHERE d.id = $2::uuid');
+    expect(statement.params).toEqual([id, CORRELATION_ID]);
+  });
+
+  it.each([APPROVAL_ID, 'hook-', 'hook-invalid', 'hook-' + USER_ID + '-extra'])(
+    'looks up %s as an ordinary text ID without querying hook decisions', async id => {
+      const db = executeDb([]);
+      const query = new PostgresApprovalAuditQuery(db as unknown as AuditQueryDatabase);
+      await expect(query.getApprovalAudit(id)).resolves.toBeNull();
+      const statement = new PgDialect().sqlToQuery(db.execute.mock.calls[0][0]);
+      expect(statement.sql).toContain('FROM approval_audit_events WHERE id = $1');
+      expect(statement.sql).not.toContain('hook_decisions');
+      expect(statement.params).toEqual([id]);
+    },
+  );
+
   it('projects authentication identity events without proof values', async () => {
     const db = executeDb([{
       id: 'auth-event-1',
@@ -183,6 +207,6 @@ describe('production audit query adapters', () => {
 
 function executeDb(rows: readonly unknown[]) {
   return {
-    execute: jest.fn(() => Promise.resolve(rows)),
+    execute: jest.fn<(_query: SQL) => Promise<readonly unknown[]>>().mockResolvedValue(rows),
   };
 }

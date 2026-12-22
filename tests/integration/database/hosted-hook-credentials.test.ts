@@ -11,6 +11,7 @@ import { getTestDb, getTestAdminDb, ensureTestUser, ensureTestUserB, isDatabaseA
 import { withUserContext } from '../../../src/database/rls.js';
 import { hookCredentials, hookDecisions } from '../../../src/database/schema/hookCredentials.js';
 import { PostgresHookStore } from '../../../src/web-console/modules/hooks/PostgresHookStore.js';
+import { parseListQuery } from '../../../src/web-console/modules/audit/AuditBrowse.js';
 import { PostgresApprovalAuditQuery } from '../../../src/web-console/modules/audit/PostgresProductionAuditQueries.js';
 import { PostgresHookWindowStore } from '../../../src/web-console/modules/hooks/PostgresHookWindowStore.js';
 import { HookRateLimiter } from '../../../src/web-console/modules/hooks/HookRateLimiter.js';
@@ -98,6 +99,43 @@ describe('PostgreSQL hosted hook credentials, RLS, quotas and audit', () => {
     const schema = await getTestAdminDb().execute(sql`SELECT column_name FROM information_schema.columns WHERE table_name = 'hook_decisions'`);
     expect(JSON.stringify(schema)).not.toMatch(/raw_input|command|tool_input|response|token_hash/u);
   });
+  it('keeps owner histories isolated and includes both tenants and platforms in elevated Approvals', async () => {
+    if (!available) return;
+    const toolName = 'audit-' + randomUUID();
+    const seedDecision = async (userId: string, hostPlatform: string, sessionIds: unknown) => {
+      const { credential } = await store.issue(userId, parseHookCredentialInput({ hostPlatform }));
+      owned.push(credential.id);
+      const id = randomUUID();
+      await getTestAdminDb().insert(hookDecisions).values({
+        id, userId, credentialId: credential.id, installationId: credential.installationId,
+        toolName, inputHash: 'private-hash', decision: 'deny', reasonCode: 'policy', sessionIds,
+      });
+      return id;
+    };
+    const custom = await seedDecision(a, 'custom', { unexpected: 'private-value' });
+    const codex = await seedDecision(b, 'codex', ['one', 'two']);
+    const tenant = new PostgresHookStore(getTestDb());
+    for (const [owner, id] of [[a, custom], [b, codex]]) {
+      const history = await tenant.decisions(owner);
+      expect(history.filter(row => row.toolName === toolName).map(row => row.id)).toEqual([id]);
+    }
+
+    const filter = parseListQuery({ query: { tool_name: toolName, sortBy: 'decision_source', sortDir: 'asc' } } as never, 'approvals');
+    const restricted = new PostgresApprovalAuditQuery(getTestDb());
+    await expect(restricted.listApprovalAudit(filter)).rejects.toThrow('BYPASSRLS');
+    await expect(restricted.getApprovalAudit('hook-' + custom)).rejects.toThrow('BYPASSRLS');
+
+    const admin = new PostgresApprovalAuditQuery(getTestAdminDb());
+    const { items } = await admin.listApprovalAudit(filter);
+    expect(items).toMatchObject([
+      { id: 'hook-' + codex, decision_source: 'hook:codex', session_id: 'multiple sessions' },
+      { id: 'hook-' + custom, decision_source: 'hook:custom', session_id: 'no session' },
+    ]);
+    expect(JSON.stringify(items)).not.toMatch(/private-hash|private-value/u);
+    for (const item of items) expect(await admin.getApprovalAudit(item.id)).toEqual(item);
+    expect(await admin.getApprovalAudit('hook-invalid')).toBeNull();
+  });
+
   it('rotates without unpinning disconnected sessions, rejects prior tokens, expiry, revocation and single-use replay', async () => {
     if (!available) return;
     const input = parseHookCredentialInput({ hostPlatform: 'codex', pinnedSessionId: randomUUID() });
