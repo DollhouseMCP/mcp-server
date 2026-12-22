@@ -85,6 +85,32 @@ describe('validateElement helper', () => {
       expect(report).not.toContain('priority inversion');
     });
 
+    it('compares the entry skill with finite priorities even when another priority is NaN', async () => {
+      setMembers([member('setup', 'skill', 'core', 50), member('invalid', 'skill', 'monitor', Number.NaN),
+        member('check', 'skill', 'monitor', 51)]);
+      mockContext.skillManager.findByName = jest.fn().mockResolvedValue({ instructions: 'Check results.' });
+      expect(await review()).toContain("Entry skill 'setup'");
+    });
+
+    it('skips the entry comparison when no skill has a finite priority', async () => {
+      setMembers([member('setup', 'skill', 'core', Number.NEGATIVE_INFINITY), member('check', 'skill', 'monitor', Number.POSITIVE_INFINITY)]);
+      mockContext.skillManager.findByName = jest.fn().mockResolvedValue({ instructions: 'Check results.' });
+      expect(await review()).not.toContain('Entry skill');
+    });
+
+    it('checks memory and nested ensemble references without requiring instructions', async () => {
+      setMembers([member('notes', 'memory', 'support', 50), member('nested', 'ensemble', 'support', 50),
+        member('empty', 'skill', 'core', 50)]);
+      mockContext.memoryManager.findByName = jest.fn().mockResolvedValue({ entries: [] });
+      mockContext.skillManager.findByName = jest.fn().mockResolvedValue({ instructions: '' });
+      const report = await review();
+      expect(mockContext.memoryManager.findByName).toHaveBeenCalledWith('notes');
+      expect(mockContext.ensembleManager.findByName).toHaveBeenCalledWith('nested');
+      expect(report).not.toContain('Empty instructions for memory');
+      expect(report).not.toContain('Empty instructions for ensemble');
+      expect(report).toContain("Empty instructions for skill 'empty'");
+    });
+
     it('isolates unreadable, missing, and empty members without exposing internal errors', async () => {
       setMembers([member('unknown', 'skill', 'primary', 10), member('absent', 'skill', 'support', 10),
         member('empty', 'persona', 'primary', 10), member('observer', 'persona', 'monitor', 10, 'conditional')]);

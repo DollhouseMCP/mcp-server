@@ -546,15 +546,36 @@ describe('Template', () => {
       expect(result.warnings).toContainEqual(expect.objectContaining({ field: 'examples' }));
     });
 
-    it('understands object inputs, block locals, helpers, and raw sections', () => {
+    it('checks dotted paths in the template section and ignores raw sections', () => {
       const template = new Template({ name: 'Review', variables: [
         { name: 'person', type: 'object', required: true },
-        { name: 'rows', type: 'array', required: true },
-      ], examples: [{ title: 'Demo', variables: { person: { name: 'A' }, rows: ['B'] } }] },
-      '<template>{{#if person}}{{person.name}}{{else}}{{! nothing }}{{/if}}' +
-        '{{#each rows}}{{@index}}{{this}} {{label}}{{/each}}</template><style>{{ignored}}</style>', metadataService);
+      ], examples: [{ title: 'Demo', variables: { person: { name: 'A' } } }] },
+      '<template>{{ person.name }}</template><style>{{ignored}}</style><script>{{#if raw}}{{/if}}</script>', metadataService);
       expect(template.validate({ strict: true }).errors).toEqual([]);
     });
+
+    it('checks the actual substitutions inside unsupported each blocks', async () => {
+      const template = new Template({ name: 'Rows', variables: [
+        { name: 'rows', type: 'array', required: true },
+      ] }, '{{#each rows}}{{label}}{{/each}}', metadataService);
+      expect(await template.render({ rows: ['A'] })).toBe('{{#each rows}}{{/each}}');
+      const result = template.validate({ strict: false });
+      expect(result.valid).toBe(false);
+      expect(result.errors).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: 'UNSUPPORTED_EXPRESSION', message: expect.stringContaining('Handlebars') }),
+        expect.objectContaining({ code: 'UNDECLARED_VARIABLE', message: expect.stringContaining("'label'") }),
+        expect.objectContaining({ code: 'UNUSED_REQUIRED', message: expect.stringContaining("'rows'") }),
+      ]));
+    });
+
+    it.each(['{{#with person}}{{person.name}}{{/with}}', '{{format (fallback "a b") person}}'])(
+      'flags unsupported syntax in %s even when all substitutions are declared', body => {
+        const template = new Template({ name: 'Helpers', variables: [{ name: 'person', type: 'object' }] }, body, metadataService);
+        expect(template.validate({ strict: false }).errors).toEqual([expect.objectContaining({ code: 'UNSUPPORTED_EXPRESSION' })]);
+        const legacy = template.validate();
+        expect(legacy.valid).toBe(true);
+        expect(legacy.warnings).toContainEqual(expect.objectContaining({ field: 'content', message: expect.stringContaining('Handlebars') }));
+      });
 
     it('warns only for fragile cells and requires more than an example title in strict mode', () => {
       const template = new Template({ name: 'Table', variables: [

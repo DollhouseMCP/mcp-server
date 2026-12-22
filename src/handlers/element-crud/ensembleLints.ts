@@ -7,7 +7,8 @@ import { instructionsFor } from '../strategies/InstructionRecovery.js';
 
 function hasPriorityInversion(metadata: EnsembleMetadata, members: EnsembleElement[]): boolean {
   if (metadata.activationStrategy !== 'sequential' || metadata.conflictResolution !== 'last-write') return false;
-  return members.length > 1 && members[0].priority > members[members.length - 1].priority
+  const last = members.at(-1);
+  return last !== undefined && members[0].priority > last.priority
     && members.every(({ priority }, index) =>
       Number.isFinite(priority) && (index === 0 || priority <= members[index - 1].priority));
 }
@@ -21,11 +22,12 @@ function priorityWarnings(members: EnsembleElement[], description: string): stri
   }
 
   const skills = members.filter(m => normalizeElementType(m.element_type) === ElementType.SKILL);
-  const highest = Math.max(...skills.map(skill => skill.priority));
+  const priorities = skills.map(skill => skill.priority).filter(Number.isFinite);
+  const highest = priorities.length ? Math.max(...priorities) : undefined;
   const entry = /\b(?:start with|begin with|starting skill|entry(?: point| skill)?)\b[\s:=\x60"'-]{1,16}([\w.-]+)/i.exec(description);
   const name = entry?.[1].toLowerCase().replace(/\.$/, '');
   const first = skills.find(skill => skill.element_name.toLowerCase() === name);
-  if (first && first.priority < highest) {
+  if (first && Number.isFinite(first.priority) && highest !== undefined && first.priority < highest) {
     warnings.push(`Entry skill '${first.element_name}' has lower priority than another skill. Check the starting order.`);
   }
   return warnings;
@@ -71,7 +73,9 @@ export async function inspectEnsemble(
       }
       const element = await manager.findByName(member.element_name);
       if (!element) errors.push('Missing member ' + label);
-      else if (!instructionsFor(element)?.trim()) warnings.push('Empty instructions for ' + label);
+      else if (type !== ElementType.MEMORY && type !== ElementType.ENSEMBLE && !instructionsFor(element)?.trim()) {
+        warnings.push('Empty instructions for ' + label);
+      }
     } catch {
       errors.push('Could not resolve member ' + label + '. Check its definition and permissions.');
     }

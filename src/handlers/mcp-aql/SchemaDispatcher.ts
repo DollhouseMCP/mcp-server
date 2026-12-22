@@ -1029,6 +1029,22 @@ function applyOperationNormalizer(
   return result.params;
 }
 
+function mapAndValidateParams(
+  params: Record<string, unknown>,
+  schema: OperationDef,
+  operation: string,
+  input?: OperationInput
+): Record<string, unknown> {
+  // Normalizers already validate and return handler-ready parameters.
+  if (schema.normalizer) return params;
+  if (!schema.params) return {};
+
+  const mapped = mapParams(params, schema.params, input, schema.paramStyle);
+  validateRequiredParams(params, schema.params, operation, input);
+  validateParamTypes(params, schema.params, operation);
+  return mapped;
+}
+
 // ============================================================================
 // Main Dispatcher
 // ============================================================================
@@ -1101,22 +1117,7 @@ export class SchemaDispatcher {
       return handleCapabilities(params, operations);
     }
 
-    // Map params according to schema (with input context and param style)
-    // For operations with normalizers, the normalized params ARE the mapped params
-    // (the normalizer already transforms input to handler-ready format)
-    let mappedParams: Record<string, unknown> = {};
-    if (schema.normalizer) {
-      mappedParams = params;
-    } else if (schema.params) {
-      mappedParams = mapParams(params, schema.params, inputContext, schema.paramStyle);
-    }
-
-    // Validate params: required params first, then type validation (Issue #255)
-    // Skip validation for normalized operations (normalizer handles validation)
-    if (schema.params && !schema.normalizer) {
-      validateRequiredParams(params, schema.params, operation, inputContext);
-      validateParamTypes(params, schema.params, operation);
-    }
+    const mappedParams = mapAndValidateParams(params, schema, operation, inputContext);
 
     // Handle special ElementCRUD operations
     if (schema.method === '__export__') {
