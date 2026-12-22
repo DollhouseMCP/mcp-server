@@ -333,6 +333,8 @@ describe('Template', () => {
 
       it.each([
         'A(B)C', 'A;B', "Acme's A'B", 'A"B"', 'A|B`C`', 'A[B]{C}', 'A<B>C&D',
+        '| C1 | F | (>0) | (<3) |', 'lake clean && lake build', '`lake clean && lake build`',
+        '```sh\nlake clean && lake build\n```',
         'A:B,C.D!E?F/G-H_I*J#K%L$M—N·O', '! ? * $ ~ \\', 'A\nB\\C', '\tA\r\nB\rC\n',
         "Acme's Q1 summary (draft); is $100 *final*?",
         '| Item | Cost |\n| --- | ---: |\n| Draft | $100 |\n\n```ts\n\tlog("ok");\n```\n',
@@ -340,6 +342,15 @@ describe('Template', () => {
       ])('preserves %j in strings, arrays and nested objects', async note => {
         const template = new Template({ name: 'Prose', variables }, body, metadataService);
         expect(await template.render(values(note))).toBe([note, note, note, note].join(' / '));
+      });
+
+      it('keeps nested template syntax inert and escapes active Markdown markup', async () => {
+        const template = new Template({ name: 'Report', variables }, '{{note}}', metadataService);
+        const nested = '{{data.secret}} {{> ../../private}}';
+        expect(await template.render({ note: nested, data: { secret: 'sensitive' } })).toBe(nested);
+        const rendered = await template.render({ note: '<script>alert(1)</script><img src=x onerror=alert(1)>' });
+        expect(rendered).not.toMatch(/<(?:script|img)/i);
+        expect(rendered).toContain('&lt;script&gt;');
       });
 
       it('normalizes Unicode and removes controls and invisible overrides at every level', async () => {
@@ -524,6 +535,99 @@ describe('Template', () => {
       );
     });
 
+    it('requires parity during explicit reviews, even in standard mode', () => {
+      const template = new Template({ name: 'Review', variables: [
+        { name: 'ignored', type: 'string', required: true },
+        { name: 'optional', type: 'string' },
+      ] }, '<template>{{missing}} {{missing}}</template><style>{{ignored}}</style>', metadataService);
+      const result = template.validate({ strict: false });
+      expect(result.valid).toBe(false);
+      expect(result.errors?.map(error => error.code)).toEqual(['UNDECLARED_VARIABLE', 'UNUSED_REQUIRED']);
+      expect(result.warnings).toContainEqual(expect.objectContaining({ field: 'examples' }));
+    });
+
+    it('checks dotted paths in the template section and ignores raw sections', () => {
+      const template = new Template({ name: 'Review', variables: [
+        { name: 'person', type: 'object', required: true },
+      ], examples: [{ title: 'Demo', variables: { person: { name: 'A' } } }] },
+      '<template>{{ person.name }}</template><style>{{ignored}}</style><script>{{#if raw}}{{/if}}</script>', metadataService);
+      expect(template.validate({ strict: true }).errors).toEqual([]);
+    });
+
+    it('keeps the rendered root in use when saving derives a dotted declaration', async () => {
+      const body = '{{person.name}}';
+      const variables = Template.deriveVariablesFromContent(body, [{ name: 'person', type: 'object', required: true }]);
+      expect(variables).toContainEqual(expect.objectContaining({ name: 'person.name', required: false }));
+      const inputs = { person: { name: 'Alice' } };
+      const template = new Template({ name: 'Saved', variables, examples: [{ title: 'Demo', variables: inputs }] }, body, metadataService);
+      expect(await template.render(inputs)).toBe('Alice');
+      expect(template.validate({ strict: false }).errors).toEqual([]);
+      expect(template.validate({ strict: true }).errors).toEqual([]);
+    });
+
+    it('checks the actual substitutions inside unsupported each blocks', async () => {
+      const template = new Template({ name: 'Rows', variables: [
+        { name: 'rows', type: 'array', required: true },
+      ] }, '{{#each rows}}{{label}}{{/each}}', metadataService);
+      expect(await template.render({ rows: ['A'] })).toBe('{{#each rows}}{{/each}}');
+      const result = template.validate({ strict: false });
+      expect(result.valid).toBe(false);
+      expect(result.errors).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: 'UNSUPPORTED_EXPRESSION', message: expect.stringContaining('Handlebars') }),
+        expect.objectContaining({ code: 'UNDECLARED_VARIABLE', message: expect.stringContaining("'label'") }),
+        expect.objectContaining({ code: 'UNUSED_REQUIRED', message: expect.stringContaining("'rows'") }),
+      ]));
+    });
+
+    it.each(['{{#with person}}{{person.name}}{{/with}}', '{{format (fallback "a b") person}}'])(
+      'flags unsupported syntax in %s even when all substitutions are declared', body => {
+        const template = new Template({ name: 'Helpers', variables: [{ name: 'person', type: 'object' }] }, body, metadataService);
+        expect(template.validate({ strict: false }).errors).toEqual([expect.objectContaining({ code: 'UNSUPPORTED_EXPRESSION' })]);
+        const legacy = template.validate();
+        expect(legacy.valid).toBe(true);
+        expect(legacy.warnings).toContainEqual(expect.objectContaining({ field: 'content', message: expect.stringContaining('Handlebars') }));
+      });
+
+    it('warns only for fragile cells and requires more than an example title in strict mode', () => {
+      const template = new Template({ name: 'Table', variables: [
+        { name: 'rows', type: 'string', description: 'Multiple rows' },
+        { name: 'commands', type: 'string', description: 'List of commands' },
+        { name: 'status', type: 'string' },
+      ], examples: [{ title: 'Empty', variables: {} }] },
+      '| {{status}} | {{ commands }} |\n{{rows}}', metadataService);
+      const standard = template.validate({ strict: false });
+      expect(standard.valid).toBe(true);
+      expect(standard.warnings?.filter(w => w.field === 'variables')).toEqual([
+        expect.objectContaining({ message: expect.stringContaining("'commands'") }),
+      ]);
+      expect(template.validate({ strict: true }).errors).toContainEqual(expect.objectContaining({ code: 'MISSING_EXAMPLE' }));
+    });
+
+    it.each([
+      ['| Status | {{commands}}', 'commands'],
+      ['{{rows}} | Status', 'rows'],
+      ['{{rows}}', undefined],
+    ])('checks only actual table cells in %s', (body, name) => {
+      const template = new Template({ name: 'Table', variables: [
+        { name: 'rows', type: 'array' }, { name: 'commands', type: 'array' },
+      ] }, body, metadataService);
+      const warnings = template.validate({ strict: false }).warnings?.filter(w => w.field === 'variables');
+      expect(warnings).toEqual(name ? [expect.objectContaining({ message: expect.stringContaining(`'${name}'`) })] : []);
+    });
+
+    it.each([
+      { variables: { irrelevant: 'x' }, output: '  ', valid: false },
+      { variables: { rows: undefined }, output: '', valid: false },
+      { variables: { rows: 'item' }, output: '', valid: true },
+      { variables: {}, output: 'Rendered item', valid: true },
+    ])('checks required example inputs or output in strict mode (%j)', ({ variables, output, valid }) => {
+      const template = new Template({ name: 'Example', variables: [
+        { name: 'rows', type: 'string', required: true },
+        { name: 'count', type: 'number', required: true, default: 0 },
+      ], examples: [{ title: 'Demo', variables, output }] }, '{{rows}} {{count}}', metadataService);
+      expect(template.validate({ strict: true }).errors?.map(error => error.code)).toEqual(valid ? [] : ['MISSING_EXAMPLE']);
+    });
+
     it('should warn about undefined variables', () => {
       const template = new Template({
         name: 'Undefined Vars',
@@ -543,11 +647,10 @@ describe('Template', () => {
       );
     });
 
-    it('should not warn for dot-notation variables registered with their full path', () => {
-      // deriveVariablesFromContent stores 'user.name' as the variable name;
-      // validate() must match against the full path, not just the root 'user'.
+    it('accepts exact dotted declarations when no root is declared', () => {
       const template = new Template({
         name: 'Dot Notation Vars',
+        examples: [{ title: 'Demo', variables: {}, output: 'Hello Alice, your email is alice@example.com.' }],
         variables: [
           { name: 'user.name', type: 'string' },
           { name: 'user.email', type: 'string' }
@@ -559,6 +662,8 @@ describe('Template', () => {
         w => w.field === 'variables' && w.message.includes('undefined variable')
       );
       expect(undefinedVarWarnings).toHaveLength(0);
+      expect(template.validate({ strict: false }).errors).toEqual([]);
+      expect(template.validate({ strict: true }).errors).toEqual([]);
     });
 
     it('should suggest best practices', () => {

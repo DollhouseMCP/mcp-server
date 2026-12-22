@@ -324,6 +324,16 @@ export class Skill extends BaseElement implements IElement {
     }
 
     // Validate complexity level
+    if (this.metadata.complexity === 'beginner' && this.metadata.proficiency_level === 0) {
+      const text = this.instructions + '\n' + this.content;
+      if (text.length >= 4000 || (text.match(/\bgate[ \t#-]*\d+/gi) ?? []).length >= 2) {
+        result.warnings.push({
+          field: 'complexity',
+          message: 'Long or multi-gate skill uses complexity: beginner and proficiency_level: 0. Review these defaults.',
+          severity: 'low'
+        });
+      }
+    }
     const validComplexity = ['beginner', 'intermediate', 'advanced', 'expert'];
     if (this.metadata.complexity && !validComplexity.includes(this.metadata.complexity)) {
       result.errors.push({

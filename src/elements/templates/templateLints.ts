@@ -1,0 +1,55 @@
+import type { CompiledTemplate, TemplateMetadata, TemplateVariable } from './Template.js';
+
+const MULTILINE = /\b(?:lists?|rows?|commands?|multi[- ]?line|multiple items|several items|newlines?)\b/i;
+
+function variableName(path: string, declared: ReadonlySet<string>): string {
+  // resolveVariable traverses the root even when save also derived the full path.
+  const root = path.split('.', 1)[0];
+  return declared.has(root) || !declared.has(path) ? root : path;
+}
+
+function tableCells(line: string): string[] {
+  if (!line.includes('|')) return [];
+  const trimmed = line.trim();
+  const parts = trimmed.split('|');
+  if (trimmed.startsWith('|')) parts.shift();
+  if (trimmed.endsWith('|')) parts.pop();
+  return parts;
+}
+
+function fragileCells(body: string, variables: TemplateVariable[], references: ReadonlyMap<string, string>): Set<string> {
+  const multiline = new Set(variables.filter(v => v.type === 'array' || MULTILINE.test(v.description ?? '')).map(v => v.name));
+  const cells = new Set<string>();
+  if (!multiline.size) return cells;
+  for (const line of body.split('\n')) {
+    for (const cell of tableCells(line)) {
+      const name = references.get(cell.trim());
+      if (name && multiline.has(name)) cells.add(name);
+    }
+  }
+  return cells;
+}
+
+export function inspectTemplate({ content, tokens }: CompiledTemplate, metadata: TemplateMetadata) {
+  const variables = metadata.variables ?? [];
+  const declared = new Set(variables.map(v => v.name));
+  const requiredInputs = variables.filter(v => v.required && v.default === undefined);
+  // Only compiled tokens are substituted. Blocks and helpers introduce no local scope.
+  const references = new Map(tokens.map(({ token, variable }) => [token, variableName(variable, declared)]));
+  const used = new Set(references.values());
+  const open = content.match(/\{\{/g)?.length ?? 0;
+  const close = content.match(/\}\}/g)?.length ?? 0;
+  return {
+    unmatched: open !== close,
+    unsupported: open === close && open > tokens.length,
+    undeclared: [...used].filter(name => !declared.has(name)),
+    unused: variables.filter(v => v.required && !used.has(v.name)).map(v => v.name),
+    fragile: metadata.output_format === 'markdown' ? fragileCells(content, variables, references) : [],
+    hasExample: metadata.examples?.some(({ output, variables: inputs }) => {
+      if (output?.trim()) return true;
+      if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) return false;
+      return Object.keys(inputs).length > 0 && requiredInputs.every(({ name }) =>
+        Object.hasOwn(inputs, name) && inputs[name] !== undefined);
+    }),
+  };
+}

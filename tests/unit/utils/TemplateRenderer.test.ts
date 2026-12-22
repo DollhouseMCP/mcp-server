@@ -26,7 +26,7 @@ describe('TemplateRenderer', () => {
   beforeEach(() => {
     // Create a mock TemplateManager
     mockTemplateManager = {
-      find: jest.fn(),
+      findByName: jest.fn(),
       list: jest.fn(),
       load: jest.fn(),
       save: jest.fn(),
@@ -54,7 +54,7 @@ describe('TemplateRenderer', () => {
       // Mock the render method to return expected output
       mockTemplate.render = jest.fn<() => Promise<string>>().mockResolvedValue('Hello Alice, welcome to Wonderland!');
       
-      mockTemplateManager.find.mockResolvedValue(mockTemplate);
+      mockTemplateManager.findByName.mockResolvedValue(mockTemplate);
       
       const result = await renderer.render('greeting', {
         name: 'Alice',
@@ -79,7 +79,7 @@ describe('TemplateRenderer', () => {
         metadataService
       );
       
-      mockTemplateManager.find.mockResolvedValue(mockTemplate);
+      mockTemplateManager.findByName.mockResolvedValue(mockTemplate);
       
       const result = await renderer.render('test');
       
@@ -126,7 +126,7 @@ Everything is working well
 - Item 3: Third achievement`;
       
       mockTemplate.render = jest.fn<() => Promise<string>>().mockResolvedValue(expectedOutput);
-      mockTemplateManager.find.mockResolvedValue(mockTemplate);
+      mockTemplateManager.findByName.mockResolvedValue(mockTemplate);
       
       const result = await renderer.render('report', {
         title: 'Monthly Report',
@@ -153,7 +153,7 @@ Everything is working well
         render: jest.fn() // Has render method but not a Template instance
       };
       
-      mockTemplateManager.find.mockResolvedValue(notATemplate as any);
+      mockTemplateManager.findByName.mockResolvedValue(notATemplate as any);
       
       const result = await renderer.render('fake');
       
@@ -174,7 +174,7 @@ Everything is working well
       // Note: Must set to non-function to override prototype method
       (brokenTemplate as any).render = undefined;
       
-      mockTemplateManager.find.mockResolvedValue(brokenTemplate);
+      mockTemplateManager.findByName.mockResolvedValue(brokenTemplate);
       
       const result = await renderer.render('broken');
       
@@ -194,7 +194,7 @@ Everything is working well
       // Mock render to return non-string
       mockTemplate.render = jest.fn<() => Promise<any>>().mockResolvedValue(123);
       
-      mockTemplateManager.find.mockResolvedValue(mockTemplate);
+      mockTemplateManager.findByName.mockResolvedValue(mockTemplate);
       
       const result = await renderer.render('bad-return');
       
@@ -208,7 +208,7 @@ Everything is working well
     // FIX: Issue #275 - TemplateRenderer now throws ElementNotFoundError for missing templates
     it('should handle template not found', async () => {
       // PROOF: Missing templates throw ElementNotFoundError
-      mockTemplateManager.find.mockResolvedValue(undefined);
+      mockTemplateManager.findByName.mockResolvedValue(undefined);
 
       // VERIFICATION: ElementNotFoundError is thrown for missing templates
       await expect(renderer.render('nonexistent')).rejects.toThrow(ElementNotFoundError);
@@ -224,7 +224,7 @@ Everything is working well
       
       mockTemplate.render = jest.fn<() => Promise<string>>().mockRejectedValue(new Error('Render failed'));
       
-      mockTemplateManager.find.mockResolvedValue(mockTemplate);
+      mockTemplateManager.findByName.mockResolvedValue(mockTemplate);
       
       const result = await renderer.render('error-template');
       
@@ -233,9 +233,9 @@ Everything is working well
       expect(result.error).toContain('Failed to render template: Render failed');
     });
     
-    it('should handle find() exceptions', async () => {
+    it('should handle findByName() exceptions', async () => {
       // PROOF: Manager exceptions are handled
-      mockTemplateManager.find.mockRejectedValue(new Error('Database error'));
+      mockTemplateManager.findByName.mockRejectedValue(new Error('Database error'));
       
       const result = await renderer.render('any');
       
@@ -264,7 +264,7 @@ Everything is working well
       // Mock the render method to return expected result
       template2.render = jest.fn<() => Promise<string>>().mockResolvedValue('Goodbye Bob');
       
-      mockTemplateManager.find
+      mockTemplateManager.findByName
         .mockResolvedValueOnce(template1)
         .mockResolvedValueOnce(template2);
       
@@ -296,7 +296,7 @@ Everything is working well
       );
       
       const renderSpy = jest.spyOn(mockTemplate, 'render');
-      mockTemplateManager.find.mockResolvedValue(mockTemplate);
+      mockTemplateManager.findByName.mockResolvedValue(mockTemplate);
       
       const result = await renderer.validate('valid');
       
@@ -308,7 +308,7 @@ Everything is working well
     
     it('should detect invalid templates during validation', async () => {
       // PROOF: Validation detects problems
-      mockTemplateManager.find.mockResolvedValue(undefined);
+      mockTemplateManager.findByName.mockResolvedValue(undefined);
       
       const result = await renderer.validate('missing');
       
@@ -319,7 +319,7 @@ Everything is working well
     
     it('should detect non-Template instances during validation', async () => {
       const notATemplate = { metadata: { name: 'fake' } };
-      mockTemplateManager.find.mockResolvedValue(notATemplate as any);
+      mockTemplateManager.findByName.mockResolvedValue(notATemplate as any);
 
       const result = await renderer.validate('fake');
 
@@ -353,7 +353,7 @@ Everything is working well
 
     it('should render the <template> section with variable substitution by default', async () => {
       const mockTemplate = makeSectionTemplate('section-tmpl');
-      mockTemplateManager.find.mockResolvedValue(mockTemplate);
+      mockTemplateManager.findByName.mockResolvedValue(mockTemplate);
 
       const result = await renderer.render('section-tmpl', { name: 'Alice' });
 
@@ -363,7 +363,7 @@ Everything is working well
 
     it('should return raw <style> section without variable substitution', async () => {
       const mockTemplate = makeSectionTemplate('section-tmpl');
-      mockTemplateManager.find.mockResolvedValue(mockTemplate);
+      mockTemplateManager.findByName.mockResolvedValue(mockTemplate);
 
       const result = await renderer.render('section-tmpl', {}, 'style');
 
@@ -373,7 +373,7 @@ Everything is working well
 
     it('should return raw <script> section without variable substitution', async () => {
       const mockTemplate = makeSectionTemplate('section-tmpl');
-      mockTemplateManager.find.mockResolvedValue(mockTemplate);
+      mockTemplateManager.findByName.mockResolvedValue(mockTemplate);
 
       const result = await renderer.render('section-tmpl', {}, 'script');
 
@@ -385,7 +385,7 @@ Everything is working well
 
     it('should return all sections when allSections is true', async () => {
       const mockTemplate = makeSectionTemplate('section-tmpl');
-      mockTemplateManager.find.mockResolvedValue(mockTemplate);
+      mockTemplateManager.findByName.mockResolvedValue(mockTemplate);
 
       const result = await renderer.render('section-tmpl', { name: 'Bob' }, undefined, true);
 
@@ -398,7 +398,7 @@ Everything is working well
 
     it('should error when requesting style section from a non-section template', async () => {
       const plain = new Template({ name: 'plain' }, 'Hello {{name}}!', metadataService);
-      mockTemplateManager.find.mockResolvedValue(plain);
+      mockTemplateManager.findByName.mockResolvedValue(plain);
 
       const result = await renderer.render('plain', {}, 'style');
 

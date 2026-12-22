@@ -269,8 +269,11 @@ This is a sample persona with enough instructional content to satisfy validation
 
   describe('reloadPersonas', () => {
     it('should reload personas and return count', async () => {
+      mockPersonaManager.reloadPersonas = jest.fn().mockResolvedValue({
+        content: [{ type: 'text', text: '🔄 Reloaded 2 personas' }], complete: true, failures: [],
+      });
       const result = await handler.reloadPersonas();
-      expect(mockPersonaManager.reload).toHaveBeenCalled();
+      expect(mockPersonaManager.reloadPersonas).toHaveBeenCalled();
       expect(result.content[0].text).toContain('Reloaded 2 personas');
     });
   });

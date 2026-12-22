@@ -18,6 +18,8 @@ import {
 } from './helpers.js';
 import { ElementNotFoundError } from '../../utils/ErrorHandler.js';
 import type { ValidationResult } from '../../services/validation/ValidationRegistry.js';
+import type { InstructionOptions } from '../strategies/InstructionRecovery.js';
+import { inspectEnsemble } from './ensembleLints.js';
 
 export interface ValidateElementArgs {
   name: string;
@@ -27,7 +29,8 @@ export interface ValidateElementArgs {
 
 export async function validateElement(
   context: ElementCrudContext,
-  args: ValidateElementArgs
+  args: ValidateElementArgs,
+  scope?: InstructionOptions
 ) {
   await context.ensureInitialized();
 
@@ -59,18 +62,23 @@ export async function validateElement(
     const validatorResult: ValidationResult = await validator.validateMetadata(element.metadata);
 
     // Also call element's own validation for backwards compatibility
-    const elementValidation = element.validate();
+    const elementValidation = normalizedType === ElementType.TEMPLATE ? element.validate({ strict }) : element.validate();
+    const members = normalizedType === ElementType.ENSEMBLE
+      ? await inspectEnsemble(element.metadata, context, strict, scope?.blockedTypes)
+      : { errors: [], warnings: [] };
 
     // Combine results - validator gives string errors/warnings, element.validate() gives {field, message} objects
     const validationResult = {
-      valid: validatorResult.isValid && elementValidation.valid,
+      valid: validatorResult.isValid && elementValidation.valid && members.errors.length === 0,
       errors: [
         ...validatorResult.errors.map((e: string) => ({ field: 'general', message: e })),
-        ...(elementValidation.errors ?? [])
+        ...(elementValidation.errors ?? []),
+        ...members.errors.map(message => ({ field: 'elements', message }))
       ],
       warnings: [
         ...validatorResult.warnings.map((w: string) => ({ field: 'general', message: w })),
-        ...(elementValidation.warnings ?? [])
+        ...(elementValidation.warnings ?? []),
+        ...members.warnings.map(message => ({ field: 'elements', message }))
       ],
       suggestions: [
         ...(validatorResult.suggestions ?? []),
@@ -78,7 +86,10 @@ export async function validateElement(
       ]
     };
 
-    const report = buildReport(normalizedType, name, validationResult, strict);
+    let report = buildReport(normalizedType, name, validationResult, strict);
+    if (normalizedType === ElementType.TEMPLATE && element.instructions?.trim()) {
+      report += `\n\n**Instructions**:\n${element.instructions}`;
+    }
 
     // FIX: DMCP-SEC-006 - Add security audit logging for validation
     SecurityMonitor.logSecurityEvent({

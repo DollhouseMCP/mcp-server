@@ -14,13 +14,14 @@
 import DOMPurify from 'dompurify';
 import { JSDOM } from 'jsdom';
 import { BaseElement, normalizeVersion } from '../BaseElement.js';
-import { IElement, IElementMetadata, ElementValidationResult } from '../../types/elements/index.js';
+import { IElement, IElementMetadata, ElementValidationResult, ValidationError, ValidationWarning } from '../../types/elements/index.js';
 import { ElementType } from '../../portfolio/types.js';
 import { logger } from '../../utils/logger.js';
 import { ErrorHandler, ErrorCategory } from '../../utils/ErrorHandler.js';
 import { ValidationErrorCodes } from '../../utils/errorCodes.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
 import { sanitizeProseContent } from '../../security/proseContent.js';
+import { inspectTemplate } from './templateLints.js';
 import { safeSetProperty } from '../../utils/securityUtils.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
@@ -931,7 +932,7 @@ export class Template extends BaseElement implements IElement {
   /**
    * Template-specific validation
    */
-  public override validate(): ElementValidationResult {
+  public override validate(review?: { strict: boolean }): ElementValidationResult {
     const result = super.validate();
 
     // Capture arrays as locals so TypeScript knows they're always defined
@@ -948,15 +949,9 @@ export class Template extends BaseElement implements IElement {
       });
     }
 
-    // Check for unmatched tokens.
-    // Issue #705: In section mode, only count tokens within the <template> section —
-    // <style> and <script> sections are raw passthrough where }} is intentional.
-    // getSections() returns the cached result — no repeated regex execution.
-    const { isSectionMode, templateSection } = this.getSections();
-    const tokenCheckContent = isSectionMode ? templateSection : this.content;
-    const openTokens = (tokenCheckContent.match(/\{\{/g) || []).length;
-    const closeTokens = (tokenCheckContent.match(/\}\}/g) || []).length;
-    if (openTokens !== closeTokens) {
+    // Use the renderer's tokens and section boundaries. Style and script sections are raw passthrough.
+    const checks = inspectTemplate(this.compile(), this.metadata);
+    if (checks.unmatched) {
       errors.push({
         field: 'content',
         message: 'Template has unmatched variable tokens',
@@ -1004,43 +999,57 @@ export class Template extends BaseElement implements IElement {
       });
     }
 
-    // Check if all tokens have corresponding variable definitions
-    const compiled = this.compile();
-    const definedVars = new Set(this.metadata.variables?.map(v => v.name) || []);
-    const usedVars = new Set(compiled.tokens.map(t => t.variable));
+    // Keep legacy templates editable. Explicit reviews enforce parity even in standard mode.
+    if (review) {
+      this.reviewPlaceholders(checks, errors, warnings);
+    } else {
+      this.validatePlaceholders(checks, (field, message) => warnings.push({ field, message, severity: 'medium' }));
+    }
 
-    usedVars.forEach(varName => {
-      if (!definedVars.has(varName)) {
-        warnings.push({
-          field: 'variables',
-          message: `Template uses undefined variable '${varName}'`,
-          severity: 'medium'
-        });
-      }
-    });
-    
     // Warnings for best practices
-    // FIX: Remove unnecessary non-null assertion (SonarCloud S4325)
-    if (!this.metadata.tags || this.metadata.tags.length === 0) {
-      result.warnings.push({
+    if (!this.metadata.tags?.length) {
+      warnings.push({
         field: 'tags',
         message: 'Consider adding tags for better searchability',
         severity: 'low'
       });
     }
 
-    if (!this.metadata.examples || this.metadata.examples.length === 0) {
-      result.warnings.push({
-        field: 'examples',
-        message: 'Adding examples improves template usability',
-        severity: 'medium'
-      });
+    if (!checks.hasExample) {
+      const message = 'Provide at least one worked example with sample variables or output.';
+      if (review?.strict) errors.push({ field: 'examples', message, code: 'MISSING_EXAMPLE' });
+      else warnings.push({ field: 'examples', message, severity: 'medium' });
     }
-    
+
     // Update the valid flag based on final errors
-    result.valid = (result.errors?.length || 0) === 0;
+    result.valid = errors.length === 0;
     
     return result;
+  }
+
+  private validatePlaceholders(
+    checks: ReturnType<typeof inspectTemplate>, report: (field: string, message: string, code: string) => void
+  ): void {
+    if (checks.unsupported) {
+      report('content', 'Unsupported template expression. Use {{name}} or {{object.field}}. Handlebars blocks and helpers are not rendered.',
+        'UNSUPPORTED_EXPRESSION');
+    }
+    for (const name of checks.undeclared) {
+      report('variables', `Template uses undefined variable '${name}'`, 'UNDECLARED_VARIABLE');
+    }
+  }
+
+  private reviewPlaceholders(
+    checks: ReturnType<typeof inspectTemplate>, errors: ValidationError[], warnings: ValidationWarning[]
+  ): void {
+    this.validatePlaceholders(checks, (field, message, code) => errors.push({ field, message, code }));
+    for (const name of checks.unused) {
+      errors.push({ field: 'variables', message: `Required variable '${name}' is never referenced`, code: 'UNUSED_REQUIRED' });
+    }
+    for (const name of checks.fragile) {
+      warnings.push({ field: 'variables', severity: 'medium',
+        message: `Multiline variable '${name}' can break a Markdown table cell. Render whole rows or use a single line.` });
+    }
   }
 
   /**
@@ -1173,7 +1182,7 @@ export class Template extends BaseElement implements IElement {
 }
 
 // Internal types for template compilation
-interface CompiledTemplate {
+export interface CompiledTemplate {
   content: string;
   tokens: TemplateToken[];
   variables: TemplateVariable[];

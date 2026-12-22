@@ -270,7 +270,7 @@ describe('Memory manager upgrade obligations', () => {
   it('retains a background-validation candidate across disposal refusal and retries its exact known prewrite failure', () => owned(async (manager, lifecycle, memory) => {
     await memory.addEntry('Ordinary benign text');
     await manager.save(memory);
-    jest.spyOn(manager, 'list').mockResolvedValue([memory]);
+    jest.spyOn(manager, 'listReport').mockResolvedValue({ items: [memory], complete: true, failures: [] });
     const validator = new BackgroundValidator({} as PatternExtractor, manager, { enabled: false }, lifecycle);
     const known = manager as unknown as { saveMemoryKnown: (...args: unknown[]) => Promise<void> };
     const original = known.saveMemoryKnown.bind(manager);
@@ -321,7 +321,7 @@ describe('Memory manager upgrade obligations', () => {
   it('retains a normalized background candidate through directory failure and known drain retry', () => owned(async (manager, lifecycle, memory) => {
     memory.metadata.name = 'Background repaired memory.backup-2025-11-14-22-40-57-303';
     await memory.addEntry('Preserve the validated normalized background entry');
-    jest.spyOn(manager, 'list').mockResolvedValue([memory]);
+    jest.spyOn(manager, 'listReport').mockResolvedValue({ items: [memory], complete: true, failures: [] });
     const validator = new BackgroundValidator({} as PatternExtractor, manager, { enabled: false }, lifecycle);
     const files = (manager as unknown as { fileOperations: FileOperationsService }).fileOperations;
     const create = jest.spyOn(files, 'createDirectory').mockRejectedValueOnce(new Error('Owned background directory failure'));

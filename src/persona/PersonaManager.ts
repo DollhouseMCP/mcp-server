@@ -31,7 +31,7 @@ import { logger } from '../utils/logger.js';
 import { isDefaultPersona } from '../constants/defaultPersonas.js';
 import type { PersonaImporter, ImportResult } from './export-import/PersonaImporter.js';
 import { BaseElementManager, type ElementManagerDeps, type MemberActivationFence, type ActivationPublication } from '../elements/base/BaseElementManager.js';
-import { requireCompleteCollection } from '../elements/base/CollectionReport.js';
+import { collectionReportEvidence, collectionReportNotice, requireCompleteCollection } from '../elements/base/CollectionReport.js';
 import { VALIDATION_CONSTANTS } from '../elements/base/ElementValidation.js';
 import type { TriggerValidationService } from '../services/validation/TriggerValidationService.js';
 import type { ValidationService } from '../services/validation/ValidationService.js';
@@ -236,6 +236,10 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
    * Reload personas using BaseElementManager caches
    */
   async reload(): Promise<PersonaElement[]> {
+    return requireCompleteCollection(await this.reloadReport());
+  }
+
+  async reloadReport() {
     this.initializePathValidator();
 
     // Clear BaseElementManager caches and reload
@@ -248,7 +252,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       }
       return persona;
     } });
-    return requireCompleteCollection(report);
+    return report;
   }
 
   private deriveFilename(persona: PersonaElement): string {
@@ -386,11 +390,13 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
    * Reload personas and return MCP-formatted response
    */
   async reloadPersonas() {
-    const personas = await this.reload();
+    const report = await this.reloadReport();
+    const summary = `🔄 Reloaded ${report.items.length} personas`;
     return {
+      ...collectionReportEvidence(report),
       content: [{
         type: "text",
-        text: `🔄 Reloaded ${personas.length} personas`
+        text: report.complete ? summary : collectionReportNotice(report)
       }]
     };
   }
@@ -752,7 +758,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       age_rating: metadataOverrides?.age_rating || "all",
       content_flags: metadataOverrides?.content_flags || ["user-created"],
       ai_generated: metadataOverrides?.ai_generated ?? true,
-      generation_method: metadataOverrides?.generation_method || "Claude",
+      generation_method: metadataOverrides?.generation_method ?? 'mcp-aql',
       price: metadataOverrides?.price || "free",
       revenue_split: metadataOverrides?.revenue_split || "80/20",
       license: metadataOverrides?.license || "CC-BY-SA-4.0",
@@ -1440,7 +1446,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       name: source.name ?? 'Untitled Persona',
       description: source.description ?? '',
       age_rating: (source.age_rating as 'all' | '13+' | '18+' | undefined) ?? 'all',
-      generation_method: (source.generation_method as 'human' | 'ChatGPT' | 'Claude' | 'hybrid' | undefined) ?? 'human'
+      generation_method: (source.generation_method as PersonaElementMetadata['generation_method']) ?? 'human'
     };
   }
 

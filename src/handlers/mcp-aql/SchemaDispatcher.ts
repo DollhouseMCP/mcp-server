@@ -554,10 +554,26 @@ function buildNamedWithTypeArgs(
   const resolvedType = result.elementType || result.type || inputElementType;
   mergeEnsembleParams(result, params, resolvedType);
   mergeCommonMetadataParams(result, params);
+  mergeAuthoringParams(result, params, resolvedType);
   mergeTemplateParams(result, params, resolvedType);
   mergeAgentParams(result, params, resolvedType);
   mergeGatekeeperParam(result, params);
   return [filterDispatchOnlyParams(result)];
+}
+
+function mergeAuthoringParams(
+  result: Record<string, unknown>, params: Record<string, unknown>, type: unknown
+): void {
+  const fields = type === ElementType.SKILL || type === 'skill'
+    ? ['complexity', 'proficiency_level']
+    : [];
+  if (type === ElementType.PERSONA || type === 'persona') fields.push('generation_method');
+  for (const field of fields) {
+    const metadata = result.metadata as Record<string, unknown> | undefined;
+    if (params[field] !== undefined && metadata?.[field] === undefined) {
+      result.metadata = { ...metadata, [field]: params[field] };
+    }
+  }
 }
 
 function mergeEnsembleParams(
@@ -1013,6 +1029,22 @@ function applyOperationNormalizer(
   return result.params;
 }
 
+function mapAndValidateParams(
+  params: Record<string, unknown>,
+  schema: OperationDef,
+  operation: string,
+  input?: OperationInput
+): Record<string, unknown> {
+  // Normalizers already validate and return handler-ready parameters.
+  if (schema.normalizer) return params;
+  if (!schema.params) return {};
+
+  const mapped = mapParams(params, schema.params, input, schema.paramStyle);
+  validateRequiredParams(params, schema.params, operation, input);
+  validateParamTypes(params, schema.params, operation);
+  return mapped;
+}
+
 // ============================================================================
 // Main Dispatcher
 // ============================================================================
@@ -1085,22 +1117,7 @@ export class SchemaDispatcher {
       return handleCapabilities(params, operations);
     }
 
-    // Map params according to schema (with input context and param style)
-    // For operations with normalizers, the normalized params ARE the mapped params
-    // (the normalizer already transforms input to handler-ready format)
-    let mappedParams: Record<string, unknown> = {};
-    if (schema.normalizer) {
-      mappedParams = params;
-    } else if (schema.params) {
-      mappedParams = mapParams(params, schema.params, inputContext, schema.paramStyle);
-    }
-
-    // Validate params: required params first, then type validation (Issue #255)
-    // Skip validation for normalized operations (normalizer handles validation)
-    if (schema.params && !schema.normalizer) {
-      validateRequiredParams(params, schema.params, operation, inputContext);
-      validateParamTypes(params, schema.params, operation);
-    }
+    const mappedParams = mapAndValidateParams(params, schema, operation, inputContext);
 
     // Handle special ElementCRUD operations
     if (schema.method === '__export__') {
@@ -1125,7 +1142,8 @@ export class SchemaDispatcher {
     // Build arguments based on argBuilder type (with input context if needed)
     const args = buildArgs(params, schema, mappedParams, inputContext);
 
-    if (schema.method === 'getElementDetails' && mappedParams.expand_members === true) {
+    if ((schema.method === 'getElementDetails' && mappedParams.expand_members === true)
+        || (schema.method === 'validateElement' && registry.blockedInstructionTypes)) {
       args.push({ blockedTypes: registry.blockedInstructionTypes });
     }
 

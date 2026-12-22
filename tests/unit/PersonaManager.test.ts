@@ -705,8 +705,8 @@ const seedPersonaCache = (entries: Array<[string, Persona]>) => {
         unique_id: 'test'
       };
 
-      // reload() returns the collection it read; reloadPersonas reports it without a second read.
-      jest.spyOn(personaManager, 'reload').mockResolvedValue([testPersona] as any);
+      // reloadPersonas reports the same snapshot without a second read.
+      jest.spyOn(personaManager, 'reloadReport').mockResolvedValue({ items: [testPersona] as any, complete: true, failures: [] });
       const list = jest.spyOn(personaManager, 'list');
 
       const result = await personaManager.reloadPersonas();

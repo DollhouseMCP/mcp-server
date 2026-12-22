@@ -106,6 +106,14 @@ describe('SkillManager', () => {
   });
 
   describe('Skill element', () => {
+    it.each(['Review every technical specification. '.repeat(120), 'Gate 1: compile. Gate 2: test.'])(
+      'advises reviewing beginner defaults on long or multi-gate skills', instructions => {
+        const skill = new Skill({ name: 'Technical' }, instructions, metadataService);
+        expect(skill.validate().warnings).toContainEqual(expect.objectContaining({ field: 'complexity' }));
+        skill.metadata.proficiency_level = 65;
+        expect(skill.validate().warnings).not.toContainEqual(expect.objectContaining({ field: 'complexity' }));
+      });
+
     it('should preserve substantive descriptions up to the 2.1 YAML/frontmatter limit', () => {
       const longDescription = 'Detailed skill capability guidance '.repeat(25).trim();
 

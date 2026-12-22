@@ -1,4 +1,25 @@
-import type { ResourceLimits } from './types.js';
+import type { EnsembleElement, ResourceLimits } from './types.js';
+
+/** Visit dependencies first, preserving declaration order for independent members. */
+export function sequentialActivationOrder(members: readonly EnsembleElement[]): EnsembleElement[] {
+  const byName = new Map(members.map(member => [member.element_name, member]));
+  const visited = new Set<string>();
+  const order: EnsembleElement[] = [];
+
+  const visit = (member: EnsembleElement) => {
+    // Validation reports cycles and missing dependencies. Skip those edges as activation does.
+    if (visited.has(member.element_name)) return;
+    visited.add(member.element_name);
+    for (const name of member.dependencies ?? []) {
+      const dependency = byName.get(name);
+      if (dependency) visit(dependency);
+    }
+    order.push(member);
+  };
+
+  for (const member of members) visit(member);
+  return order;
+}
 
 /** Positive integer overrides are clamped to the configured bounds by getEffectiveLimits. */
 export function isConditionLength(value: unknown): value is number {
