@@ -8,7 +8,7 @@ import { decideGatewayApproval, GATEWAY_PREFIX, mergedApprovals } from './Gatewa
 import type { GatewayLinks } from './SupervisionGatewayClient.js';
 
 const decision = z.strictObject({
-  session_id: gatewayId, decision: z.enum(['approve', 'deny']), reason: z.string().optional(),
+  session_id: gatewayId, decision: z.enum(['approve', 'deny']), reason: z.string().trim().normalize('NFC').optional(),
 });
 const invalid = { status: 400, body: { code: 'invalid_request' } };
 const unlinked = { status: 200, body: { linked: false } };
@@ -52,7 +52,7 @@ export function gatewayRoutes(links: GatewayLinks, localPending: (userId: string
         if (!id.success || !body.success) return invalid;
         return decideGatewayApproval(links.get(userId), {
           userId, sessionId: body.data.session_id, approvalId: GATEWAY_PREFIX + id.data,
-          action: body.data.decision, reason: body.data.reason, source: 'dollhouse_console',
+          action: body.data.decision, reason: body.data.reason || undefined, source: 'dollhouse_console',
         });
       }),
       privacyProjector: projectSessionApproval,

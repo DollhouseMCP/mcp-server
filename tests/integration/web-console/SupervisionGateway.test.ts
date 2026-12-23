@@ -144,6 +144,7 @@ describe('AI Supervision Gateway through the secured console', () => {
     { action: 'approve', reason: undefined, expected: 'Approved via Dollhouse Console' },
     { action: 'deny', reason: '   ', expected: 'Denied via Dollhouse Console' },
     { action: 'deny', reason: '  Manual review  ', expected: 'Manual review' },
+    { action: 'approve', reason: '  Ve\u0301rifie\u0301  ', expected: 'Vérifié' },
     { action: 'approve', reason: '  ' + 'x'.repeat(513), expected: 'x'.repeat(512) },
     { action: 'approve', reason: 'x'.repeat(511) + '😀', expected: 'x'.repeat(511) },
   ])('sends a bounded Web Console and Session Detail reason for $action (#$#)', async ({ action, reason, expected }) => {
