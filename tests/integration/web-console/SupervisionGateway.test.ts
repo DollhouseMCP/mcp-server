@@ -7,7 +7,7 @@ import {
   InMemoryAdminAuditWriter, InMemoryConsoleAuthPolicyStore, InMemoryConsoleIdentityResolver,
   InMemoryConsoleSessionStore, InMemoryIdempotencyStore, InMemoryRuntimeSessionControlStore, InMemorySessionApprovalStore,
 } from '../../../src/web-console/index.js';
-import { gatewayFixture, graceStatus, status, unconfiguredStatus } from '../../helpers/web-console/gatewayFixture.js';
+import { gatewayFixture, graceStatus, observeStatus, status, unconfiguredStatus } from '../../helpers/web-console/gatewayFixture.js';
 
 const userId = randomUUID();
 const otherId = randomUUID();
@@ -129,6 +129,12 @@ describe('AI Supervision Gateway through the secured console', () => {
     await read('/status').expect('Cache-Control', 'no-store').expect(502, { code: 'gateway_unavailable' });
     const local = await read('/approvals').expect(200);
     expect(local.body).toMatchObject({ gateway_unavailable: true, approvals: [{ source: 'mcp_aql' }] });
+  });
+
+  it.each([observeStatus, { ...observeStatus, mode: 'off' }])('preserves null I/O readiness in $mode mode', async snapshot => {
+    fixture.options.status = snapshot;
+    const response = await read('/status').expect(200);
+    expect(response.body).toMatchObject({ linked: true, mode: snapshot.mode, io: { ready: null } });
   });
 
   it('projects grace dates in ISO format and preserves unavailable snapshots', async () => {

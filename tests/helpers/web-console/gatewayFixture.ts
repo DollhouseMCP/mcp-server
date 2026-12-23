@@ -20,6 +20,7 @@ export const status = {
     over_limit_policy: 'human_confirm_fallback', alerts: [80],
   },
 };
+export const observeStatus = { ...status, mode: 'observe', io: { ready: null } };
 export const graceStatus = {
   ...status, entitlement: { ...status.entitlement, module_gateway: 'grace_read_only',
     grace_started_at: 1800500000, grace_expires_at: 1803092000 },
@@ -68,7 +69,7 @@ export async function gatewayFixture(userId: string, signing = true) {
   const calls: express.Request[] = [];
   const confirmation = pendingConfirmation();
   const options = { conflict: false, unavailable: false, handoff: '/console#handoff=single-use&tenant=' + tenant,
-    status: status as typeof status | typeof graceStatus | typeof unconfiguredStatus };
+    status: status as typeof status | typeof observeStatus | typeof graceStatus | typeof unconfiguredStatus };
   app.use(express.text({ type: 'application/json' }));
   app.use((req, res, next) => {
     calls.push(req);

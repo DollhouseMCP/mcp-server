@@ -42,7 +42,7 @@ const metering = z.discriminatedUnion('available', [
   }),
 ]);
 export const statusSchema = z.object({
-  status: label, ready: z.boolean(), front: label, io: z.object({ ready: z.boolean() }), mode,
+  status: label, ready: z.boolean(), front: label, io: z.object({ ready: z.boolean().nullable() }), mode,
   policy: z.object({
     sha256: label.nullable(), failure_policy: label.nullish(), confirm_timeout_seconds: z.number().nullish(),
     allow_sources: z.array(label).optional(),
