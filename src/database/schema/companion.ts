@@ -16,6 +16,7 @@ export const companionPushDevices = pgTable('companion_push_devices', {
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
   deviceSigningKeyId: text('device_signing_key_id'),
   deviceSigningPublicKey: jsonb('device_signing_public_key'),
+  pushEncryptionKey: jsonb('push_encryption_key'),
 }, t => [
   unique().on(t.userId, t.bundleId, t.deviceTokenHash),
   check('companion_push_devices_device_token_hash_check', sql`${t.deviceTokenHash} ~ '^[a-f0-9]{64}$'`),

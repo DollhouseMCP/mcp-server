@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Companion
+
+- Register per-device push keys and deliver end-to-end encrypted integration alerts through APNs and the mobile feed. Existing plaintext producers can keep their current format. Apply migration 0079 before upgrading. (#3589)
+
 ### Web console
 
 - Prevent cached responses from leaving Profile & settings empty. If profile or appearance settings fail to load, retry that section without reopening the dialog. (#3572)

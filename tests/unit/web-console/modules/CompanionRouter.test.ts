@@ -4,6 +4,7 @@ import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import type { GatewayLinks } from '../../../../src/web-console/modules/supervision/SupervisionGatewayClient.js';
 import { gatewayFixture } from '../../../helpers/web-console/gatewayFixture.js';
+import { pushKey } from '../../../helpers/web-console/companionPush.js';
 import { instrumentAuthProvider } from '../../../../src/auth/instrumentAuthProvider.js';
 import { PerformanceMonitor } from '../../../../src/utils/PerformanceMonitor.js';
 import { env, envSchema } from '../../../../src/config/env.js';
@@ -209,6 +210,27 @@ describe('Native Companion API', () => {
       .send({ ...registration, ...invalid }).expect(400);
     expect(res.body).toEqual({ code: 'invalid_device' });
     expect(devices.register).not.toHaveBeenCalled();
+  });
+
+  it('accepts a strict public push key independently of the signing credential', async () => {
+    const { app, devices, userId } = fixture();
+    const key = pushKey('key-1.v2_mobile');
+    const send = (push_encryption_key: unknown) => request(app).post(devicesPath).set(mobile)
+      .send({ ...registration, push_encryption_key });
+    for (const patch of [{ alg: 'other' }, { key_id: '' }, { key_id: 'a/b' }, { key_id: 'k'.repeat(65) },
+      { public_key: 'A'.repeat(43) }, { public_key: 'x'.repeat(42) }, { public_key: 'x'.repeat(43) },
+      { public_key: key.public_key + '=' }, { public_key: undefined }, { secret: 'private' }]) {
+      await send({ ...key, ...patch }).expect(400, { code: 'invalid_device' });
+    }
+    await send(null).expect(400);
+    expect(devices.register).not.toHaveBeenCalled();
+    await send(key).expect(200);
+    expect(devices.register).toHaveBeenCalledWith(userId, expect.objectContaining({ push_encryption_key: key }));
+  });
+
+  it('returns a non-cacheable unavailable response when ingest is disabled', async () => {
+    await request(fixture().app).get('/api/v1/companion/events/push-keys')
+      .expect('Cache-Control', 'no-store').expect(503, { code: 'companion_unavailable' });
   });
 
   it('accepts only complete P-256 public signing credentials and rejects private key material', async () => {

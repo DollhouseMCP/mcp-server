@@ -4,7 +4,7 @@ The mobile app registers devices, reviews Gatekeeper requests, manages integrati
 
 ## Server setup
 
-Enable the hosted Companion API with `DOLLHOUSE_COMPANION_API_ENABLED=true`. Device operations use the application PostgreSQL connection and migration 0074. Apply migrations through 0075 for approval decisions. Configure both application and system database roles for the hosted API. Configure `DOLLHOUSE_DB_SECRET_KEK` and `DOLLHOUSE_DB_SECRET_KEK_ID` before registration. Registration fails closed if the server cannot encrypt device credentials. Keep the previous wrapping key in `DOLLHOUSE_DB_SECRET_KEKS_RETIRED` until affected devices have registered again.
+Enable the hosted Companion API with `DOLLHOUSE_COMPANION_API_ENABLED=true`. Apply PostgreSQL migrations through 0079 before upgrading the server. Existing registrations start without a push encryption key. Configure both application and system database roles for the hosted API. Configure `DOLLHOUSE_DB_SECRET_KEK` and `DOLLHOUSE_DB_SECRET_KEK_ID` before registration. Registration fails closed if the server cannot encrypt device credentials. Keep the previous wrapping key in `DOLLHOUSE_DB_SECRET_KEKS_RETIRED` until affected devices have registered again.
 
 ## Sending alerts
 
@@ -18,7 +18,7 @@ Server code can call `companionPush.dispatch(userId, alert)` on the web console 
 
 Use HTTPS. Plain HTTP is available for development only when both host and client are loopback. Use the native authorization code flow with PKCE, client ID `dollhouse-companion` and scope `companion:mobile`. The default callback is `com.dollhousemcp.companion:/oauth/callback` and can be changed with `DOLLHOUSE_COMPANION_REDIRECT_URI`.
 
-Send the mobile access token in `Authorization: Bearer <access-token>` on every route except event ingest. Console cookies do not grant access. A missing or invalid bearer returns 401. Missing mobile consent or an unavailable account returns 403. Mobile routes share a limit of 60 requests per minute per user. Send uncompressed `application/json` for request bodies and omit unknown fields.
+Send the mobile access token in `Authorization: Bearer <access-token>` on every route except the two producer routes under `/events/`. Console cookies do not grant access. A missing or invalid bearer returns 401. Missing mobile consent or an unavailable account returns 403. Mobile routes share a limit of 60 requests per minute per user. Send uncompressed `application/json` for request bodies and omit unknown fields.
 
 `GET /api/v1/companion/me` returns `user_id`, `scope`, `client_id` and `companion_api_version` (`v1`). Use it to verify the grant before registering a device.
 
@@ -27,6 +27,18 @@ Send the mobile access token in `Authorization: Bearer <access-token>` on every 
 - `POST /api/v1/companion/devices` accepts up to 4 KiB with `apns_token` (64–200 hexadecimal characters), `apns_environment`, `bundle_id` (reverse DNS, up to 255 characters), and optional `device_label` (128 characters) and `app_version` (64 characters). Save the returned `device_id` for sign-out. Registering again refreshes the same record and clears any revocation.
 - `GET /api/v1/companion/devices` returns active device metadata under `devices`.
 - `DELETE /api/v1/companion/devices/:device_id` revokes an active device for the current account. Sign out after this request completes. Unknown, inactive and other accounts’ device IDs all return HTTP 404.
+
+### Push encryption keys
+
+Include the optional `push_encryption_key` object in device registration. It has exactly three fields.
+
+| Field | Value |
+| --- | --- |
+| `alg` | `x25519-hkdf-sha256-aes256gcm-v1` |
+| `key_id` | 1–64 ASCII letters, digits or `._-`. Use a fresh ID for each rotation. |
+| `public_key` | Raw 32-byte X25519 public key as 43 unpadded base64url characters. All-zero keys are rejected. |
+
+Keep the private key on the device, accessible to the app and its notification service extension. This key is independent of the P-256 signing credential. Registering the same account, bundle and APNs token replaces the whole push key when supplied. Omit the field to preserve it. Revocation clears both keys. The mobile device list includes `push_encryption_key` only when enrolled.
 
 ## Signed login challenges
 
@@ -132,7 +144,7 @@ Call `POST /api/v1/companion/events/ingest` with `Authorization: Bearer <ingest-
 - Required fields are `source`, `event_id`, `title` (1–120 characters) and `body` (1–500). Use a stable, account-wide event ID of 1–128 ASCII letters, digits or `._:~-`. Prefix IDs by producer to avoid collisions.
 - The source must match the credential scope. A `generic` credential accepts all four sources.
 - Optional fields are `subtitle` (up to 120 characters), `thread_id` (up to 128), `deep_link_url` and `category` (only `INTEGRATION_ALERT`, the default). Display text and thread IDs are trimmed, NFC-normalized and must be nonempty without control or bidirectional formatting characters. Links require HTTPS, a valid ASCII host, no user information and a port from 1 to 65535 if present.
-- A 200 response contains `accepted: true`, `alert_id` and `deduplicated`. A retry within 15 minutes returns the original ID with `deduplicated: true` and skips dispatch. Acceptance does not guarantee APNs delivery.
+- A 200 response contains `accepted: true`, `alert_id` and `deduplicated`. A retry with the same user, source and event ID within 15 minutes returns the original ID with `deduplicated: true` and skips dispatch. Both formats share this retry window. Acceptance does not guarantee APNs delivery.
 - Invalid events return 400, invalid or expired credentials return 401 and source mismatches return 403. A request over 8 KiB or an encoded notification over 4096 bytes returns 413. Unsupported media types or compression return 415. All producers for one user share 60 requests per minute, separate from mobile traffic. On 429, wait for `Retry-After` seconds before retrying.
 
 ### INTEGRATION_ALERT notification
@@ -157,8 +169,40 @@ The first 64 characters of `event_id` form the APNs collapse ID. The server incl
 }
 ```
 
+## Send an encrypted integration event
+
+1. Call `GET /api/v1/companion/events/push-keys` with the same ingest bearer as event submission. No JSON header is required. Both routes share the 60-per-minute producer limit and return `Cache-Control: no-store`. An unavailable store returns 503.
+2. Read `push_keys`, an array of `{ device_id, key_id, alg, public_key }` for the credential owner's active, enrolled devices. An empty array means there are no eligible keys. Keep display text, thread identifiers and links inside the encrypted content. Use an opaque event ID.
+3. Encrypt separately for each intended device. POST to the existing ingest endpoint with only `source`, `event_id`, optional `category` (defaults to `INTEGRATION_ALERT`) and `encrypted_payloads`. The source and event ID rules above still apply. Use one request per event with 1–20 distinct device UUIDs. Each array entry has exactly the fields below.
+
+| Field | Value |
+| --- | --- |
+| `device_id`, `key_id`, `alg` | The matching discovery values |
+| `epk` | Nonzero raw 32-byte ephemeral X25519 public key (43 characters) |
+| `nonce` | 12-byte AES-GCM nonce (16 characters) |
+| `ct` | Ciphertext followed by the 16-byte authentication tag (22–2800 characters total) |
+
+Encode all binary fields as canonical unpadded base64url. The producer and device must agree on key derivation parameters, authenticated data and the inner message format. The server forwards opaque bytes and can still see routing metadata, timing and sizes.
+
+Encrypted requests have a 64 KiB limit (413). Mixed plaintext fields, malformed envelopes, duplicate recipients or any notification exceeding the [4096-byte APNs limit](https://developer.apple.com/library/archive/documentation/NetworkingInternet/Conceptual/RemoteNotificationsPG/CreatingtheNotificationPayload.html) return 400. The server ignores unknown, foreign, revoked and stale recipients. If none match, it returns 400 `invalid_event` without recording the event. Refresh keys and retry. A successful submission retains only matched envelopes. There is no automatic plaintext fallback.
+
+### Encrypted notification
+
+APNs receives `alert_id`, `source`, `created_at` and a single `dollhouse_e2ee` object with `v: 1`, `alg`, `key_id`, `epk`, `nonce` and `ct`. The collapse ID is the alert UUID. The `aps` dictionary provides a fallback while the [notification service extension](https://developer.apple.com/library/archive/documentation/NetworkingInternet/Conceptual/RemoteNotificationsPG/ModifyingNotifications.html) decrypts locally.
+
+```json
+{
+  "alert": { "title": "Dollhouse", "body": "New encrypted alert" },
+  "mutable-content": 1,
+  "sound": "default",
+  "category": "INTEGRATION_ALERT"
+}
+```
+
 ## Recent alerts
 
-`GET /api/v1/companion/alerts` returns the mobile user's newest integration alerts first under `alerts`. Each entry has `alert_id`, `source`, `title`, `created_at` and any supplied `subtitle`, `thread_id` and `deep_link_url`. Bodies are omitted by default. Set `DOLLHOUSE_COMPANION_ALERT_STORE_BODY=true` to include `body` in the feed. This setting does not affect APNs display text.
+`GET /api/v1/companion/alerts` returns the mobile user's newest integration alerts first under `alerts`. Each plaintext entry has `alert_id`, `source`, `title`, `created_at` and any supplied `subtitle`, `thread_id` and `deep_link_url`. Bodies are omitted by default. Set `DOLLHOUSE_COMPANION_ALERT_STORE_BODY=true` to include `body` in the feed. This setting does not affect APNs display text.
+
+Encrypted entries contain only `alert_id`, `source`, `created_at`, `encrypted: true` and `encrypted_payloads`, regardless of the body setting. Select the entry for the local device and key, authenticate and decrypt it locally, and validate any resulting link before opening it.
 
 History holds up to 100 alerts per user for 24 hours. History and retry IDs live in memory on one server process, with space for 512 recently updated users. Restart, eviction or routing to another replica can lose history and retry protection. Route related requests to the same process when possible.

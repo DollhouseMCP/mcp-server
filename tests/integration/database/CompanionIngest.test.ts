@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { eq, sql } from 'drizzle-orm';
 import express from 'express';
 import request from 'supertest';
@@ -9,6 +9,8 @@ import { companionIngestTokens as tokens } from '../../../src/database/schema/co
 import { users } from '../../../src/database/schema/users.js';
 import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
 import type { ApnsPushDispatcher } from '../../../src/web-console/modules/companion/ApnsPushDispatcher.js';
+import { CompanionDeviceStore } from '../../../src/web-console/modules/companion/CompanionDeviceStore.js';
+import { envelope, pushKey } from '../../helpers/web-console/companionPush.js';
 import { CompanionIngestTokenStore } from '../../../src/web-console/modules/companion/CompanionIngestTokenStore.js';
 import { createCompanionRouter } from '../../../src/web-console/modules/companion/CompanionRouter.js';
 import { RecentAlerts } from '../../../src/web-console/modules/companion/RecentAlerts.js';
@@ -24,6 +26,7 @@ describePg('Companion producer credentials under PostgreSQL RLS', () => {
   const mobile = { Authorization: 'Bearer owner' };
   const foreign = { Authorization: 'Bearer other' };
   const dispatch = jest.fn<ApnsPushDispatcher['dispatch']>(async () => 1);
+  const dispatchEncrypted = jest.fn<ApnsPushDispatcher['dispatchEncrypted']>(async () => 1);
   const post = (token: string) => request(app).post('/api/v1/companion/events/ingest')
     .auth(token, { type: 'bearer' }).send({ source: 'agent', event_id: 'task', title: 'Task', body: 'private content' });
   const mint = () => request(app).post(path).set(mobile).send({ label: ' Cafe\u0301 ', source_scope: 'agent' }).expect(201);
@@ -32,7 +35,8 @@ describePg('Companion producer credentials under PostgreSQL RLS', () => {
   beforeAll(async () => {
     other = await ensureTestUserB();
     app.use('/api/v1/companion', createCompanionRouter({
-      ingest: { alerts, tokens: new CompanionIngestTokenStore(getTestDb(), getTestAdminDb()), push: { dispatch } },
+      devices: new CompanionDeviceStore(getTestDb()),
+      ingest: { alerts, tokens: new CompanionIngestTokenStore(getTestDb(), getTestAdminDb()), push: { dispatch, dispatchEncrypted } },
       windows: new InMemoryRateLimitStore(),
       auth: {
         name: 'fixture', isCredentialActive: async () => true,
@@ -55,6 +59,60 @@ describePg('Companion producer credentials under PostgreSQL RLS', () => {
     await getTestAdminDb().delete(users).where(eq(users.id, owner));
   });
   afterAll(closeTestDb);
+
+  it('discovers only current owner keys and filters foreign, legacy, rotated and revoked recipients', async () => {
+    const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent').mockImplementation(() => {});
+    const client = request(app);
+    const api = '/api/v1/companion';
+    const devices = api + '/devices';
+    const { token } = (await mint()).body;
+    const lookup = () => client.get(api + '/events/push-keys').auth(token, { type: 'bearer' }).expect('Cache-Control', 'no-store');
+    const send = (encrypted_payloads: ReturnType<typeof envelope>[]) => client.post(api + '/events/ingest')
+      .auth(token, { type: 'bearer' }).send({ event_id: 'one', source: 'agent', encrypted_payloads });
+    const registration = { bundle_id: 'org.example.app', apns_environment: 'sandbox', apns_token: randomBytes(32).toString('hex') };
+    const key = pushKey();
+    const current = pushKey();
+    const register = (push_encryption_key?: typeof key) => client.post(devices).set(mobile)
+      .send({ ...registration, push_encryption_key }).expect(200);
+    const { device_id } = (await register(key)).body;
+    const guest = await client.post(devices).set(foreign).send({ ...registration, push_encryption_key: key }).expect(200);
+    const guestId = guest.body.device_id;
+    try {
+      const legacy = await client.post(devices).set(mobile)
+        .send({ ...registration, apns_token: randomBytes(32).toString('hex') }).expect(200);
+      await register();
+      await lookup().expect(200, { push_keys: [{ device_id, ...key }] });
+      expect((await register(current)).body.device_id).toBe(device_id);
+      await lookup().expect(200, { push_keys: [{ device_id, ...current }] });
+      const listed = await client.get(devices).set(mobile).expect(200);
+      expect(listed.body.devices).toContainEqual(expect.objectContaining({ device_id, push_encryption_key: current }));
+      const excluded = [envelope(guestId, key), envelope(legacy.body.device_id, key), envelope(randomUUID(), key)];
+      await send([...excluded, envelope(device_id, key)]).expect(400, { code: 'invalid_event' });
+      expect(dispatchEncrypted).not.toHaveBeenCalled();
+      const item = envelope(device_id, current);
+      const result = await send([...excluded, item]).expect(200);
+      const alert = { alert_id: result.body.alert_id, created_at: expect.any(String), source: 'agent' as const,
+        encrypted: true as const, encrypted_payloads: [item] };
+      expect(dispatchEncrypted).toHaveBeenCalledWith(owner, alert);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect((await client.get(api + '/alerts').set(mobile).expect(200)).body).toEqual({ alerts: [alert] });
+      await client.get(api + '/alerts').set(foreign).expect(200, { alerts: [] });
+      await client.delete(devices + '/' + device_id).set(mobile).expect(200);
+      await lookup().expect(200, { push_keys: [] });
+      await register();
+      await lookup().expect(200, { push_keys: [] });
+      await send([item]).expect(200, { accepted: true, deduplicated: true, alert_id: result.body.alert_id });
+      expect(dispatchEncrypted).toHaveBeenCalledTimes(1);
+      for (const secret of [item.epk, item.nonce, item.ct, current.public_key, registration.apns_token, token]) {
+        expect(JSON.stringify(audit.mock.calls)).not.toContain(secret);
+      }
+      for (const details of ['Companion push key enrolled', 'Companion push key rotated']) {
+        expect(audit).toHaveBeenCalledWith(expect.objectContaining({ details, metadata: { user_id: owner, device_id } }));
+      }
+    } finally {
+      await client.delete(devices + '/' + guestId).set(foreign).expect(200);
+    }
+  });
 
   it('keeps active, expired and revoked console history private to its owner', async () => {
     const store = new CompanionIngestTokenStore(getTestDb(), getTestAdminDb());

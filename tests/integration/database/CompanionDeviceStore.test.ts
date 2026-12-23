@@ -16,6 +16,7 @@ import { AuthChallenges } from '../../../src/web-console/modules/companion/AuthC
 import { CompanionAuthChallengeStore, CompanionChallengeRetentionStore } from '../../../src/web-console/modules/companion/CompanionAuthChallengeStore.js';
 import { signingPublicKey } from '../../../src/web-console/modules/companion/authChallengeCrypto.js';
 import { CompanionDeviceStore } from '../../../src/web-console/modules/companion/CompanionDeviceStore.js';
+import { pushKey } from '../../helpers/web-console/companionPush.js';
 import { createCompanionRouter } from '../../../src/web-console/modules/companion/CompanionRouter.js';
 import { closeTestDb, ensureTestUser, ensureTestUserB, getTestAdminDb, getTestDb } from './test-db-helpers.js';
 
@@ -110,6 +111,26 @@ describePg('Companion device registrations under PostgreSQL RLS', () => {
     expect(audit).toHaveBeenCalledWith(expect.objectContaining({ details: 'Companion device registered' }));
     expect(audit).toHaveBeenCalledWith(expect.objectContaining({ details: 'Companion device revoked' }));
     expect(JSON.stringify(audit.mock.calls)).not.toContain(token);
+  });
+
+  it('restricts encrypted delivery targets by owner, environment and device and clears keys on APNs revocation', async () => {
+    const key = pushKey();
+    const { device_id } = await store.register(owner, { ...input, push_encryption_key: key });
+    const guest = await store.register(other, { ...input, push_encryption_key: key });
+    await store.register(owner, { ...input, bundle_id: 'org.example.other', push_encryption_key: key });
+    const ids = [guest.device_id, device_id];
+    expect(await store.deliveryTargets(owner, 'production', false, ids)).toEqual([]);
+    const targets = () => store.deliveryTargets(owner, 'sandbox', false, ids);
+    const before = await targets();
+    expect(before).toEqual([expect.objectContaining({ id: device_id, pushKey: key })]);
+    const rotated = pushKey();
+    await store.register(owner, { ...input, push_encryption_key: rotated });
+    expect(await before[0].revoke()).toBe(false);
+    const [active] = await targets();
+    expect(active.pushKey).toEqual(rotated);
+    expect(await active.revoke()).toBe(true);
+    expect(await targets()).toEqual([]);
+    expect((await read()).find(row => row.id === device_id)?.pushEncryptionKey).toBeNull();
   });
 
   it('audits signing key enrollment and rotation once each, without disclosing key material', async () => {

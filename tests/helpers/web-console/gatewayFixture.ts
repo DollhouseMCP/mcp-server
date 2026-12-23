@@ -81,7 +81,7 @@ export async function gatewayFixture(userId: string, signing = true) {
   const path = '/api/v1/console';
   app.get(path + '/status', (_req, res) => res.json({ ...options.status, token, other: 'private' }));
   app.get(path + '/approvals', (_req, res) => res.json({ items: [confirmation] }));
-  app.post(path + '/approvals/:id/decision', (req, res) => {
+  app.post<{ id: string }>(path + '/approvals/:id/decision', (req, res) => {
     if (signing && !validSignature(req, tenant, hmacSecret, req.params.id)) {
       return res.status(403).json({ error: 'invalid_signature' });
     }

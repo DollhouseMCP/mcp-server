@@ -32,4 +32,4 @@ export interface GitHubPortfolioConfig {
 }
 
 // Re-export for convenience
-export { PortfolioConfig as PortfolioConfiguration };
+export type { PortfolioConfig as PortfolioConfiguration };
