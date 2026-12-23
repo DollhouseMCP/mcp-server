@@ -340,6 +340,7 @@ describe('ApprovalModule', () => {
       tool_input_hash: 'kid:hash',
       token: 'secret',
     })).toEqual({
+      source: 'mcp_aql',
       approval_id: APPROVAL_ID,
       session_id: SESSION_ID,
       status: 'pending',

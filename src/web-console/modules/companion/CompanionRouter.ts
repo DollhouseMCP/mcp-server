@@ -1,5 +1,8 @@
 import { json, Router, type ErrorRequestHandler } from 'express';
 import { z } from 'zod';
+import { decideGatewayApproval, findGatewayApproval, GATEWAY_PREFIX, mergedApprovals } from '../supervision/GatewayApprovals.js';
+import { gatewaySessionDecision } from '../supervision/GatewayContract.js';
+import type { GatewayLinks } from '../supervision/SupervisionGatewayClient.js';
 import { signingKeyId, signingPublicKey } from './authChallengeCrypto.js';
 import { mobileChallengeRouter } from './AuthChallengeRouter.js';
 import type { AuthChallenges } from './AuthChallenges.js';
@@ -67,31 +70,54 @@ const approveBody = z.strictObject({
   confirmation_method: z.enum(['biometric', 'passcode']).optional(),
 });
 const denyBody = z.strictObject({}).transform((): z.infer<typeof approveBody> => ({}));
+const gatewayApprove = gatewaySessionDecision.extend({ confirmation_method: approveBody.shape.confirmation_method });
+const gatewayDeny = gatewaySessionDecision.omit({ scope: true });
+const localJson = json({ limit: '1kb', inflate: false });
+// Leave room for up to 512 JSON-escaped characters in the gateway reason.
+const gatewayJson = json({ limit: '4kb', inflate: false });
 const keySchema = z.string().regex(/^[a-zA-Z0-9._~-]{1,128}$/u);
 const detailPath = '/sessions/:session_id/approvals/:approval_id';
 
-function approvalRouter(store: ApprovalStore): Router {
+function approvalRouter(store: ApprovalStore, links?: GatewayLinks): Router {
   const router = Router();
   router.get('/approvals', async (req, res) => {
     const query = listQuery.safeParse(req.query);
     if (!query.success) return res.status(400).json({ code: 'invalid_query' });
-    return res.json({ approvals: await store.listPendingAcrossSessions(res.locals.companionUserId, query.data.limit) });
+    const userId = res.locals.companionUserId;
+    const local = await store.listPendingAcrossSessions(userId, query.data.limit);
+    return res.json(await mergedApprovals(local, links?.get(userId), undefined, query.data.limit));
   });
   router.get(detailPath, async (req, res) => {
-    const dto = await store.find({ userId: res.locals.companionUserId,
-      sessionId: req.params.session_id, approvalId: req.params.approval_id });
+    const userId = res.locals.companionUserId;
+    const { session_id: sessionId, approval_id: approvalId } = req.params;
+    const dto = approvalId.startsWith(GATEWAY_PREFIX)
+      ? await findGatewayApproval(links?.get(userId), sessionId, approvalId)
+      : await store.find({ userId, sessionId, approvalId });
     return dto ? res.json(dto) : res.status(404).json({ code: 'approval_not_found' });
   });
   for (const action of ['approve', 'deny'] as const) {
-    router.post(`${detailPath}/${action}`, json({ limit: '1kb', inflate: false }), async (req, res) => {
+    router.post(`${detailPath}/${action}`, (req, res, next) => {
+      const parse = req.params.approval_id.startsWith(GATEWAY_PREFIX) ? gatewayJson : localJson;
+      return parse(req, res, next);
+    }, async (req, res) => {
       const key = keySchema.safeParse(req.get('Idempotency-Key'));
       if (!key.success) return res.status(400).json({ code: 'invalid_idempotency_key' });
       const hasBody = req.get('Transfer-Encoding') || Number(req.get('Content-Length')) > 0;
       if (hasBody && !req.is('application/json')) return res.status(400).json({ code: 'invalid_request' });
+      const userId = res.locals.companionUserId;
+      if (req.params.approval_id.startsWith(GATEWAY_PREFIX)) {
+        const input = (action === 'approve' ? gatewayApprove : gatewayDeny).safeParse(req.body ?? {});
+        if (!input.success) return res.status(400).json({ code: 'invalid_request' });
+        const gateway = await decideGatewayApproval(links?.get(userId), {
+          userId, sessionId: req.params.session_id, approvalId: req.params.approval_id, action, source: 'companion',
+          reason: input.data.reason,
+        });
+        return res.status(gateway.status).json(gateway.body);
+      }
       const body = (action === 'approve' ? approveBody : denyBody).safeParse(req.body ?? {});
       if (!body.success) return res.status(400).json({ code: 'invalid_request' });
       const { scope, confirmation_method: confirmationMethod } = body.data;
-      const result = await store.decide({ userId: res.locals.companionUserId, sessionId: req.params.session_id,
+      const result = await store.decide({ userId, sessionId: req.params.session_id,
         approvalId: req.params.approval_id, key: key.data, decision: action === 'approve' ? 'approved' : 'denied',
         scope, confirmationMethod });
       return res.status(result.status).json(result.body);
@@ -103,6 +129,7 @@ function approvalRouter(store: ApprovalStore): Router {
 export function createCompanionRouter(options: CompanionAuthOptions & {
   devices?: DeviceStore; approvals?: ApprovalStore; ingest?: IngestOptions;
   challenges?: AuthChallenges;
+  gatewayLinks?: GatewayLinks;
 }): Router {
   const router = Router();
   const { ingest } = options;
@@ -117,7 +144,7 @@ export function createCompanionRouter(options: CompanionAuthOptions & {
   } else router.use(['/ingest-tokens', '/alerts'], (_req, res) => rejectRequest(res, 503, 'companion_unavailable'));
   if (options.devices) router.use('/devices', deviceRouter(options.devices));
   else router.use('/devices', (_req, res) => res.status(503).json({ code: 'companion_unavailable' }));
-  if (options.approvals) router.use(approvalRouter(options.approvals));
+  if (options.approvals) router.use(approvalRouter(options.approvals, options.gatewayLinks));
   else router.use(['/approvals', detailPath], (_req, res) => res.status(503).json({ code: 'companion_unavailable' }));
   router.get('/me', (_req, res) => {
     res.json({

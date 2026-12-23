@@ -19,6 +19,7 @@ export interface ApnsAlert {
   category?: 'GATEKEEPER_APPROVAL' | 'INTEGRATION_ALERT' | 'AUTH_MFA_CHALLENGE';
   interruptionLevel?: 'time-sensitive';
   userInfo?: (IntegrationAlert & { url?: string }) | { challenge_id: string; url: string } | {
+    source?: 'supervision_gateway';
     approval_id: string; session_id: string; tool_name: string; risk_level: string; expires_at: string;
   };
   collapseId?: string;
@@ -121,6 +122,10 @@ export class ApnsPushDispatcher {
     private readonly timeoutMs = 10_000,
   ) {
     this.config = configuration(settings);
+  }
+
+  get enabled(): boolean {
+    return !!this.config && !this.closed;
   }
 
   close(): void {

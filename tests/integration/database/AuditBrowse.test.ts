@@ -76,13 +76,17 @@ required('Audit browsing on PostgreSQL', () => {
     const db = getTestAdminDb();
     const userId = await ensureTestUser();
     const session = randomUUID();
+    const correlation = randomUUID();
     await db.execute(sql`INSERT INTO approval_audit_events
-      (id, occurred_at, user_id, account_correlation_id, session_id, tool_name, result, decision_source)
+      (id, occurred_at, user_id, account_correlation_id, correlation_id, session_id, tool_name, result, decision_source)
       SELECT gen_random_uuid(), ${occurredAt.toISOString()}::timestamptz, ${userId}, gen_random_uuid(),
-        ${session}, name, 'denied', 'owner' FROM unnest(ARRAY['Write', 'Read', 'Edit']) names(name)`);
+        ${correlation}, ${session}, name, 'denied', 'owner' FROM unnest(ARRAY['Write', 'Read', 'Edit']) names(name)`);
     const reader = new PostgresApprovalAuditQuery(db);
     const params = { q: session, decision_source: 'owner', result: 'denied', from: occurredAt.toISOString(),
       limit: '1', sortBy: 'tool_name', sortDir: 'asc' };
+    const byId = (id: string) => reader.listApprovalAudit(query('approvals', { session_id: session, correlation_id: id }));
+    expect((await byId(correlation)).items).toHaveLength(3);
+    expect((await byId('external-correlation')).items).toHaveLength(0);
     const first = await reader.listApprovalAudit(query('approvals', params));
     expect(first.items[0].tool_name).toBe('Edit');
     expect(await reader.getApprovalAudit(first.items[0].id)).toEqual(first.items[0]);

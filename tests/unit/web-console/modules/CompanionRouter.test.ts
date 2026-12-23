@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import request from 'supertest';
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import type { GatewayLinks } from '../../../../src/web-console/modules/supervision/SupervisionGatewayClient.js';
+import { gatewayFixture } from '../../../helpers/web-console/gatewayFixture.js';
 import { instrumentAuthProvider } from '../../../../src/auth/instrumentAuthProvider.js';
 import { PerformanceMonitor } from '../../../../src/utils/PerformanceMonitor.js';
 import { env, envSchema } from '../../../../src/config/env.js';
@@ -22,8 +24,8 @@ const registration = {
 };
 const originalFlag = env.DOLLHOUSE_COMPANION_API_ENABLED;
 
-function fixture() {
-  let userId: string = randomUUID();
+function fixture(gatewayLinks?: GatewayLinks, account: string = randomUUID()) {
+  let userId: string = account;
   const claims: AuthClaims = {
     sub: 'mobile', scopes: ['companion:mobile'], credentialBinding: { clientId: 'dollhouse-companion' },
   };
@@ -53,7 +55,7 @@ function fixture() {
     find: jest.fn<PostgresCompanionApprovalStore['find']>(async () => null),
     decide: jest.fn<PostgresCompanionApprovalStore['decide']>(),
   };
-  const companionRouter = createCompanionRouter({ auth: instrumentAuthProvider(auth, new PerformanceMonitor()), identity, windows, devices, approvals });
+  const companionRouter = createCompanionRouter({ auth: instrumentAuthProvider(auth, new PerformanceMonitor()), identity, windows, devices, approvals, gatewayLinks });
   const app = createStreamableHttpApp({ host: '127.0.0.1', allowedHosts: ['127.0.0.1', 'example.test'], companionRouter });
   const call = () => request(app).get(path).set('Authorization', 'Bearer fixture');
   return { app, auth, claims, identity, windows, userId, call, devices, approvals, row, switchUser: (id: string) => { userId = id; } };
@@ -69,6 +71,46 @@ describe('Native Companion API', () => {
   const listPath = '/api/v1/companion/approvals';
   const detail = '/api/v1/companion/sessions/s/approvals/a';
   const mobile = { Authorization: 'Bearer fixture' };
+
+  it('routes scoped mobile decisions only to the linked gateway and preserves conflicts', async () => {
+    const account = randomUUID();
+    const gateway = await gatewayFixture(account);
+    try {
+      const { app, approvals, switchUser } = fixture(gateway.links, account);
+      const client = request(app);
+      const path = '/api/v1/companion/sessions/s/approvals/gateway-hold';
+      const queue = await client.get(listPath).set(mobile).expect(200);
+      expect(queue.body.approvals).toMatchObject([{ source: 'supervision_gateway', approval_id: 'gateway-hold',
+        tool_name: 'Inspect, Publish' }]);
+      await client.get(path).set(mobile).expect(200);
+      const submit = (action: string) => client.post(path + '/' + action).set(mobile).set('Idempotency-Key', randomUUID());
+      await submit('approve').send({ scope: 'session' }).expect(400);
+      await submit('deny').send({}).expect(200);
+      expect(JSON.parse(gateway.calls.at(-1)!.body)).toEqual({
+        decision: 'deny', actor: account, source: 'companion', reason: 'Denied via Companion',
+      });
+      expect(gateway.calls.at(-1)!.headers['x-console-signature']).toMatch(/^[a-f0-9]{64}$/u);
+      await submit('approve').send({ scope: 'once', reason: '  ' }).expect(200);
+      expect(JSON.parse(gateway.calls.at(-1)!.body)).toEqual({
+        decision: 'approve', actor: account, source: 'companion', reason: 'Approved via Companion',
+      });
+      await submit('deny').send({ reason: '  Missing evidence  ' }).expect(200);
+      expect(JSON.parse(gateway.calls.at(-1)!.body)).toEqual({
+        decision: 'deny', actor: account, source: 'companion', reason: 'Missing evidence',
+      });
+      await submit('approve').send({ reason: '確'.repeat(513) }).expect(200);
+      expect(JSON.parse(gateway.calls.at(-1)!.body).reason).toBe('確'.repeat(512));
+      gateway.options.conflict = true;
+      await submit('approve').send({ scope: 'once' }).expect(409, { code: 'confirmation_not_pending' });
+      switchUser(randomUUID());
+      const count = gateway.calls.length;
+      await submit('deny').send({}).expect(404);
+      expect(gateway.calls).toHaveLength(count);
+      expect(approvals.decide).not.toHaveBeenCalled();
+    } finally {
+      gateway.close();
+    }
+  });
 
   it('requires instrumented mobile consent for every approval route', async () => {
     const { app, auth, claims, approvals } = fixture();

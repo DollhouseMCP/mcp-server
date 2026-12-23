@@ -80,6 +80,11 @@ const TAB_MODULES = {
       ['GET', '/admin/operate/sessions'],
     ],
   },
+  gateway: {
+    load: () => import('./supervision-gateway.js'),
+    requiresGateway: true,
+    requiredRoutes: [['GET', '/me/supervision-gateway/status'], ['GET', '/me/supervision-gateway/ledger']],
+  },
   integrations: {
     load: () => import('./integrations.js'),
     requiredRoutes: [['GET', '/me/integrations']],
@@ -164,6 +169,8 @@ function ensureTabModule(name) {
       toast,
       viewSessionLogs,
       viewPortfolioImport,
+      gatewayLinked: consoleMetadata.gatewayLinked,
+      viewCorrelated,
       manifest: consoleMetadata.manifest,
       roleCatalog: consoleMetadata.roleCatalog,
       hasRoute: consoleMetadata.hasRoute,
@@ -199,6 +206,7 @@ export function configureAvailableTabs(metadata) {
 
 export function tabDefinitionAvailable(definition, metadata) {
   if (!definition || !metadata?.hasRoutes(definition.requiredRoutes)) return false;
+  if (definition.requiresGateway && !metadata.gatewayLinked) return false;
   if (!definition.requiredAnyRoutes) return true;
   return definition.requiredAnyRoutes.some(([method, path]) => metadata.hasRoute(method, path));
 }
@@ -250,6 +258,19 @@ async function viewSessionLogs(logSessionId) {
   activateTab('logs');
   await ensureTabModule('logs');
   globalThis.dispatchEvent(new CustomEvent('dh:filter-logs-by-session', { detail: { sessionId: logSessionId } }));
+}
+
+async function viewCorrelated(name, filters) {
+  const tab = document.querySelector(`.console-tab[data-tab="${CSS.escape(name)}"]`);
+  if (!tab || tab.hidden) {
+    toast('Enter admin mode with audit access to inspect Gatekeeper decisions.', 'warn');
+    return;
+  }
+  activateTab(name);
+  await ensureTabModule(name);
+  if (tab.classList.contains('active')) {
+    globalThis.dispatchEvent(new CustomEvent('dh:correlate-' + name, { detail: filters }));
+  }
 }
 
 export async function viewPortfolioImport() {
@@ -413,7 +434,13 @@ async function runAuthGate() {
       showGate('Console capabilities could not be loaded. Confirm the server is ready, then retry.');
       return;
     }
-    connectBootstrap = await loadConnectBootstrap(metadata);
+    const link = '/me/supervision-gateway/link';
+    const [sessions, gatewayLinked] = await Promise.all([
+      loadConnectBootstrap(metadata),
+      metadata.hasRoute('GET', link) && get(link).then(result => result.status === 200 && result.body?.linked === true).catch(() => false),
+    ]);
+    connectBootstrap = sessions;
+    metadata = { ...metadata, gatewayLinked };
     showConsole(principal, metadata);
     if (new URLSearchParams(globalThis.location.search).get('security') === '1') {
       document.getElementById('account-security')?.click();

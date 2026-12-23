@@ -68,6 +68,8 @@ Sign the UTF-8 string formed by joining these six values with LF using ES256. Us
 
 ## Gatekeeper approvals
 
+With the [AI Supervision Gateway](supervision-gateway.md) linked, the same queue includes holds from that account's gateway tenant. Use the returned identifiers unchanged. The `source` field distinguishes `mcp_aql` and `supervision_gateway`. Gateway approvals are single-use and accept only the `once` scope. A stale decision returns HTTP 409 with `confirmation_not_pending`. Refresh the queue after a conflict. A `gateway_unavailable` flag on the list means the response contains only local approvals.
+
 | Request | Result |
 | --- | --- |
 | `GET /api/v1/companion/approvals?status=pending&limit=50` | Pending requests across the user's active sessions, newest first, under `approvals`. Only `pending` is supported. The limit defaults to 50 and accepts 1–100. |

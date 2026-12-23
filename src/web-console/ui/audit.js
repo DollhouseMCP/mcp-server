@@ -31,6 +31,7 @@ const definitions = [
         value: item => item.model_integrity?.anomalies.join(', ') || '—',
         className: item => item.model_integrity?.anomalies.length ? 'audit-chip audit-chip--model' : '' }],
     filterFacets: [{ key: 'tool_name', label: 'Tool' }, operation, { key: 'decision_source', label: 'Source' },
+      { key: 'session_id', label: 'Session ID' }, { key: 'correlation_id', label: 'Correlation ID' },
       { ...result, options: ['approved', 'denied', 'errored', 'allow', 'deny', 'ask', 'outage'] }],
     detail: approvalDetail,
   },
@@ -45,7 +46,7 @@ const definitions = [
 
 let sections = [];
 
-export function init(host, { hasRoute = () => false } = {}) {
+export function init(host, { hasRoute = () => false, gatewayLinked, viewCorrelated } = {}) {
   destroy();
   const nav = element('div', 'audit-nav');
   nav.setAttribute('role', 'tablist');
@@ -70,17 +71,26 @@ export function init(host, { hasRoute = () => false } = {}) {
     host.append(panel);
     const cleanup = definition.id === 'admin' && hasRoute('GET', `${path}/export`)
       ? mountExport(panel, `${path}/export`) : null;
-    sections.push({ tab, panel, cleanup, list: new ConsoleDataList(panel, auditConfig(definition, path)) });
+    sections.push({ tab, panel, cleanup, list: new ConsoleDataList(panel, auditConfig(definition, path, gatewayLinked && viewCorrelated)) });
   }
   if (!sections.length) {
     nav.replaceWith(element('div', 'panel-placeholder', 'No audit records are available in this deployment.'));
     return;
   }
+  globalThis.addEventListener?.('dh:correlate-audit', showCorrelated);
   bindGroupKeys(nav, '[data-audit-nav]');
   selectSection(sections[0].tab.dataset.auditNav);
 }
 
+function showCorrelated(event) {
+  const approvals = sections.find(section => section.tab.dataset.auditNav === 'approvals');
+  if (!approvals) return;
+  approvals.list.applyFilters(event.detail);
+  selectSection('approvals');
+}
+
 export function destroy() {
+  globalThis.removeEventListener?.('dh:correlate-audit', showCorrelated);
   for (const section of sections) {
     section.list.destroy();
     section.cleanup?.();
@@ -99,7 +109,7 @@ function selectSection(id) {
   }
 }
 
-function auditConfig(definition, path) {
+function auditConfig(definition, path, viewCorrelated) {
   return {
     ...definition,
     selectable: true,
@@ -124,7 +134,15 @@ function auditConfig(definition, path) {
       if (response.status !== 200 || !response.body) {
         throw new Error(elevationHint(response) ?? responseDetail(response, 'This record could not be opened.'));
       }
-      return definition.detail(response.body, highlight);
+      const detail = definition.detail(response.body, highlight);
+      if (definition.id === 'approvals' && viewCorrelated) {
+        for (const key of ['session_id', 'correlation_id']) {
+          const value = response.body[key];
+          if (value) detail.append(button('Gateway ledger by ' + key.replace('_', ' '),
+            () => viewCorrelated('gateway', { [key]: value })));
+        }
+      }
+      return detail;
     },
   };
 }

@@ -660,6 +660,8 @@ describe('Audit list controls', () => {
       .toMatchObject([{ id: 'hook-c', operation: 'evaluate_permission' }]);
     expect((await read('approvals', { decision_source: 'owner', tool_name: 'Read', q: 'FILE' })).items)
       .toMatchObject([{ id: 'b' }]);
+    expect((await read('approvals', { session_id: 'session-1', correlation_id: TEST_CORRELATION_ID })).items.length).toBeGreaterThan(0);
+    expect((await read('approvals', { session_id: 'session-1', correlation_id: 'different' })).items).toEqual([]);
     expect((await read('approvals', { q: MUST_NOT_LEAK })).items).toEqual([]);
     expect((await read('authentication', { q: MUST_NOT_LEAK })).items).toEqual([]);
     const params = { actor: 'two', event: 'console.auth.step_up.granted', limit: '1000', from: NOW.toISOString() };

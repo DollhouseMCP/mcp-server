@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { JSDOM } from 'jsdom';
+import { gatewayApproval } from '../../../../src/web-console/modules/supervision/GatewayApprovals.js';
+import { pendingConfirmation } from '../../../helpers/web-console/gatewayFixture.js';
 
 const get = jest.fn<(...args: any[]) => Promise<any>>();
 const post = jest.fn<(...args: any[]) => Promise<any>>();
@@ -17,6 +19,25 @@ afterEach(() => {
 });
 
 describe('session approval scope UI', () => {
+  it.each(['approve', 'deny'])('submits a single-use gateway %s without prompting for a reason', async action => {
+    dom = new JSDOM('<main></main>');
+    const host = dom.window.document.querySelector('main')!;
+    get.mockImplementation(async url => ({ status: 200, body: url.endsWith('/approvals')
+      ? { approvals: [gatewayApproval(pendingConfirmation())] }
+      : { session_id: 's', created_at: new Date().toISOString() } }));
+    post.mockResolvedValue({ status: 200 });
+    const confirm = jest.fn();
+    detail = await createSessionDetail(host, 's', {
+      gatewayLinked: true, hasRoute: (_method: string, route: string) => route.includes('/approvals'), confirm, toast: jest.fn(),
+    });
+    expect(host.textContent).toContain('Inspect, Publish');
+    host.querySelector<HTMLButtonElement>(`[data-approval-action="${action}"]`)!.click();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(confirm).not.toHaveBeenCalled();
+    expect(post).toHaveBeenCalledWith('/me/sessions/s/approvals/gateway-hold/' + action,
+      expect.objectContaining({ body: action === 'approve' ? { scope: 'once' } : {} }));
+  });
+
   it.each([
     ['input_session', 'Approve exact request for session', 'Approve this exact request for the rest of this session?'],
     ['session', 'Approve tool for session', 'Approve this tool for the rest of this session?'],
