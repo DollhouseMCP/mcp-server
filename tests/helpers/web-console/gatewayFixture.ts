@@ -52,7 +52,7 @@ function validSignature(req: express.Request, tenant: string, secret: string, id
   const timestamp = req.get('X-Console-Timestamp') ?? '';
   const nonce = req.get('X-Console-Nonce') ?? '';
   const signature = req.get('X-Console-Signature') ?? '';
-  if (!/^[0-9]{10}$/u.test(timestamp) || !/^[A-Za-z0-9_-]{22,128}$/u.test(nonce) ||
+  if (!/^\d{10}$/u.test(timestamp) || !/^[A-Za-z0-9_-]{22,128}$/u.test(nonce) ||
       !/^[a-f0-9]{64}$/u.test(signature) || typeof req.body !== 'string') return false;
   const message = id ? `${tenant}\n${id}\n${req.body}` : `${tenant}\nhandoff\n${timestamp}\n${nonce}\n${req.body}`;
   const expected = createHmac('sha256', secret).update(message).digest();

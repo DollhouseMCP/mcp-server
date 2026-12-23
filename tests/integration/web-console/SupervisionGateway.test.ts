@@ -194,7 +194,7 @@ describe('AI Supervision Gateway through the secured console', () => {
     const timestamp = first.headers['x-console-timestamp'];
     const nonce = first.headers['x-console-nonce'];
     expect(second.headers['x-console-nonce']).not.toBe(nonce);
-    expect(timestamp).toMatch(/^[0-9]{10}$/u);
+    expect(timestamp).toMatch(/^\d{10}$/u);
     expect(nonce).toMatch(/^[A-Za-z0-9_-]{22,128}$/u);
     expect(first.headers['x-console-signature']).toBe(signature([fixture.tenant, 'handoff', timestamp, nonce, first.body].join('\n')));
     fixture.options.handoff = 'https://other.example.test' + fixture.options.handoff;
