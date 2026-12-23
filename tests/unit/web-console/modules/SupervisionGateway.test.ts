@@ -1,6 +1,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import { randomUUID } from 'node:crypto';
 import { InMemoryRateLimitStore } from '../../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
+import type { ApnsPushDispatcher } from '../../../../src/web-console/modules/companion/ApnsPushDispatcher.js';
 import { GatewayLinks } from '../../../../src/web-console/modules/supervision/SupervisionGatewayClient.js';
 import { gatewayOrigin, gatewayLookup } from '../../../../src/web-console/modules/supervision/GatewayTransport.js';
 import { notifyGatewayHolds } from '../../../../src/web-console/modules/supervision/GatewayNotifications.js';
@@ -27,11 +28,29 @@ describe('gateway link isolation and egress policy', () => {
     expect(error).toMatchObject({ message: 'gateway_unavailable' });
   });
 
+  it('releases failed attempts for a later poll and keeps successful retries deduplicated', async () => {
+    const id = randomUUID();
+    const fixture = await gatewayFixture(id);
+    try {
+      const dispatch = jest.fn<ApnsPushDispatcher['dispatch']>().mockRejectedValueOnce(new Error('unavailable'))
+        .mockResolvedValueOnce(0).mockResolvedValue(1);
+      const windows = new InMemoryRateLimitStore();
+      const poll = () => notifyGatewayHolds(id, fixture.links.get(id)!, { dispatch }, windows);
+      await poll();
+      await poll();
+      await Promise.all([poll(), poll()]);
+      await poll();
+      expect(dispatch).toHaveBeenCalledTimes(3);
+    } finally {
+      fixture.close();
+    }
+  });
+
   it('atomically deduplicates Companion pushes without exposing tool input', async () => {
     const id = randomUUID();
     const fixture = await gatewayFixture(id);
     try {
-      const push = { dispatch: jest.fn(async () => 1) };
+      const push = { dispatch: jest.fn<ApnsPushDispatcher['dispatch']>(async () => 1) };
       const windows = new InMemoryRateLimitStore();
       const notify = () => notifyGatewayHolds(id, fixture.links.get(id)!, push, windows);
       await Promise.all([notify(), notify()]);

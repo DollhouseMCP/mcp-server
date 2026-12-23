@@ -50,6 +50,13 @@
   border-left: 2px solid var(--signal);
   background: var(--paper-strong);
 }
+@media (max-width: 28rem) {
+  .site-header:has([data-tab="gateway"]:not([hidden])) {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas: "brand controls" "nav nav";
+    row-gap: .4rem;
+  }
+}
 @media (max-width: 50rem) {
   .gateway-ledger .data-list-viewport { min-height: 0; }
   .data-list-drawer { grid-column: 1 / -1; width: 100%; max-height: 40vh; }

@@ -109,7 +109,7 @@ function approvalActions(item, ctx, refresh) {
         : await post('/me/sessions/' + sessionId + '/approvals/' + id + '/' + action, { body: {} });
       if (result.status === 409) ctx.toast('This request expired or was already decided.', 'warn');
       else if (result.status === 200) ctx.toast('Decision recorded.', 'success');
-      else throw new Error();
+      else throw new Error('Approval update failed');
       refresh();
     } catch {
       ctx.toast('Could not update the request. Refresh and try again.', 'error');
@@ -165,13 +165,13 @@ export function init(host, ctx) {
   async function readStatus(signal) {
     const result = await get(gatewayPath + '/status', { signal });
     if (signal.aborted) return;
-    if (result.status !== 200 || !result.body?.linked) throw new Error();
+    if (result.status !== 200 || !result.body?.linked) throw new Error('Gateway status unavailable');
     summary.replaceChildren(overview(result.body));
   }
   async function readQueue(signal) {
     const result = await get(gatewayPath + '/approvals', { signal });
     if (signal.aborted) return;
-    if (result.status !== 200 || !result.body?.approvals) throw new Error();
+    if (result.status !== 200 || !result.body?.approvals) throw new Error('Approval queue unavailable');
     notice.textContent = result.body.gateway_unavailable ? 'Gateway approvals are temporarily unavailable.' : '';
     if (JSON.stringify(snapshot) !== JSON.stringify(result.body.approvals)) {
       snapshot = result.body.approvals;

@@ -5,12 +5,12 @@ export const gatewayPath = '/me/supervision-gateway';
 export async function openTrace(target, toast) {
   try {
     const result = await post(gatewayPath + '/handoff', { body: target });
-    if (result.status !== 200) throw new Error();
+    if (result.status !== 200) throw new Error('Trace handoff unavailable');
     const url = new URL(result.body.url);
     const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
     if ((url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')) ||
         url.username || url.password || url.pathname !== '/console' || url.search || !url.hash.startsWith('#handoff=')) {
-      throw new Error();
+      throw new Error('Invalid trace destination');
     }
     globalThis.location.assign(url.href);
   } catch {

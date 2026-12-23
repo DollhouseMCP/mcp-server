@@ -18,7 +18,7 @@ export class GatewayError extends Error {
 export function gatewayOrigin(input: string): string {
   if (!/^https?:\/\/[^/?#@\\\s]+\/?$/u.test(input)) throw new GatewayError();
   const url = new URL(input);
-  const host = url.hostname.replaceAll(/[\[\]]/gu, '');
+  const host = url.hostname.startsWith('[') ? url.hostname.slice(1, -1) : url.hostname;
   const local = host === '127.0.0.1' || host === '::1' || host === 'localhost';
   if (!local && (url.protocol !== 'https:' || (isIP(host) ? !isPublicIpAddress(host) : !host.includes('.')))) {
     throw new GatewayError();

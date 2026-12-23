@@ -516,7 +516,8 @@ function approvalsMarkup(approvals, routes) {
   if (items.length === 0) return empty('No approval requests for this session.');
   return items.map(approval => {
     const gateway = approval.source === 'supervision_gateway';
-    const badge = routes.gateway ? `<span class="gateway-badge">${gateway ? 'Supervision Gateway' : 'MCP-AQL'}</span>` : '';
+    const source = gateway ? 'Supervision Gateway' : 'MCP-AQL';
+    const badge = routes.gateway ? `<span class="gateway-badge">${source}</span>` : '';
     const ttl = routes.gateway && approval.status === 'pending'
       ? `<time data-expires-at="${escapeHtml(approval.expires_at)}">${remainingTime(approval.expires_at)}</time>` : '';
     const risk = gateway ? '' : `${escapeHtml(approval.risk_level)} risk · score ${Number(approval.risk_score || 0)} · `;

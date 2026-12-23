@@ -12,6 +12,7 @@ import { gatewayFixture, status } from '../../helpers/web-console/gatewayFixture
 const userId = randomUUID();
 const otherId = randomUUID();
 const app = express();
+app.disable('x-powered-by');
 const base = '/api/v1/me/supervision-gateway';
 const sessionPath = '/api/v1/me/sessions/s/approvals';
 const cookie = 'dh_session=linked';

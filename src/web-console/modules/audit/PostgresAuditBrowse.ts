@@ -78,9 +78,11 @@ function predicates(feed: AuditFeed, browse: AuditBrowse): SQL {
   if (browse.from) tests.push(sql`occurred_at >= ${timestamp(browse.from)}`);
   if (browse.to) tests.push(sql`occurred_at <= ${timestamp(browse.to)}`);
   for (const [key, value] of Object.entries(browse.filters)) {
-    tests.push(key === 'actor'
-      ? sql`(actor = ${value} OR actor_user_id::text = ${value})`
-      : sql`${sql.identifier(key)} = ${value}`);
+    // Gateway correlation IDs can be opaque strings. Comparing as text
+    // returns no matches for non-UUID IDs instead of failing the query.
+    if (key === 'correlation_id') tests.push(sql`correlation_id::text = ${value}`);
+    else if (key === 'actor') tests.push(sql`(actor = ${value} OR actor_user_id::text = ${value})`);
+    else tests.push(sql`${sql.identifier(key)} = ${value}`);
   }
   if (browse.q) {
     // Literal substring, including percent, underscore and backslash.

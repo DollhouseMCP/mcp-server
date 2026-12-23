@@ -64,11 +64,12 @@ export class ApprovalService {
     if (!await this.isOwnedActiveSession(actor.userId, sessionId)) return notFound();
     const parsed = parseDecisionBody(req.body);
     if (parsed.kind === 'invalid') return validationProblem(parsed.detail);
-    if (approvalId.startsWith(GATEWAY_PREFIX)) {
-      if (parsed.scope !== 'once') return validationProblem('Gateway approvals are single-use.');
+    const gateway = approvalId.startsWith(GATEWAY_PREFIX);
+    if (gateway && parsed.scope !== 'once') return validationProblem('Gateway approvals are single-use.');
+    if (gateway) {
       return decideGatewayApproval(this.options.gatewayLinks?.get(actor.userId), {
         userId: actor.userId, sessionId, approvalId, source: 'dollhouse_console',
-        action: decision === 'approved' ? 'approve' : 'deny',
+        action: gatewayActions[decision],
       });
     }
     if (!isApprovalId(approvalId)) return validationProblem('approval_id path parameter is invalid.');
@@ -179,6 +180,8 @@ export class ApprovalService {
     return this.options.now?.() ?? new Date();
   }
 }
+
+const gatewayActions = { approved: 'approve', denied: 'deny' } as const;
 
 type ParsedDecisionBody =
   | { readonly kind: 'valid'; readonly scope: ConsoleApprovalScope }

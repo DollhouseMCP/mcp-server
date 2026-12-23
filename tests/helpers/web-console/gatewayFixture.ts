@@ -17,6 +17,7 @@ export const effect = { effect_id: 'effect', session_id: 's', correlation_id: 'c
 
 export async function gatewayFixture(userId: string) {
   const app = express();
+  app.disable('x-powered-by');
   const token = 'hki_' + randomBytes(16).toString('hex');
   const hmacSecret = randomBytes(32).toString('hex');
   const tenant = 'example-account';
