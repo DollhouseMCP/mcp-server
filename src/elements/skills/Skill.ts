@@ -1,3 +1,4 @@
+import { skillErrors } from '../base/definitionFields.js';
 /**
  * Skill element class implementing IElement interface.
  * Represents a discrete capability for specific tasks.
@@ -304,6 +305,10 @@ export class Skill extends BaseElement implements IElement {
     });
   }
 
+  public override definitionErrors() {
+    return [...super.definitionErrors(), ...skillErrors(this.instructions, this.metadata)];
+  }
+
   /**
    * Skill-specific validation
    */
@@ -314,15 +319,7 @@ export class Skill extends BaseElement implements IElement {
     result.errors ??= [];
     result.warnings ??= [];
     
-    // Instructions should not be empty
-    if (!this.instructions || this.instructions.trim().length === 0) {
-      result.errors.push({
-        field: 'instructions',
-        message: 'Skill instructions cannot be empty',
-        code: 'EMPTY_INSTRUCTIONS'
-      });
-    }
-
+    result.errors.push(...skillErrors(this.instructions, this.metadata));
     // Validate complexity level
     if (this.metadata.complexity === 'beginner' && this.metadata.proficiency_level === 0) {
       const text = this.instructions + '\n' + this.content;
@@ -334,47 +331,6 @@ export class Skill extends BaseElement implements IElement {
         });
       }
     }
-    const validComplexity = ['beginner', 'intermediate', 'advanced', 'expert'];
-    if (this.metadata.complexity && !validComplexity.includes(this.metadata.complexity)) {
-      result.errors.push({
-        field: 'complexity',
-        message: `Complexity must be one of: ${validComplexity.join(', ')}`,
-        code: 'INVALID_COMPLEXITY'
-      });
-    }
-
-    // Validate proficiency level
-    if (this.metadata.proficiency_level !== undefined) {
-      if (this.metadata.proficiency_level < 0 || this.metadata.proficiency_level > 100) {
-        result.errors.push({
-          field: 'proficiency_level',
-          message: 'Proficiency level must be between 0 and 100',
-          code: 'INVALID_PROFICIENCY'
-        });
-      }
-    }
-
-    // Validate parameters
-    if (this.metadata.parameters) {
-      this.metadata.parameters.forEach((param, index) => {
-        if (!param.name || param.name.trim() === '') {
-          result.errors!.push({
-            field: `parameters[${index}].name`,
-            message: 'Parameter name is required',
-            code: 'MISSING_PARAMETER_NAME'
-          });
-        }
-        
-        if (param.type === 'enum' && (!param.options || param.options.length === 0)) {
-          result.errors!.push({
-            field: `parameters[${index}].options`,
-            message: 'Enum parameter must have options defined',
-            code: 'MISSING_ENUM_OPTIONS'
-          });
-        }
-      });
-    }
-
     // Warnings for best practices
     if (!this.metadata.domains || this.metadata.domains.length === 0) {
       result.warnings.push({

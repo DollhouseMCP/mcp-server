@@ -7,6 +7,7 @@ export type ImportDisposition = 'allow' | 'needs_rename_confirm' | 'eligible_qua
   | 'blocked_credential' | 'blocked_structure';
 
 export interface ImportDiagnostic {
+  readonly reference?: string;
   readonly stage: 'source' | 'structure' | 'policy' | 'identity' | 'storage';
   readonly ruleId: string;
   readonly category: string;

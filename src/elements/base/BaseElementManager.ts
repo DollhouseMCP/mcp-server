@@ -1,3 +1,4 @@
+import { admitRead, checkSerialized, checkDefinition, requestIssuePath } from './definitionAdmission.js';
 /**
  * BaseElementManager - Abstract base class for all element managers
  *
@@ -26,9 +27,10 @@ import { ElementCreateConflict } from '../../storage/ElementCreateConflict.js';
 import {toSingularLabel} from '../../utils/elementTypeNormalization.js';
 import { assertActivationRecovery } from '../../handlers/mcp-aql/policies/ActivationRecovery.js';
 import { verifyImportReadability } from '../../security/reviewedImportRules.js';
-import { contentRejectionIssue } from '../../security/contentRejection.js';
+import { constants as osConstants } from 'node:os';
+import { contentRejectionIssue, contentRejectionSource, markContentRejection } from '../../security/contentRejection.js';
 import { authoredDefinitionFields } from '../../services/validation/definitionRequestFields.js';
-import { ElementRequestValidationError, refusedElementContent } from '../../services/validation/ElementRequestValidationError.js';
+import { ElementRequestValidationError, withIssuePaths, refusedElementContent } from '../../services/validation/ElementRequestValidationError.js';
 import { requestRepresentations } from '../../services/validation/requestTypeFields.js';
 import { ValidatorHelpers, type ElementValidationOptions, type ElementValidator } from '../../services/validation/ElementValidator.js';
 import { assertDefinitionIdentity } from './DefinitionIdentityChangeError.js';
@@ -63,6 +65,7 @@ import type { FileWatchService } from '../../services/FileWatchService.js';
 import type { FileOperationsService } from '../../services/FileOperationsService.js';
 import type { ValidationRegistry } from '../../services/validation/ValidationRegistry.js';
 import {
+  type SaveAttemptWitness,
   type IStorageLayer,
   type ImportDates,
   type ElementSaveOptions,
@@ -88,7 +91,7 @@ import type { MetadataService } from '../../services/MetadataService.js';
 // Composed services
 import { type CachePublicationLease, ElementCache } from './ElementCache.js';
 import { ElementEventCoordinator } from './ElementEventCoordinator.js';
-import { ElementLoader, type ReaderObserver } from './ElementLoader.js';
+import { ElementLoader, refuseReadFailure, type ReaderObserver } from './ElementLoader.js';
 import { ElementPersister, type DefinitionSourceFrame } from './ElementPersister.js';
 import { ElementListOperations } from './ElementListOperations.js';
 import { ElementResolver, type CallerTextKind, type ResolvedDefinition } from './ElementResolver.js';
@@ -634,20 +637,68 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     return this._persister.save(element, filePath, options);
   }
 
+  /** Parser diagnostics may contain excerpts. Only expose policy text and known field labels. */
+  private refuseSource(error: unknown, attempt: SaveAttemptWitness): never {
+    if (error instanceof ElementRequestValidationError) {
+      attempt.refusedBeforeWrite = true;
+      throw error;
+    }
+    const issue = contentRejectionIssue(error);
+    if (!issue) throw error;
+    attempt.refusedBeforeWrite = true;
+    const source = contentRejectionSource(error);
+    let message = 'Invalid definition metadata. Check the YAML syntax and field values.';
+    if (issue.reason === 'content_too_large') message = 'Definition source exceeds maximum size';
+    else if (issue.reason === 'metadata_too_large') message = 'Definition metadata exceeds maximum size';
+    else if (issue.path === 'content') message = 'Definition content failed security checks.';
+    else if (source === 'malicious_yaml') message = 'Malicious YAML content detected';
+    else if (source === 'memory_controls') message = 'Invalid memory source control fields';
+    else if (source === 'invalid_yaml_field' && /^[a-z_]+$/u.test(issue.path)) {
+      message = "Invalid value for field '" + issue.path + "'";
+    }
+    const failure = refusedElementContent({...issue, message});
+    Object.defineProperty(failure, 'cause', {value: error});
+    throw failure;
+  }
+
   /** Validation serialization is never the source publication payload. */
-  protected async validateDefinitionSource(content: string, reference = ''): Promise<T> {
-    const frame = this.definitionSourceFrame(content);
-    const raw = this._persister.validateSourceContent(content, frame);
-    this.validateSourceMetadata(raw);
-    const element = await this.hydrateDefinitionFromContent(content, reference, {
-      captureReadSnapshot: false, suppressLoadPolicy: true,
-    });
-    this.validateSerializedContent(await this.serializeElement(element));
+  protected async validateDefinitionSource(content: string, reference = '', attempt: SaveAttemptWitness = {}): Promise<T> {
+    try {
+      const frame = this.definitionSourceFrame(content);
+      const raw = this._persister.validateSourceContent(content, frame);
+      this.validateSourceMetadata(raw);
+    } catch (error) {
+      this.refuseSource(error, attempt);
+    }
+    const element = await this.hydrateForWrite(content, reference, attempt);
+    checkDefinition(element, attempt);
+    const serialized = await this.serializeElement(element);
+    checkSerialized(attempt, () => this.validateSerializedContent(serialized));
     return element;
   }
 
+  private async hydrateForWrite(content: string, reference: string, attempt: SaveAttemptWitness): Promise<T> {
+    try {
+      return await this.hydrateDefinitionFromContent(content, reference, {
+        captureReadSnapshot: false, suppressLoadPolicy: true,
+      });
+    } catch (error) {
+      // Only classify the incoming reconstruction. Storage failures retain their read contract.
+      if (!(error instanceof ElementUnreadableError)) throw error;
+      const cause = error.cause;
+      if (cause instanceof ElementRequestValidationError) return refuseReadFailure(cause, attempt);
+      const issue = contentRejectionIssue(cause);
+      if (issue && contentRejectionSource(cause) !== 'entry_date') {
+        this.refuseSource(error, attempt);
+      }
+      const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+      if (code && Object.hasOwn(osConstants.errno, code)) throw error;
+      return refuseReadFailure(cause, attempt);
+    }
+  }
+
   protected definitionSourceFrame(content: string): DefinitionSourceFrame {
-    if (content.length > 1024 * 1024) throw new Error('Definition source exceeds maximum size');
+    if (content.length > 1024 * 1024) throw markContentRejection(new Error('Definition source exceeds maximum size'), 'content', 'content_too_large');
     return { metadata: SecureYamlParser.safeMatter(content, undefined, {
       contentContext: ELEMENT_TYPE_TO_CONTEXT[this.elementType],
     }).matter, maxSourceLength: 1024 * 1024, maxMetadataLength: SECURITY_LIMITS.MAX_YAML_LENGTH };
@@ -670,46 +721,87 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
 
   protected validateSourceMetadata(_raw: Record<string, unknown>): void { /* Type-specific controls. */ }
 
-  /** Validate an already authoring-checked portable definition before publication. */
-  async validatePortableDefinition(content: string, write: ElementDefinitionWrite<T>): Promise<void> {
+  /** Preview the exact import projection without making a publication claim. */
+  async prepareDefinitionImport(content: string, write: ElementDefinitionWrite<T>, portable: boolean) {
+    const attempt = {};
+    const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
+    if (portable) {
+      await this.validatePortableDefinition(content, write, attempt);
+      if (this.supportsSourcePublication() && this.hasAuthoredSourceName(content)) {
+        return {
+          storageBytes: Buffer.byteLength(content, 'utf8'),
+          publish: async () => ({element: await this.writeDefinitionContent(content, write), content}),
+        };
+      }
+    }
+    const element = await this.prepareOrdinaryDefinition(content, write, attempt);
+    checkDefinition(element, attempt);
+    if (!portable) this.assignAuthoringIdentity(element, write);
+    const storageBytes = await this.previewObjectBytes(element, write, reference, attempt, !portable);
+    return {
+      storageBytes,
+      publish: async () => {
+        if (portable) {
+          let submitted = '';
+          await this.writeGuardedDefinition(element, write, (filePath, options) => this.save(element, filePath, {
+            ...options, onPublished: written => { submitted = written.content; },
+          }));
+          return {element, content: submitted};
+        }
+        const publication = await this.saveAuthoredDefinition(element, write, true);
+        return {element, content: publication.content};
+      },
+    };
+  }
+
+  async validatePortableDefinition(content: string, write: ElementDefinitionWrite<T>, attempt: SaveAttemptWitness = {}): Promise<void> {
     const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
     try {
-      await this.validateDefinitionSource(content, reference);
-      await this.verifyImportRead(content, reference);
+      const element = await this.validateDefinitionSource(content, reference, attempt);
+      if (this.supportsSourcePublication() && this.hasAuthoredSourceName(content)) {
+        await this.verifyImportRead(content, reference || this.getElementFilename(element.metadata.name), attempt);
+      }
     } catch (error) {
-      const issue = contentRejectionIssue(error);
-      if (!issue) throw error;
-      throw refusedElementContent(issue);
+      this.refuseSource(error, attempt);
     }
   }
 
   async estimateOrdinaryDefinitionBytes(content: string, write: ElementDefinitionWrite<T>): Promise<number> {
-    const candidate = await this.prepareOrdinaryDefinition(content, write);
-    const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
-    await this.beforeSave?.(candidate, reference);
-    const serialized = await this.serializeElement(candidate);
-    await this.verifyImportRead(serialized, reference);
-    return Buffer.byteLength(serialized, 'utf8');
+    return (await this.prepareDefinitionImport(content, write, false)).storageBytes;
   }
 
-  private verifyImportRead(content: string, reference: string): Promise<void> {
+  protected prepareDefinitionFields(_element: T): void { /* No derived fields by default. */ }
+
+  private async previewObjectBytes(element: T, write: ElementDefinitionWrite<T>, reference: string,
+    attempt: SaveAttemptWitness, authored: boolean): Promise<number> {
+    if (authored && write.kind === 'replace') this.replacementNames.set(element, write.target.observed.name);
+    try {
+      const path = reference || this.getElementFilename(element.metadata.name);
+      const serialized = await this.validatedSerialization(element, path, '', true, attempt);
+      await this.verifyImportRead(serialized, path, attempt);
+      return Buffer.byteLength(serialized, 'utf8');
+    } finally { this.replacementNames.delete(element); }
+  }
+
+  private async verifyImportRead(content: string, reference: string, attempt: SaveAttemptWitness): Promise<void> {
+    await admitRead(this, content, reference, attempt);
     return verifyImportReadability(() => this.hydrateDefinitionFromContent(content, reference, {
       captureReadSnapshot: false, suppressLoadPolicy: true,
     }));
   }
 
   /** Preserve accepted source bytes under the same create/replace guards as ordinary writes. */
-  async writeDefinitionContent(content: string, write: ElementDefinitionWrite<T>): Promise<T> {
+  async writeDefinitionContent(content: string, write: ElementDefinitionWrite<T>, saveAttempt: SaveAttemptWitness = {}): Promise<T> {
     const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
-    const element = await this.validateDefinitionSource(content, reference);
+    const element = await this.validateDefinitionSource(content, reference, saveAttempt);
     if (!this.supportsSourcePublication() || !this.hasAuthoredSourceName(content)) {
       // Replication normalization must not acquire authoring identity rules.
-      const normalized = await this.prepareOrdinaryDefinition(content, write);
-      await this.writeGuardedDefinition(normalized, write, (filePath, options) => this.save(normalized, filePath, options));
+      const normalized = await this.prepareOrdinaryDefinition(content, write, saveAttempt);
+      await this.writeGuardedDefinition(normalized, write, (filePath, options) => this.save(normalized, filePath, {...options, saveAttempt}));
       return normalized;
     }
     const locator = await this.writeGuardedDefinition(element, write,
-      (filePath, options) => this.saveDefinitionSource(element, filePath, content, options));
+      (filePath, options) => this.saveDefinitionSource(element, filePath, content, {...options, saveAttempt}));
     try {
       const returned = await this.hydrateDefinitionFromContent(content, locator, { suppressLoadPolicy: true });
       return Object.assign(returned, { filePath: locator, filename: path.basename(locator) });
@@ -723,11 +815,9 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     return Object.freeze({ element, publication });
   }
 
-  private async prepareOrdinaryDefinition(content: string, write: ElementDefinitionWrite<T>): Promise<T> {
+  private async prepareOrdinaryDefinition(content: string, write: ElementDefinitionWrite<T>, attempt: SaveAttemptWitness = {}): Promise<T> {
     const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
-    const element = await this.hydrateDefinitionFromContent(content, reference, {
-      captureReadSnapshot: false, suppressLoadPolicy: true,
-    });
+    const element = await this.hydrateForWrite(content, reference, attempt);
     if (!this.hasAuthoredSourceName(content)) {
       if (write.kind === 'replace') element.metadata.name = write.target.observed.name;
       else if (write.path) element.metadata.name = this.extractNameFromPath(write.path);
@@ -751,28 +841,30 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
 
   /** Judge the writer's normalized metadata without publishing the candidate. */
   async validatePreparedRequest(element: T, reference = '', fieldPrefix = ''): Promise<void> {
-    const serialized = await this.validatedSerialization(element, reference, fieldPrefix, true);
+    const attempt = {};
     try {
-      await this.assertDefinitionReadable(serialized, reference);
+      const serialized = await this.validatedSerialization(element, reference, fieldPrefix, true, attempt);
+      await admitRead(this, serialized, reference, attempt);
     } catch (error) {
       if (!fieldPrefix || !(error instanceof ElementRequestValidationError)) throw error;
-      throw new ElementRequestValidationError(error.errors, error.issues.map(issue => ({
-        ...issue, path: this.requestIssuePath(issue.path, fieldPrefix),
+      throw withIssuePaths(error, error.issues.map(issue => ({
+        ...issue, path: requestIssuePath(issue.path, fieldPrefix),
       })));
     }
   }
 
-  private requestIssuePath(field: string, prefix: string): string {
-    return field.startsWith(prefix) || ['name', 'metadata', 'content'].includes(field) ? field : prefix + field;
+  assertDefinitionReadable(content: string, reference: string, attempt: SaveAttemptWitness = {}): Promise<void> {
+    return this._loader.assertDefinitionReadable(content, reference, attempt);
   }
 
-  assertDefinitionReadable(content: string, reference: string): Promise<void> {
-    return this._loader.assertDefinitionReadable(content, reference);
-  }
-
-  private async validatedSerialization(element: T, reference: string, fieldPrefix: string, publication = false): Promise<string> {
-    if (publication) await this.prepareElementForSave(element, reference);
+  private async validatedSerialization(element: T, reference: string, fieldPrefix: string, publication = false, attempt: SaveAttemptWitness = {}): Promise<string> {
+    checkDefinition(element, attempt);
+    if (publication) {
+      this.prepareDefinitionFields(element);
+      await this.prepareElementForSave(element, reference);
+    }
     else await this.beforeSave?.(element, reference);
+    checkDefinition(element, attempt);
     const serialized = await this.serializeElement(element);
     try {
       this.validateSerializedContent(serialized);
@@ -780,7 +872,8 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     } catch (error) {
       const issue = contentRejectionIssue(error);
       if (!issue) throw error;
-      const path = this.requestIssuePath(issue.path, fieldPrefix);
+      attempt.refusedBeforeWrite = true;
+      const path = requestIssuePath(issue.path, fieldPrefix);
       throw refusedElementContent({...issue, path});
     }
   }
@@ -823,7 +916,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   }
 
   /** Authoring owns identity; replication never enters this path. */
-  private async saveAuthoredDefinition(element: T, write: ElementDefinitionWrite<T>): Promise<ElementPublication> {
+  private assignAuthoringIdentity(element: T, write: ElementDefinitionWrite<T>): void {
     if (write.kind === 'replace') {
       element.id = write.target.observed.id;
     } else {
@@ -831,6 +924,11 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
       element.id = element.generateNewId();
     }
     element.metadata.unique_id = element.id;
+  }
+
+  private async saveAuthoredDefinition(element: T, write: ElementDefinitionWrite<T>, prepared = false): Promise<ElementPublication> {
+    checkDefinition(element);
+    if (!prepared) this.assignAuthoringIdentity(element, write);
     let publication: ElementPublication | undefined;
     if (write.kind === 'replace') this.replacementNames.set(element, write.target.observed.name);
     try {

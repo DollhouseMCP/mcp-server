@@ -1,0 +1,35 @@
+/** Public contract, independent of the production message catalog. */
+export const definitionRefusals = {
+  MISSING_ID: ['id', 'Element ID is required'],
+  MISSING_NAME: ['name', 'Element name is required'],
+  INVALID_VERSION_FORMAT: ['version', 'Version must start with numbers in a supported version format.'],
+  MISSING_REFERENCE_URI: ['references[0].uri', 'Reference URI is required'],
+  INVALID_AI_RATING: ['ratings.aiRating', 'AI rating must be between 0 and 5'],
+  INVALID_USER_RATING: ['ratings.userRating', 'User rating must be between 0 and 5'],
+  EMPTY_PERSONA_INSTRUCTIONS: ['instructions', 'Persona instructions cannot be empty'],
+  EMPTY_SKILL_INSTRUCTIONS: ['instructions', 'Skill instructions cannot be empty'],
+  INVALID_COMPLEXITY: ['metadata.complexity', 'Complexity must be one of: beginner, intermediate, advanced, expert'],
+  INVALID_PROFICIENCY: ['metadata.proficiency_level', 'Proficiency level must be between 0 and 100'],
+  MISSING_PARAMETER_NAME: ['metadata.parameters[0].name', 'Parameter name is required'],
+  MISSING_ENUM_OPTIONS: ['metadata.parameters[0].options', 'Enum parameter must have options defined'],
+  EMPTY_CONTENT: ['content', 'Template content cannot be empty'],
+  DUPLICATE_VARIABLE: ['metadata.variables[1].name', 'Duplicate variable name'],
+  INVALID_REGEX: ['metadata.variables[1].validation', 'Invalid regex pattern'],
+  UNMATCHED_TOKENS: ['content', 'Template has unmatched variable tokens'],
+  UNSUPPORTED_EXPRESSION: ['content', 'Unsupported template expression. Use {{name}} or {{object.field}}. Handlebars blocks and helpers are not rendered.'],
+  UNDECLARED_VARIABLE: ['metadata.variables', 'Template uses an undefined variable.'],
+  UNUSED_REQUIRED: ['metadata.variables', 'A required variable is never referenced.'],
+  MISSING_EXAMPLE: ['metadata.examples', 'Provide at least one worked example with sample variables or output.'],
+  INVALID_DECISION_FRAMEWORK: ['extensions.decisionFramework', 'Invalid decision framework. Must be one of: rule_based, ml_based, programmatic, hybrid, llm_driven'],
+  INVALID_RISK_TOLERANCE: ['extensions.riskTolerance', 'Invalid risk tolerance. Must be one of: conservative, moderate, aggressive'],
+  AGENT_STATE_TOO_LARGE: ['metadata.state', 'Agent state exceeds the size limit.'],
+  INVALID_RETENTION_DAYS: ['metadata.retentionDays', 'Retention days must be between 1 and 999999'],
+  INVALID_MAX_ENTRIES: ['metadata.maxEntries', 'Invalid maxEntries. Max entries must be between 1 and 1000'],
+  MEMORY_TOO_LARGE: ['content', 'Total memory size exceeds the limit.'],
+  CIRCULAR_DEPENDENCY: ['metadata.elements[0].dependencies', 'Circular dependencies detected in ensemble members.'],
+  MISSING_DEPENDENCY: ['metadata.elements[1].dependencies', 'A member dependency was not found.'],
+} as const;
+
+export const refusalDisplays = Object.entries(definitionRefusals).map(([validationCode, [path, message]]) => ({
+  validationCode, path, field: path === 'instructions' ? 'metadata.instructions' : path, message,
+}));

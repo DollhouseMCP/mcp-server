@@ -592,6 +592,9 @@ function editorPayload(form, includeName) {
   if (!description) return { problem: 'Description is required.', field: form.elements.description };
   const instructions = form.elements.instructions.value.trim();
   const guidance = TYPE_GUIDANCE[type] ?? TYPE_GUIDANCE.personas;
+  if (type === 'skills' && !instructions) {
+    return { problem: 'Skill instructions cannot be empty', field: form.elements.instructions };
+  }
   if (form.dataset.editorMode !== 'edit' && guidance.instructionsRequired && !instructions) {
     return { problem: `${guidance.instructionsLabel} are required.`, field: form.elements.instructions };
   }

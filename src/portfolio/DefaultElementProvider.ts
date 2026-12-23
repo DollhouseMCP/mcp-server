@@ -1037,7 +1037,7 @@ export class DefaultElementProvider {
         if (!snapshot) {
           const bytes = await this.readSnapshot(sourcePath);
           checking = true;
-          await admit(type, bytes.toString(), reference);
+          await admit(type, bytes.toString(), reference, {});
           snapshot = { bytes, checksum: createHash(FILE_CONSTANTS.CHECKSUM_ALGORITHM).update(bytes).digest('hex') };
           checking = false;
         }

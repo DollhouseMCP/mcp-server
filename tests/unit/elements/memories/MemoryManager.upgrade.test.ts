@@ -506,7 +506,7 @@ describe('Memory manager upgrade obligations', () => {
   }));
 
   it('pure invalid unacknowledged input does not register an unknown write or block disposal', () => owned(async (manager, lifecycle, memory) => {
-    jest.spyOn(memory, 'validate').mockReturnValue({ valid: false, errors: ['Owned invalid candidate'] });
+    jest.spyOn(memory, 'validate').mockReturnValue({ valid: false, errors: [{field: 'version', message: 'Owned invalid candidate'}] });
     await expect(manager.save(memory)).rejects.toThrow('Invalid memory');
     expect(lifecycle.getSummary()).toMatchObject({ writes: 0, failedWrites: 0, retainedOwners: 0 });
     expect(manager.hasRetainedMemoryWork()).toBe(false);

@@ -1598,8 +1598,7 @@ posix('guarded console finite replacement limits', () => {
     const f = await tagBoundaryFixture();
     try {
       const body = content ? {content: yaml.dump({metadata: {[field]: value}, entries: f.definition.entries})} : {metadata: {[field]: value}};
-      if (field === 'retentionDays') await expect(f.update(body)).resolves.toMatchObject({status: 422, body: {code: 'validation_failed'}});
-      else await expect(f.update(body)).rejects.toThrow('must be finite');
+      await expect(f.update(body)).resolves.toMatchObject({status: 422, body: {code: 'validation_failed'}});
       await f.refused(true);
     } finally {await f.cleanup();}
   });
@@ -2041,8 +2040,10 @@ posix('guarded console existing-owner UPDATE', () => {
       expect((yaml.load(content, {schema: yaml.JSON_SCHEMA}) as {entries: unknown}).entries).toEqual(entries);
       const snapshot = await f.owners.readHeadSnapshot('head.yaml');
       const save = jest.spyOn(manager, 'save'); const write = jest.spyOn(f.owners, 'updateOwnedHead');
-      await expect(service.updateElement(request({content, metadata: {description: 'Must refuse'}}, get.headers!.ETag),
-        'memories', 'owned-memory')).rejects.toThrow();
+      const update = service.updateElement(request({content, metadata: {description: 'Must refuse'}}, get.headers!.ETag),
+        'memories', 'owned-memory');
+      if (entries === null) await expect(update).rejects.toThrow('Incomplete memory baseline');
+      else await expect(update).resolves.toMatchObject({status: 422, body: {code: 'validation_failed'}});
       expect(save).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled();
       expect(await f.owners.readHeadSnapshot('head.yaml')).toEqual(snapshot);
     } finally {await f.cleanup();}

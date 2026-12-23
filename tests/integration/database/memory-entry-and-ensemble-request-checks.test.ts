@@ -127,24 +127,21 @@ describe.each(['file', 'database'])('%s edit request boundary', backend => {
     expect(await edit([{name:'first',dependencies:['first']}])).toMatchObject({success:false,code:'element_request_invalid'});
     expect((await manager.findForUpdate(name))!.content).toBe(before);
   });
-  it.each([false,true])('preserves empty upgrade instructions on v2=%s',async(v2)=>{
+  it.each([false,true])('preserves stored instructions when the upgrade override is empty on v2=%s',async(v2)=>{
     const type=ElementType.PERSONA;const manager=lookup.managerFor(type);
     await manager.writeDefinitionContent(`---\nname: Request Fixture\ndescription: Safe fixture\n${v2?'instructions: Original instructions\n':''}---\nOriginal reference body\n`,{kind:'create',path:'request-fixture.md'});
     const before=(await manager.findForUpdate(name))!.content;
     const validate=jest.spyOn(manager,'validateEditRequest');
-    const publish=jest.spyOn(manager,'replaceEditedElement');
     if(v2)validate.mockResolvedValue({isValid:false,errors:['Empty instructions refused'],warnings:[]});
     const result=await mcpHandler().handleUpdate({operation:'upgrade_element',params:{element_name:name,element_type:type,instructions_override:''}});
-    expect(result).toMatchObject({success:true});
-    if(v2){
+    if (v2) {
+      expect(result).toMatchObject({success: true});
       expect(validate).not.toHaveBeenCalled();
-      expect((await manager.findForUpdate(name))!.content).toBe(before);
-    }else{
-      expect(validate).toHaveBeenCalledWith(expect.anything(),{instructions:''});
-      expect(publish.mock.calls[0][0].instructions).toBe('');
-      // Persona loading retains its existing generated-body fallback after an empty save.
-      expect((await manager.findForUpdate(name))!.content).not.toContain('Original reference body');
+    } else {
+      expect(result).toMatchObject({success: false, code: 'element_request_invalid'});
+      expect(validate).toHaveBeenCalledWith(expect.anything(), {instructions: ''});
     }
+    expect((await manager.findForUpdate(name))!.content).toBe(before);
   });
   it.each(['rm -rf /tmp/example','echo $(date)','SELECT * FROM examples;','DROP TABLE examples;','echo hello'])('preserves beta legacy-memory console behavior: %s',async(body)=>{
     const id='legacy-memory';const type=ElementType.MEMORY;const manager=lookup.managerFor(type);

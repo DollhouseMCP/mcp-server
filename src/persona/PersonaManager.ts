@@ -1,3 +1,4 @@
+import { checkDefinition } from '../elements/base/definitionAdmission.js';
 /**
  * Core persona management operations
  */
@@ -1400,6 +1401,9 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       // body must stay as the document body below '---', not be stuffed into the YAML
       // instructions field. Setting instructions to the description triggers the v2 path
       // in createElement(), keeping bodyText as content (document body).
+      if (!elementMetadata.instructions && !result.persona.content && result.persona.instructions) {
+        elementMetadata.instructions = result.persona.instructions;
+      }
       if (!elementMetadata.instructions && result.persona.content) {
         // Prefer description (concise behavioral summary) over name (just a label).
         // name is guaranteed to exist (validated by PersonaImporter.validateAndEnrichMetadata).
@@ -1412,6 +1416,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       personaToSave.id = personaToSave.unique_id;
 
       const target = overwrite ? await this.findForUpdate(personaToSave.metadata.name) : undefined;
+      checkDefinition(personaToSave);
       const persisted = await this.writeDefinitionContent(await this.serializeElement(personaToSave), target
         ? { kind: 'replace', target } : { kind: 'create', path: personaToSave.filename });
       // Note: reload() intentionally NOT called here (Issue #491).

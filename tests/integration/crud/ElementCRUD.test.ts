@@ -77,7 +77,6 @@ import * as path from 'path';
 
 // Remaining stored-element value rules outside request-validator coverage (#3300).
 const knownInvalidEditFields: Partial<Record<ElementType, readonly string[]>> = {
-  [ElementType.AGENT]: ['metadata.maxConcurrentGoals'],
   [ElementType.MEMORY]: ['metadata.privacyLevel', 'metadata.maxEntries'],
   [ElementType.ENSEMBLE]: ['metadata.maxNestingDepth'],
 };
@@ -448,7 +447,9 @@ describe.each(ELEMENT_TYPE_REGISTRY)(
             expect(created.isError).not.toBe(true);
           });
 
-          const test = knownInvalidEditFields[config.type]?.includes(fieldPath) ? it.failing : it;
+          const knownFailure = knownInvalidEditFields[config.type]?.includes(fieldPath)
+            && !(fieldPath === 'metadata.maxEntries' && value === -1);
+          const test = knownFailure ? it.failing : it;
           test(`should reject invalid field ${fieldPath} case ${index}`, async () => {
             const result = await editElementViaTool(context.server, element.name, config.type, fieldPath, value);
             expect(result.isError === true || result.content[0].text.includes('❌')).toBe(true);

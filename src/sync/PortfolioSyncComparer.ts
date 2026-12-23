@@ -20,6 +20,7 @@ export interface SyncAction {
   path: string;
   action: 'add' | 'update' | 'delete' | 'skip';
   reason?: string;
+  unreadableReferences?: readonly string[];
   localSha?: string;
   localName?: string;
   localReference?: string;
@@ -113,8 +114,9 @@ export class PortfolioSyncComparer {
         const holding = [...collectionFailuresForName(report, action.name),
           ...collectionFailuresForName(report, action.localName ?? action.name)];
         if (!holding.length) return true;
-        const references = [...new Set(holding.map(f => `${action.type}/${f.reference || 'collection'}`))];
-        blocked.push({...action, action: 'skip', reason: `local definition unreadable: ${references.join(', ')}`});
+        const unreadableReferences = [...new Set(holding.map(f => f.reference || 'collection'))];
+        const references = unreadableReferences.map(reference => `${action.type}/${reference}`);
+        blocked.push({...action, action: 'skip', unreadableReferences, reason: `local definition unreadable: ${references.join(', ')}`});
         return false;
       });
     }

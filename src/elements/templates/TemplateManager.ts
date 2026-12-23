@@ -1,3 +1,4 @@
+import { checkDefinition } from '../base/definitionAdmission.js';
 import type { ElementSaveOptions } from '../../storage/IStorageLayer.js';
 import type { CollectionReport } from '../base/CollectionReport.js';
 /**
@@ -80,17 +81,13 @@ export class TemplateManager extends BaseElementManager<Template> {
   }
 
   override async save(template: Template, filePath: string, options?: ElementSaveOptions): Promise<void> {
-    this.deriveVariables(template);
+    checkDefinition(template, options?.saveAttempt);
+    this.prepareDefinitionFields(template);
     await super.save(template, filePath, options);
     this.reportSavedTemplate(template, filePath);
   }
 
-  override validatePreparedRequest(template: Template, reference = '', fieldPrefix = ''): Promise<void> {
-    this.deriveVariables(template);
-    return super.validatePreparedRequest(template, reference, fieldPrefix);
-  }
-
-  private deriveVariables(template: Template): void {
+  protected override prepareDefinitionFields(template: Template): void {
     // Auto-derive variables from content (#1896): ensures every {{placeholder}}
     // has a matching schema entry so render() never silently returns unfilled text.
     // Existing entries are never overwritten — user-set descriptions, types, and
@@ -161,6 +158,7 @@ export class TemplateManager extends BaseElementManager<Template> {
     // Get sanitized name for file operations (validator already validated)
     const nameInput = data.name || 'new-template';
     const nameResult = this.validationService.validateAndSanitizeInput(nameInput, {
+      fieldType: 'name',
       maxLength: SECURITY_LIMITS.MAX_NAME_LENGTH,
       allowSpaces: true
     });
@@ -373,11 +371,11 @@ export class TemplateManager extends BaseElementManager<Template> {
     return tempTemplate.metadata;
   }
 
-  protected override createElement(metadata: TemplateMetadata, bodyContent: string): Template {
+  protected override createElement(metadata: TemplateMetadata, bodyContent: string, options?: {trial?: boolean}): Template {
     // Fix #912: Prefer explicit format_version marker, fall back to instructions-presence check
     const metadataInstructions = this.definitionMetadataFields(metadata).instructions;
     delete (metadata as any).format_version;  // Strip marker from runtime metadata
-    const template = new Template(metadata, bodyContent, this.metadataService);
+    const template = new Template(metadata, bodyContent, this.metadataService, options?.trial);
     if (metadataInstructions) {
       template.instructions = metadataInstructions;
       delete template.metadata.instructions;
@@ -402,7 +400,11 @@ export class TemplateManager extends BaseElementManager<Template> {
   }
 
   protected override serializeElement(template: Template): Promise<string> {
-    return Promise.resolve().then(() => this.serializeElementSync(template));
+    try {
+      return Promise.resolve(this.serializeElementSync(template));
+    } catch (error) {
+      return Promise.reject(error);
+    }
   }
 
   private serializeElementSync(template: Template): string {

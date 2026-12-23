@@ -11,6 +11,23 @@ import { SECURITY_LIMITS } from '../../../../src/security/constants.js';
 const metadataService = createTestMetadataService();
 
 describe('Template', () => {
+  it.each([
+    ['{"user": {"name": "{{name}}"}}', false],
+    ['}}', false], ['Hello {{name', true], ['{{a {{b}}', true], ['{{a {{b}}}}', true],
+    ['}}{{name', true], ['{{name}}{{name}}', false], ['<template>{{name}}</template><style>{{</style>', false],
+  ] as const)('checks token ordering in every validation mode (%#)', (content, unmatched) => {
+    const template = new Template({ name: 'Delimiters' }, content, metadataService);
+    for (const result of [template.validate(), template.validate({strict: false}), template.validate({strict: true})]) {
+      expect(result.errors?.some(issue => issue.code === 'UNMATCHED_TOKENS') ?? false).toBe(unmatched);
+    }
+  });
+
+  it('keeps unsupported helpers as ordinary warnings even with extra closing braces', () => {
+    const template = new Template({name: 'Helpers'}, '{{#each rows}}}}', metadataService);
+    expect(template.validate().warnings?.some(issue => issue.message.includes('Unsupported template'))).toBe(true);
+    expect(template.validate({strict: false}).errors?.some(issue => issue.code === 'UNSUPPORTED_EXPRESSION')).toBe(true);
+  });
+
   describe('constructor', () => {
     it('should create a template with minimal metadata', () => {
       const template = new Template({ name: 'Test Template' }, 'Hello {{name}}!', metadataService);

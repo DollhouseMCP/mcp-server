@@ -80,6 +80,8 @@ interface EnsembleElement {
   purpose?: string;
 }
 
+type MemberRefusal = (field: keyof EnsembleElement | '', detail: string) => void;
+
 interface EnsembleValidationContext {
   elements: unknown[];
   allowNested: unknown;
@@ -89,6 +91,7 @@ interface EnsembleValidationContext {
   elementNames: Set<string>;
   dependencies: Map<string, Set<string>>;
   errors: string[];
+  issues: NonNullable<ValidationResult['issues']>;
   warnings: string[];
 }
 
@@ -195,6 +198,7 @@ export class EnsembleElementValidator extends GenericElementValidator {
         record.elements, allowNested, maxNestingDepth, maxConditionLength, element
       );
       this.appendValidationResult(elementsResult, errors, warnings);
+      if (elementsResult.issues) issues.push(...elementsResult.issues);
     }
 
     // Validate resource limits if present
@@ -300,8 +304,9 @@ export class EnsembleElementValidator extends GenericElementValidator {
     // Track element names for circular dependency detection
     const elementNames = new Set<string>();
     const dependencies = new Map<string, Set<string>>();
+    const issues: NonNullable<ValidationResult['issues']> = [];
     const context: EnsembleValidationContext = {
-      elements, allowNested, maxNestingDepth, elementNames, dependencies, errors, warnings,
+      elements, allowNested, maxNestingDepth, elementNames, dependencies, errors, issues, warnings,
       conditionLimit: getEffectiveLimits({ maxConditionLength }).MAX_CONDITION_LENGTH,
       storedOmissions: this.storedConditionOmissions(element)
     };
@@ -313,12 +318,15 @@ export class EnsembleElementValidator extends GenericElementValidator {
     // Detect circular dependencies
     const circularDeps = this.detectCircularDependencies(dependencies);
     if (circularDeps.length > 0) {
-      errors.push(`Circular dependencies detected: ${circularDeps.join(' -> ')}`);
+      const index = elements.findIndex(member => member && effectiveEnsembleMemberName(member) === circularDeps[0]);
+      const message = 'Circular dependencies detected in ensemble members.';
+      errors.push(message);
+      issues.push({path: `elements[${index}].dependencies`, message, reason: 'definition_invalid', validationCode: 'CIRCULAR_DEPENDENCY'});
     }
 
     return {
       isValid: errors.length === 0,
-      errors,
+      errors, issues,
       warnings
     };
   }
@@ -344,7 +352,7 @@ export class EnsembleElementValidator extends GenericElementValidator {
               return true;
             }
           } else if (recursionStack.has(dep)) {
-            // Found cycle
+            path.push(dep);
             return true;
           }
         }
@@ -358,12 +366,7 @@ export class EnsembleElementValidator extends GenericElementValidator {
     for (const node of dependencies.keys()) {
       if (!visited.has(node)) {
         if (hasCycle(node)) {
-          // Return the cycle path
-          const cycleStart = path.findIndex(n => path.lastIndexOf(n) !== path.indexOf(n));
-          if (cycleStart >= 0) {
-            return path.slice(cycleStart);
-          }
-          return path;
+          return path.slice(path.indexOf(path.at(-1)!));
         }
       }
     }
@@ -412,122 +415,84 @@ export class EnsembleElementValidator extends GenericElementValidator {
     };
   }
 
-  private validateMemberType(elem: EnsembleElement, elemName: string, allowNested: unknown, maxNestingDepth: unknown, errors: string[]): void {
-    // Support both element_type (new) and type (legacy) field names
+  private validateMemberType(elem: EnsembleElement, context: EnsembleValidationContext, reject: MemberRefusal): void {
     const elemType = elem.element_type || elem.type;
-
-    // Validate element type - accept both singular and plural forms
-    const normalizedElemType = elemType ? normalizeElementType(elemType) : null;
+    const normalized = normalizeElementType(elemType);
+    const field = !elem.element_type && elem.type ? 'type' : 'element_type';
     if (!elemType) {
-      errors.push(`Element '${elemName}' is missing required 'element_type' (or 'type') field`);
-    } else if (!normalizedElemType) {
-      errors.push(
-        `Element '${elemName}' has invalid type '${elemType}'. Valid types: ${VALID_ELEMENT_TYPES.join(', ')}`
-      );
-    }
-
-    // Check for nested ensembles - normalize type for comparison
-    if (normalizedElemType === ElementType.ENSEMBLE) {
-      if (allowNested !== true) {
-        errors.push(`Nested ensemble '${elemName}' not allowed (set allowNested: true to enable)`);
-      } else {
-        // Validate nesting depth
-        const depth = typeof maxNestingDepth === 'number' ? maxNestingDepth : ENSEMBLE_LIMITS.MAX_NESTING_DEPTH;
-        if (depth <= 0) {
-          errors.push(`Maximum nesting depth exceeded for ensemble '${elemName}'`);
-        }
+      reject(field, "missing required 'element_type' (or 'type') field");
+    } else if (!normalized) {
+      reject(field, `invalid type. Valid types: ${VALID_ELEMENT_TYPES.join(', ')}`);
+    } else if (normalized === ElementType.ENSEMBLE) {
+      if (context.allowNested !== true) {
+        reject(field, 'Nested ensemble not allowed (set allowNested: true to enable)');
+      } else if (typeof context.maxNestingDepth === 'number' && context.maxNestingDepth <= 0) {
+        reject(field, 'Maximum nesting depth exceeded');
       }
     }
   }
 
-  private validateMemberActivation(elem: EnsembleElement, elemName: string, context: EnsembleValidationContext): void {
-    const { errors, warnings, conditionLimit } = context;
-    // Validate element role
+  private validateMemberActivation(elem: EnsembleElement, elemName: string, context: EnsembleValidationContext,
+    index: number, reject: MemberRefusal): void {
+    const { warnings, conditionLimit } = context;
     if (elem.role && !ELEMENT_ROLES.includes(elem.role as any)) {
-      errors.push(
-        `Element '${elemName}' has invalid role '${elem.role}'. Valid roles: ${ELEMENT_ROLES.join(', ')}`
-      );
+      reject('role', `invalid role. Valid roles: ${ELEMENT_ROLES.join(', ')}`);
     } else if (!elem.role) {
-      // Issue #365: Warn when role defaults are applied
-      warnings.push(
-        `Element '${elemName}' has no role specified, will default to '${ENSEMBLE_DEFAULTS.ELEMENT_ROLE}'. Valid roles: ${ELEMENT_ROLES.join(', ')}`
-      );
+      warnings.push(`elements[${index}].role: no role specified, will default to '${ENSEMBLE_DEFAULTS.ELEMENT_ROLE}'. Valid roles: ${ELEMENT_ROLES.join(', ')}`);
     }
-
-    // Validate activation mode
     if (elem.activation && !ACTIVATION_MODES.includes(elem.activation as any)) {
-      errors.push(
-        `Element '${elemName}' has invalid activation '${elem.activation}'. Valid modes: ${ACTIVATION_MODES.join(', ')}`
-      );
+      reject('activation', `invalid activation. Valid modes: ${ACTIVATION_MODES.join(', ')}`);
     }
-
     const legacyOmission = elem.condition === undefined && context.storedOmissions.has(elemName);
     if (elem.activation === 'conditional' && !legacyOmission && !elem.condition?.trim()) {
-      errors.push(`Element '${elemName}' has conditional activation but no condition specified`);
+      reject('condition', 'conditional activation but no condition specified');
     } else if (elem.condition != null && !isValidCondition(elem.condition, conditionLimit)) {
-      errors.push(`Element '${elemName}' has an invalid condition. Use an expression such as "priority > 40" within ${conditionLimit} characters.`);
+      reject('condition', 'invalid condition. Use an expression such as "priority > 40" within the configured length limit.');
     }
   }
 
-  private validateMemberDependencies(elem: EnsembleElement, elemName: string, context: EnsembleValidationContext): void {
-    const { dependencies, elementNames, elements, warnings, errors } = context;
-    // Track dependencies for circular detection
-    if (elem.dependencies && Array.isArray(elem.dependencies)) {
-      dependencies.set(elemName, new Set(elem.dependencies));
-
-      // Check that dependencies exist
-      for (const dep of elem.dependencies) {
-        const depExists = elementNames.has(dep) || elements.some(e => {
-          if (e === null || typeof e !== 'object') return false;
-          const el = e as EnsembleElement;
-          return effectiveEnsembleMemberName(el) === dep;
-        });
-        if (!depExists) {
-          warnings.push(`Element '${elemName}' depends on unknown element '${dep}'`);
-        }
-      }
-
-      if (elem.dependencies.length > ENSEMBLE_LIMITS.MAX_DEPENDENCIES) {
-        errors.push(
-          `Element '${elemName}' has too many dependencies (${elem.dependencies.length} > ${ENSEMBLE_LIMITS.MAX_DEPENDENCIES})`
-        );
-      }
+  private validateMemberDependencies(elem: EnsembleElement, elemName: string, context: EnsembleValidationContext,
+    index: number, reject: MemberRefusal): void {
+    const { dependencies, elementNames, elements, warnings } = context;
+    if (!Array.isArray(elem.dependencies)) return;
+    dependencies.set(elemName, new Set(elem.dependencies));
+    for (const [position, dep] of elem.dependencies.entries()) {
+      const depExists = elementNames.has(dep) || elements.some(e =>
+        e !== null && typeof e === 'object' && effectiveEnsembleMemberName(e) === dep);
+      if (!depExists) warnings.push(`elements[${index}].dependencies[${position}]: depends on unknown element`);
+    }
+    if (elem.dependencies.length > ENSEMBLE_LIMITS.MAX_DEPENDENCIES) {
+      reject('dependencies', `too many dependencies (maximum ${ENSEMBLE_LIMITS.MAX_DEPENDENCIES})`);
     }
   }
 
-  private validateEnsembleMember(element: unknown, i: number, context: EnsembleValidationContext): void {
-    const { allowNested, maxNestingDepth, elementNames, errors } = context;
+  private validateEnsembleMember(element: unknown, index: number, context: EnsembleValidationContext): void {
+    const reject: MemberRefusal = (field, detail) => {
+      const path = `elements[${index}]` + (field ? '.' + field : '');
+      const message = path + ': ' + detail;
+      context.errors.push(message);
+      context.issues.push({path, message, reason: 'definition_invalid'});
+    };
     if (!element || typeof element !== 'object') {
-      errors.push(`Element at index ${i} must be an object`);
+      reject('', 'must be an object');
       return;
     }
-
     const elem = element as EnsembleElement;
-
-    // Support both element_name (new) and name (legacy) field names
     const elemName = effectiveEnsembleMemberName(elem);
-
-    // Validate element name
+    const field = !elem.element_name && elem.name ? 'name' : 'element_name';
     if (!elemName) {
-      errors.push(`Element at index ${i} is missing required 'element_name' (or 'name') field`);
+      reject(field, "missing required 'element_name' (or 'name') field");
       return;
     }
-
     if (typeof elemName !== 'string') {
-      errors.push(`Element at index ${i} 'element_name' (or 'name') must be a string or number`);
+      reject(field, "'element_name' (or 'name') must be a string or number");
       return;
     }
-
-    if (elementNames.has(elemName)) {
-      errors.push(`Duplicate element name '${elemName}' at index ${i}`);
-    }
-    elementNames.add(elemName);
-
-    this.validateMemberType(elem, elemName, allowNested, maxNestingDepth, errors);
-
-    this.validateMemberActivation(elem, elemName, context);
-
-    this.validateMemberDependencies(elem, elemName, context);
+    if (context.elementNames.has(elemName)) reject(field, 'Duplicate element name');
+    context.elementNames.add(elemName);
+    this.validateMemberType(elem, context, reject);
+    this.validateMemberActivation(elem, elemName, context, index, reject);
+    this.validateMemberDependencies(elem, elemName, context, index, reject);
   }
 
   private validateMemoryLimit(limitsObj: Record<string, unknown>, warnings: string[]): ValidationResult | undefined {

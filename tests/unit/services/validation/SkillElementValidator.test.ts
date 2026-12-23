@@ -77,6 +77,13 @@ describe('SkillElementValidator', () => {
     );
   });
 
+  it('retains content warnings alongside an explicit empty procedure error', async () => {
+    const result = await validator.validateCreate({...validSkillData, content: 'a'.repeat(5001), instructions: ''});
+    expect(result).toMatchObject({isValid: false, issues: [{path: 'instructions', message: 'Skill instructions cannot be empty'}]});
+    expect(result.warnings).toContain('Content is very long - consider breaking it into sections');
+    expect((await validator.validateCreate(validSkillData)).isValid).toBe(true);
+  });
+
   describe('Constructor', () => {
     it('should initialize with SKILL element type', () => {
       expect(validator.elementType).toBe(ElementType.SKILL);

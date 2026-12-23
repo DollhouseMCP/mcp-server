@@ -54,9 +54,10 @@ describe('ensemble member runtime shapes', () => {
       validateEnsembleElements(elements: unknown, allowNested: unknown, depth: unknown): ValidationResult;
     };
     const result = validator.validateEnsembleElements([
-      {element_name: 'a', element_type: 'skills', dependencies: ['b']}, slot,
+      {element_name: 'PrivateMember', element_type: 'skills', dependencies: ['PrivateDependency']}, slot,
     ], true, 5);
-    expect(result).toMatchObject({isValid: false, errors: ['Element at index 1 must be an object']});
-    expect(result.warnings).toContain("Element 'a' depends on unknown element 'b'");
+    expect(result).toMatchObject({isValid: false, errors: ['elements[1]: must be an object'], issues: [{path: 'elements[1]'}]});
+    expect(result.warnings).toContain('elements[0].dependencies[0]: depends on unknown element');
+    expect(JSON.stringify(result)).not.toMatch(/PrivateMember|PrivateDependency/u);
   });
 });

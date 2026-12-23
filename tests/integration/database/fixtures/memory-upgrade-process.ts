@@ -235,7 +235,9 @@ export class MemoryUpgradeRuntime {
 export async function ownedUpgradeProcess(caseName: string,
   body: (fixture: { f: Awaited<ReturnType<typeof makeEquivalentFixture>>; directory: string; token: string;
     spawn: () => Promise<MemoryUpgradeRuntime>; ownAuxiliary: (child: ChildProcess) => void }) => Promise<void>): Promise<void> {
-  const f = await makeEquivalentFixture();
+  // Startup validation otherwise saves both seed rows and can consume the
+  // barrier or fault intended for the client's append and manual retry.
+  const f = await makeEquivalentFixture({ validatedEntry: true });
   let directory: string | undefined;
   const runtimes: MemoryUpgradeRuntime[] = [];
   const auxiliary = new Map<ChildProcess, boolean>();

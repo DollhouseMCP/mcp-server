@@ -69,6 +69,17 @@ describe('EnsembleElementValidator', () => {
     );
   });
 
+  it('returns indexed cycle and role issues without disclosing supplied member text', async () => {
+    const elements = [{element_name: 'PrivateMember', element_type: 'skill', role: 'PrivateRole', dependencies: ['PrivateMember']}];
+    const result = await validator.validateEdit({metadata: {}}, {elements});
+    expect(result.isValid).toBe(false);
+    expect(result.issues).toEqual([
+      expect.objectContaining({path: 'elements[0].role'}),
+      expect.objectContaining({path: 'elements[0].dependencies'}),
+    ]);
+    expect(JSON.stringify(result)).not.toMatch(/PrivateMember|PrivateRole/u);
+  });
+
   describe('Constructor', () => {
     it('should initialize with ENSEMBLE element type', () => {
       expect(validator.elementType).toBe(ElementType.ENSEMBLE);

@@ -54,6 +54,27 @@ async function fixture(tracked = true) {
 afterEach(() => { jest.restoreAllMocks(); });
 
 describe.each([true, false])('generated memory paths with tracking=%s', tracked => {
+  it('rejects invalid live fields before conflicting modes or reference checks', async () => {
+    const f = await fixture(tracked);
+    const memory = new Memory({name: 'blocked', description: 'Blocked memory'}, f.metadata);
+    const lock = jest.spyOn(f.locks, 'withLock');
+    const emit = jest.spyOn(f.dispatcher, 'emit');
+    const mkdir = jest.spyOn(f.files, 'createDirectory');
+    const saveAttempt = {};
+    try {
+      memory.version = 'bad';
+      await expect(f.manager['_persister'].save(memory, '../bad', {saveAttempt, exclusive: true, updateOnly: true}))
+        .rejects.toMatchObject({code: 'element_request_invalid', issues: [{path: 'version'}]});
+      expect(saveAttempt).toMatchObject({refusedBeforeWrite: true});
+      memory.version = '1.0.0';
+      await expect(f.manager['_persister'].save(memory, '../bad', {exclusive: true, updateOnly: true}))
+        .rejects.toThrow('update-only');
+      expect(lock).not.toHaveBeenCalled();
+      expect(emit).not.toHaveBeenCalled();
+      expect(mkdir).not.toHaveBeenCalled();
+    } finally { await f.cleanup(); }
+  });
+
   it('preserves the backup access error when the directory exists but cannot be searched', async () => {
     const f = await fixture(tracked);
     const memory = new Memory({name: 'blocked', description: 'Blocked memory', memoryType: MemoryType.SYSTEM}, f.metadata);

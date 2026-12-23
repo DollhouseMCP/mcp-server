@@ -32,7 +32,11 @@ async function prepareDatabase({ container }: IntegrationContainer) {
   };
 }
 
-saveLoadCases(prepareDatabase);
+saveLoadCases(prepareDatabase, async (id, rawContent) => {
+  const user = await ensureTestUser();
+  await withUserContext(getTestDb(), user, tx => tx.update(elements).set({rawContent})
+    .where(and(eq(elements.userId, user), eq(elements.id, id))));
+});
 
 it('preserves a same-name seed row on refusal and upserts the original ID on success', async () => {
   const env = await createIntegrationContainer();
