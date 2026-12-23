@@ -1,3 +1,5 @@
+import { decideGatewayApproval, GATEWAY_PREFIX, mergedApprovals } from '../supervision/GatewayApprovals.js';
+import type { GatewayLinks } from '../supervision/SupervisionGatewayClient.js';
 import { env } from '../../../config/env.js';
 import { effectiveCliApprovalScopes } from '../../../handlers/mcp-aql/CliApprovalScopes.js';
 import type { ConsoleHandlerResult, ConsoleRequest } from '../../platform/ConsolePlatformTypes.js';
@@ -14,6 +16,7 @@ import type {
 
 export class ApprovalService {
   constructor(private readonly options: {
+    readonly gatewayLinks?: GatewayLinks;
     readonly runtimeStore: IRuntimeSessionControlStore;
     readonly approvalStore: SessionApprovalStore;
     readonly eventSink?: ISessionApprovalEventSink | null;
@@ -44,9 +47,10 @@ export class ApprovalService {
     const actor = requireConsoleAuthentication(req);
     if (!await this.isOwnedActiveSession(actor.userId, sessionId)) return notFound();
     const records = await this.options.approvalStore.list(actor.userId, sessionId);
-    const body: SessionApprovalListDto = {
-      approvals: records.map(record => ApprovalService.toDto(sessionId, record, this.now())),
-    };
+    const body: SessionApprovalListDto = await mergedApprovals(
+      records.map(record => ApprovalService.toDto(sessionId, record, this.now())),
+      this.options.gatewayLinks?.get(actor.userId), sessionId,
+    );
     return { status: 200, body };
   }
 
@@ -58,9 +62,16 @@ export class ApprovalService {
   ): Promise<ConsoleHandlerResult> {
     const actor = requireConsoleAuthentication(req);
     if (!await this.isOwnedActiveSession(actor.userId, sessionId)) return notFound();
-    if (!isApprovalId(approvalId)) return validationProblem('approval_id path parameter is invalid.');
     const parsed = parseDecisionBody(req.body);
     if (parsed.kind === 'invalid') return validationProblem(parsed.detail);
+    if (approvalId.startsWith(GATEWAY_PREFIX)) {
+      if (parsed.scope !== 'once') return validationProblem('Gateway approvals are single-use.');
+      return decideGatewayApproval(this.options.gatewayLinks?.get(actor.userId), {
+        userId: actor.userId, sessionId, approvalId, source: 'dollhouse_console',
+        action: decision === 'approved' ? 'approve' : 'deny',
+      });
+    }
+    if (!isApprovalId(approvalId)) return validationProblem('approval_id path parameter is invalid.');
 
     const record = await this.options.approvalStore.find(actor.userId, sessionId, approvalId);
     if (!record) return notFound('Approval was not found.');
@@ -116,6 +127,7 @@ export class ApprovalService {
     const status = this.statusOf(record, now);
     const allowedScopes = effectiveCliApprovalScopes(record);
     return {
+      source: 'mcp_aql',
       approval_id: record.requestId,
       session_id: sessionId,
       status,

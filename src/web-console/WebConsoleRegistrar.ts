@@ -1,6 +1,8 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { connectedSessionHistory } from './modules/runtime-sessions/ConnectedSessionHistory.js';
 import type { IAuthProvider } from '../auth/IAuthProvider.js';
+import { GatewayLinks } from './modules/supervision/SupervisionGatewayClient.js';
+import { startGatewayNotifications } from './modules/supervision/GatewayNotifications.js';
 import { createCompanionRouter } from './modules/companion/CompanionRouter.js';
 import { CompanionAuthChallengeStore, CompanionChallengeRetentionStore } from './modules/companion/CompanionAuthChallengeStore.js';
 import { AuthChallenges } from './modules/companion/AuthChallenges.js';
@@ -356,6 +358,7 @@ export interface WebConsoleRegistrarOptions {
   readonly portfolioSyncWorkerLeaseDurationMs?: number;
   readonly portfolioSyncWorkerBatchSize?: number;
   readonly reportPortfolioSyncWorkerError?: (error: unknown) => void;
+  readonly gatewayLinks?: GatewayLinks;
   readonly approvalStore?: SessionApprovalStore | null;
   readonly approvalEventSink?: ISessionApprovalEventSink | null;
   readonly executionReader?: SessionExecutionReader | null;
@@ -547,7 +550,8 @@ export class WebConsoleRegistrar {
     return { challenges, ingest };
   }
 
-  private companionMount(container: DiContainerFacade, identity: IConsoleIdentityResolver, windows: IRateLimitStore | null) {
+  private companionMount(container: DiContainerFacade, identity: IConsoleIdentityResolver,
+    windows: IRateLimitStore | null, gatewayLinks: GatewayLinks, approvals?: PostgresCompanionApprovalStore) {
     if (!env.DOLLHOUSE_COMPANION_API_ENABLED || !this.options.enableApiV1Mount) return {};
     if (!windows || !container.hasRegistration('AuthProvider')) {
       throw new Error('Companion API requires AuthProvider and RateLimitStore');
@@ -558,20 +562,19 @@ export class WebConsoleRegistrar {
       ? container.resolve<DatabaseInstance>('DatabaseInstance') : undefined;
     const devices = appDb ? new CompanionDeviceStore(appDb) : undefined;
     const system = resolveConsoleDatabase(container);
-    const auditHmac = container.hasRegistration('AuditHmacResolver')
-      ? container.resolve<AdminAuditHmacKeyResolver>('AuditHmacResolver') : undefined;
-    const approvals = appDb && system ? new PostgresCompanionApprovalStore(appDb, system, auditHmac) : undefined;
     const companionPush = devices ? new ApnsPushDispatcher(devices) : undefined;
     const { challenges, ingest } = this.companionPushServices(appDb, system, companionPush, windows);
     if (companionPush) container.register('ApprovalNotifier', () => createApprovalNotifier(companionPush));
     if (companionPush && container.hasRegistration('LifecycleService')) {
+      const stopNotifications = startGatewayNotifications(gatewayLinks, companionPush, windows);
       container.resolve<LifecycleService>('LifecycleService').registerCleanup(() => {
+        stopNotifications();
         ingest?.alerts.close();
         companionPush.close();
       });
     }
     return {
-      companionRouter: createCompanionRouter({ auth, identity, windows, devices, approvals, ingest, challenges }),
+      companionRouter: createCompanionRouter({ auth, identity, windows, devices, approvals, ingest, challenges, gatewayLinks }),
       companionTokens: ingest && { store: ingest.tokens, windows },
       qrLoginRouter: qrLoginRouter(challenges, windows), companionChallenges: challenges, companionPush,
     };
@@ -935,7 +938,13 @@ export class WebConsoleRegistrar {
     const sessionExecutionReader = resolveSessionExecutionReader(container, database, this.options);
     const sessionGatekeeperReader = resolveSessionGatekeeperReader(container, database, this.options);
     const protectedCorrelationRateLimitStore = resolveRateLimitStore(container);
-    const { companionTokens, ...companion } = this.companionMount(container, stores.identityResolver, protectedCorrelationRateLimitStore);
+    const gatewayLinks = this.options.gatewayLinks ?? new GatewayLinks(env.DOLLHOUSE_SUPERVISION_GATEWAY_LINKS);
+    // Reuse the RLS-scoped bulk query, even when mobile access is disabled.
+    const accountApprovals = database && container.hasRegistration('DatabaseInstance')
+      ? new PostgresCompanionApprovalStore(container.resolve<DatabaseInstance>('DatabaseInstance'),
+        database, resolveOptionalAuditHmacResolver(container)) : undefined;
+    const { companionTokens, ...companion } = this.companionMount(container, stores.identityResolver,
+      protectedCorrelationRateLimitStore, gatewayLinks, accountApprovals);
     const hostedHooks = this.registerHostedHooks(container, registry, database, stores, sessionActivationStateAdapter, sessionExecutionReader, opaqueValueHmacKey);
     const billing = await this.registerBilling(container, registry, database, stores);
     const telemetryQuery = resolveTelemetryQuery(container, database, this.options);
@@ -1094,6 +1103,8 @@ export class WebConsoleRegistrar {
       now: this.options.now,
     }));
     registerRouteModule(registry, this.options, 'approvals', () => createApprovalModule({
+      gatewayLinks,
+      pendingByUser: accountApprovals && (userId => accountApprovals.listPendingAcrossSessions(userId, 100)),
       runtimeStore: stores.runtimeSessionControlStore,
       approvalStore: sessionApprovalStore,
       eventSink: sessionApprovalEventSink,

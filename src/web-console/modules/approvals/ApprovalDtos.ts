@@ -9,6 +9,7 @@ export type ConsoleApprovalStatus =
 export type ConsoleApprovalScope = 'once' | 'session' | 'input_session';
 
 export interface SessionApprovalDto {
+  readonly source: 'mcp_aql' | 'supervision_gateway';
   readonly entry_point?: IntegrationEntryPoint;
   readonly approval_id: string;
   readonly session_id: string;
@@ -29,5 +30,6 @@ export interface SessionApprovalDto {
 }
 
 export interface SessionApprovalListDto {
+  readonly gateway_unavailable?: boolean;
   readonly approvals: readonly SessionApprovalDto[];
 }

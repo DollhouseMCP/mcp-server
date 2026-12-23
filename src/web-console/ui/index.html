@@ -16,6 +16,7 @@
   <link rel="stylesheet" href="operations.css">
   <link rel="stylesheet" href="integrations.css">
   <link rel="stylesheet" href="console-data-list.css">
+  <link rel="stylesheet" href="supervision-gateway.css">
   <link rel="stylesheet" href="audit.css">
   <link rel="stylesheet" href="security-admin.css">
   <link rel="stylesheet" href="accounts-admin.css">
@@ -76,6 +77,7 @@
           <button class="console-tab" data-tab="portfolio" hidden>Portfolio</button>
           <button class="console-tab" data-tab="sessions" hidden>Sessions</button>
           <button class="console-tab" data-tab="logs" hidden>Logs</button>
+          <button class="console-tab" data-tab="gateway" hidden>Supervision Gateway</button>
           <button class="console-tab" data-tab="integrations" hidden>Integrations</button>
           <button class="console-tab" data-tab="billing" hidden>Billing &amp; Plan</button>
           <!-- Admin-only: each revealed by app.js only while elevated AND holding the matching capability. -->
@@ -103,6 +105,7 @@
       <section id="tab-logs" class="tab-panel" hidden aria-label="Logs">
         <div class="panel-placeholder">Loading logs…</div>
       </section>
+      <section id="tab-gateway" class="tab-panel" hidden aria-label="Supervision Gateway"></section>
       <section id="tab-integrations" class="tab-panel" hidden aria-label="Integrations">
         <div class="panel-placeholder">Loading integrations…</div>
       </section>

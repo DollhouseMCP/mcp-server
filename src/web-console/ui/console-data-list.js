@@ -269,6 +269,11 @@ export class ConsoleDataList {
     }
   }
 
+  applyFilters(filters) {
+    for (const [key, { input }] of this.inputs) input.value = filters[key] ?? '';
+    this.resetPage();
+  }
+
   resetPage(delay = 0) {
     this.cursor = null;
     this.hasNext = false;
@@ -433,12 +438,9 @@ export class ConsoleDataList {
     }
     const top = row.getBoundingClientRect().top;
     this.closeDetail();
-    const detail = element('tr', 'data-list-detail');
-    const cell = detail.insertCell();
-    cell.colSpan = row.cells.length;
+    const { detail, cell } = this.mountDetail(row);
     cell.setAttribute('aria-live', 'polite');
     cell.textContent = 'Loading record…';
-    row.after(detail);
     open.textContent = 'Close';
     open.setAttribute('aria-expanded', 'true');
     row.classList.add('is-open');
@@ -446,6 +448,22 @@ export class ConsoleDataList {
     const controller = new AbortController();
     this.detail = { controller, detail, row, open };
     void this.loadDetail(item, cell, controller.signal);
+  }
+
+  mountDetail(row) {
+    if (this.config.drawer) {
+      const detail = element('aside', 'data-list-drawer');
+      detail.setAttribute('aria-label', this.config.label + ' detail');
+      const cell = element('div');
+      detail.append(button('Close details', () => this.closeDetail(true)), cell);
+      this.viewport.after(detail);
+      return { detail, cell };
+    }
+    const detail = element('tr', 'data-list-detail');
+    const cell = detail.insertCell();
+    cell.colSpan = row.cells.length;
+    row.after(detail);
+    return { detail, cell };
   }
 
   async loadDetail(item, cell, signal) {

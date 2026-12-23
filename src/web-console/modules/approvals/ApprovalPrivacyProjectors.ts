@@ -18,6 +18,7 @@ export function projectSessionApproval(value: unknown): SessionApprovalDto {
   const input = asRecord(value);
   return {
     ...(isIntegrationEntryPoint(input.entry_point) ? { entry_point: input.entry_point } : {}),
+    source: input.source === 'supervision_gateway' ? 'supervision_gateway' : 'mcp_aql',
     approval_id: stringField(input.approval_id),
     session_id: stringField(input.session_id),
     status: approvalStatus(input.status),
@@ -40,6 +41,7 @@ export function projectSessionApproval(value: unknown): SessionApprovalDto {
 export function projectSessionApprovalList(value: unknown): SessionApprovalListDto {
   const input = asRecord(value);
   return {
+    ...(input.gateway_unavailable === true ? { gateway_unavailable: true } : {}),
     approvals: Array.isArray(input.approvals)
       ? input.approvals.map(projectSessionApproval)
       : [],

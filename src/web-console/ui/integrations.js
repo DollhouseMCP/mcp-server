@@ -22,6 +22,7 @@ let notify = () => {};
 let hasRoute = noConsoleRoute;
 let descriptorManager;
 let companionPanel;
+let gatewayLinked = false;
 let loadController;
 let loadVersion = 0;
 let globalListenersBound = false;
@@ -38,6 +39,7 @@ const state = {
 
 export async function init(panelEl, ctx = {}) {
   host = panelEl;
+  gatewayLinked = ctx.gatewayLinked === true;
   notify = ctx.toast || notify;
   hasRoute = ctx.hasRoute || hasRoute;
   closeCompanion();
@@ -184,7 +186,16 @@ function renderConnections() {
     : `<div class="int-grid">${providers.map(providerCard).join('')}</div>`;
   body.innerHTML = `
     ${state.catalogError ? '<div class="int-notice int-notice--error">Some integration status information could not be loaded.</div>' : ''}
-    ${catalogMarkup}`;
+    ${catalogMarkup}
+    ${gatewayCard()}`;
+}
+
+function gatewayCard() {
+  if (!hasRoute('GET', '/me/supervision-gateway/link')) return '';
+  const message = gatewayLinked
+    ? 'Connected. Open Supervision Gateway to review usage, approvals and traces.'
+    : 'Optional. Ask your administrator to link your account using the gateway HTTPS origin, tenant ID and integration token in the server configuration.';
+  return `<aside class="gateway-card"><strong>AI Supervision Gateway</strong><p>${message}</p></aside>`;
 }
 
 function providerCatalog() {

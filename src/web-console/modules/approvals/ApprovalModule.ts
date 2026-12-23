@@ -4,6 +4,9 @@ import type {
   ConsoleRequest,
 } from '../../platform/ConsolePlatformTypes.js';
 import type { IRuntimeSessionControlStore } from '../../services/runtime/IRuntimeSessionControlStore.js';
+import { gatewayRoutes } from '../supervision/GatewayRoutes.js';
+import type { GatewayLinks } from '../supervision/SupervisionGatewayClient.js';
+import type { SessionApprovalDto } from './ApprovalDtos.js';
 import { ApprovalService } from './ApprovalService.js';
 import { projectSessionApproval, projectSessionApprovalList } from './ApprovalPrivacyProjectors.js';
 import type { ISessionApprovalEventSink } from './ApprovalEvents.js';
@@ -12,6 +15,8 @@ import type { SessionApprovalStore } from './ApprovalStore.js';
 const SELF_CAPABILITY = 'console:self';
 
 export interface ApprovalModuleOptions {
+  readonly gatewayLinks?: GatewayLinks;
+  readonly pendingByUser?: (userId: string) => Promise<SessionApprovalDto[]>;
   readonly runtimeStore: IRuntimeSessionControlStore;
   readonly approvalStore: SessionApprovalStore;
   readonly eventSink?: ISessionApprovalEventSink | null;
@@ -29,6 +34,8 @@ export function createApprovalModule(options: ApprovalModuleOptions): ConsoleMod
       schemaId: 'console.session.approval.decided.v1',
     }],
     routes: [
+      ...(options.gatewayLinks ? gatewayRoutes(options.gatewayLinks,
+        options.pendingByUser ?? (userId => pendingForUser(options, userId))) : []),
       {
         method: 'GET',
         path: '/api/v1/me/sessions/:session_id/approvals',
@@ -73,6 +80,16 @@ export function createApprovalModule(options: ApprovalModuleOptions): ConsoleMod
       },
     ],
   };
+}
+
+async function pendingForUser(options: ApprovalModuleOptions, userId: string) {
+  const now = options.now?.() ?? new Date();
+  const sessions = await options.runtimeStore.listPresenceByUser(userId, { now, limit: 500 });
+  const records = await Promise.all(sessions.map(async ({ sessionId }) => {
+    const approvals = await options.approvalStore.list(userId, sessionId);
+    return approvals.filter(item => !item.consumed).map(item => ApprovalService.toDto(sessionId, item, now));
+  }));
+  return records.flat().filter(item => item.status === 'pending');
 }
 
 function withSessionId(
