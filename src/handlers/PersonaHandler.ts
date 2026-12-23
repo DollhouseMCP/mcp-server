@@ -246,16 +246,9 @@ export class PersonaHandler {
    * Extracted from index.ts:692-702
    */
   async reloadPersonas() {
-    await this.personaManager.reload();
-    const personas = await this.personaManager.list();
-    return {
-      content: [
-        {
-          type: "text",
-          text: `${this.indicatorService.getPersonaIndicator()}🔄 Reloaded ${personas.length} personas`,
-        },
-      ],
-    };
+    const result = await this.personaManager.reloadPersonas();
+    const indicator = this.indicatorService.getPersonaIndicator();
+    return { ...result, content: result.content.map(item => ({ ...item, text: indicator + item.text })) };
   }
 
   /**

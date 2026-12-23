@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import request from 'supertest';
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import type { GatewayLinks } from '../../../../src/web-console/modules/supervision/SupervisionGatewayClient.js';
+import { gatewayFixture } from '../../../helpers/web-console/gatewayFixture.js';
+import { pushKey } from '../../../helpers/web-console/companionPush.js';
 import { instrumentAuthProvider } from '../../../../src/auth/instrumentAuthProvider.js';
 import { PerformanceMonitor } from '../../../../src/utils/PerformanceMonitor.js';
 import { env, envSchema } from '../../../../src/config/env.js';
@@ -22,8 +25,8 @@ const registration = {
 };
 const originalFlag = env.DOLLHOUSE_COMPANION_API_ENABLED;
 
-function fixture() {
-  let userId: string = randomUUID();
+function fixture(gatewayLinks?: GatewayLinks, account: string = randomUUID()) {
+  let userId: string = account;
   const claims: AuthClaims = {
     sub: 'mobile', scopes: ['companion:mobile'], credentialBinding: { clientId: 'dollhouse-companion' },
   };
@@ -53,7 +56,7 @@ function fixture() {
     find: jest.fn<PostgresCompanionApprovalStore['find']>(async () => null),
     decide: jest.fn<PostgresCompanionApprovalStore['decide']>(),
   };
-  const companionRouter = createCompanionRouter({ auth: instrumentAuthProvider(auth, new PerformanceMonitor()), identity, windows, devices, approvals });
+  const companionRouter = createCompanionRouter({ auth: instrumentAuthProvider(auth, new PerformanceMonitor()), identity, windows, devices, approvals, gatewayLinks });
   const app = createStreamableHttpApp({ host: '127.0.0.1', allowedHosts: ['127.0.0.1', 'example.test'], companionRouter });
   const call = () => request(app).get(path).set('Authorization', 'Bearer fixture');
   return { app, auth, claims, identity, windows, userId, call, devices, approvals, row, switchUser: (id: string) => { userId = id; } };
@@ -69,6 +72,46 @@ describe('Native Companion API', () => {
   const listPath = '/api/v1/companion/approvals';
   const detail = '/api/v1/companion/sessions/s/approvals/a';
   const mobile = { Authorization: 'Bearer fixture' };
+
+  it('routes scoped mobile decisions only to the linked gateway and preserves conflicts', async () => {
+    const account = randomUUID();
+    const gateway = await gatewayFixture(account);
+    try {
+      const { app, approvals, switchUser } = fixture(gateway.links, account);
+      const client = request(app);
+      const path = '/api/v1/companion/sessions/s/approvals/gateway-hold';
+      const queue = await client.get(listPath).set(mobile).expect(200);
+      expect(queue.body.approvals).toMatchObject([{ source: 'supervision_gateway', approval_id: 'gateway-hold',
+        tool_name: 'Inspect, Publish' }]);
+      await client.get(path).set(mobile).expect(200);
+      const submit = (action: string) => client.post(path + '/' + action).set(mobile).set('Idempotency-Key', randomUUID());
+      await submit('approve').send({ scope: 'session' }).expect(400);
+      await submit('deny').send({}).expect(200);
+      expect(JSON.parse(gateway.calls.at(-1)!.body)).toEqual({
+        decision: 'deny', actor: account, source: 'companion', reason: 'Denied via Companion',
+      });
+      expect(gateway.calls.at(-1)!.headers['x-console-signature']).toMatch(/^[a-f0-9]{64}$/u);
+      await submit('approve').send({ scope: 'once', reason: '  ' }).expect(200);
+      expect(JSON.parse(gateway.calls.at(-1)!.body)).toEqual({
+        decision: 'approve', actor: account, source: 'companion', reason: 'Approved via Companion',
+      });
+      await submit('deny').send({ reason: '  Missing evidence  ' }).expect(200);
+      expect(JSON.parse(gateway.calls.at(-1)!.body)).toEqual({
+        decision: 'deny', actor: account, source: 'companion', reason: 'Missing evidence',
+      });
+      await submit('approve').send({ reason: '確'.repeat(513) }).expect(200);
+      expect(JSON.parse(gateway.calls.at(-1)!.body).reason).toBe('確'.repeat(512));
+      gateway.options.conflict = true;
+      await submit('approve').send({ scope: 'once' }).expect(409, { code: 'confirmation_not_pending' });
+      switchUser(randomUUID());
+      const count = gateway.calls.length;
+      await submit('deny').send({}).expect(404);
+      expect(gateway.calls).toHaveLength(count);
+      expect(approvals.decide).not.toHaveBeenCalled();
+    } finally {
+      gateway.close();
+    }
+  });
 
   it('requires instrumented mobile consent for every approval route', async () => {
     const { app, auth, claims, approvals } = fixture();
@@ -167,6 +210,27 @@ describe('Native Companion API', () => {
       .send({ ...registration, ...invalid }).expect(400);
     expect(res.body).toEqual({ code: 'invalid_device' });
     expect(devices.register).not.toHaveBeenCalled();
+  });
+
+  it('accepts a strict public push key independently of the signing credential', async () => {
+    const { app, devices, userId } = fixture();
+    const key = pushKey('key-1.v2_mobile');
+    const send = (push_encryption_key: unknown) => request(app).post(devicesPath).set(mobile)
+      .send({ ...registration, push_encryption_key });
+    for (const patch of [{ alg: 'other' }, { key_id: '' }, { key_id: 'a/b' }, { key_id: 'k'.repeat(65) },
+      { public_key: 'A'.repeat(43) }, { public_key: 'x'.repeat(42) }, { public_key: 'x'.repeat(43) },
+      { public_key: key.public_key + '=' }, { public_key: undefined }, { secret: 'private' }]) {
+      await send({ ...key, ...patch }).expect(400, { code: 'invalid_device' });
+    }
+    await send(null).expect(400);
+    expect(devices.register).not.toHaveBeenCalled();
+    await send(key).expect(200);
+    expect(devices.register).toHaveBeenCalledWith(userId, expect.objectContaining({ push_encryption_key: key }));
+  });
+
+  it('returns a non-cacheable unavailable response when ingest is disabled', async () => {
+    await request(fixture().app).get('/api/v1/companion/events/push-keys')
+      .expect('Cache-Control', 'no-store').expect(503, { code: 'companion_unavailable' });
   });
 
   it('accepts only complete P-256 public signing credentials and rejects private key material', async () => {

@@ -1,8 +1,10 @@
-import { json, Router, type RequestHandler } from 'express';
+import { json, Router, type RequestHandler, type Response } from 'express';
 import { z } from 'zod';
 import type { ApnsPushDispatcher } from './ApnsPushDispatcher.js';
 import { rejectRequest, reserveRequest, secureTransport, type CompanionAuthOptions } from './CompanionAuthMiddleware.js';
 import type { CompanionIngestTokenStore } from './CompanionIngestTokenStore.js';
+import type { CompanionDeviceStore } from './CompanionDeviceStore.js';
+import { encryptedPayloads } from './PushEncryption.js';
 import { SecurityMonitor } from '../../../security/securityMonitor.js';
 import type { RecentAlerts } from './RecentAlerts.js';
 
@@ -13,8 +15,10 @@ function text(max: number) {
     .transform(value => value.normalize('NFC').trim()).pipe(z.string().min(1).max(max));
 }
 
-const tokenRequest = z.strictObject({
-  label: text(128),
+export const tokenRequest = z.strictObject({
+  // Reject separators before trim can hide them at either end of a label.
+  label: z.string().regex(/^[^\p{Zl}\p{Zp}]+$/u).pipe(text(128))
+    .refine(label => !/dhc_ing_[A-Za-z0-9_-]{43}/u.test(label)),
   source_scope: source,
   expires_in_days: z.number().int().min(1).max(365).default(30),
 });
@@ -33,26 +37,35 @@ function safeLink(value: string): boolean {
     label.length > 0 && label.length <= 63 && !label.startsWith('-') && !label.endsWith('-'));
 }
 
-const integrationEvent = z.strictObject({
+const eventFields = {
   source,
   event_id: z.string().min(1).max(128).regex(/^[A-Za-z0-9._:~-]+$/u),
+  category: z.literal('INTEGRATION_ALERT').default('INTEGRATION_ALERT'),
+};
+
+const integrationEvent = z.strictObject({
+  ...eventFields,
   title: text(120),
   subtitle: text(120).optional(),
   body: text(500),
   thread_id: text(128).optional(),
   deep_link_url: z.string().refine(safeLink).optional(),
-  category: z.literal('INTEGRATION_ALERT').default('INTEGRATION_ALERT'),
 });
 
-export type IntegrationEvent = z.infer<typeof integrationEvent>;
-export type IntegrationAlert = Omit<IntegrationEvent, 'category' | 'event_id'> & {
+const encryptedEvent = z.strictObject({ ...eventFields, encrypted_payloads: encryptedPayloads });
+export type IntegrationEvent = z.infer<typeof integrationEvent> | z.infer<typeof encryptedEvent>;
+export type IntegrationAlert = Omit<z.infer<typeof integrationEvent>, 'category' | 'event_id'> & {
   alert_id: string;
   created_at: string;
+};
+export type EncryptedAlert = Pick<IntegrationAlert, 'alert_id' | 'source' | 'created_at'> & {
+  encrypted: true;
+  encrypted_payloads: z.infer<typeof encryptedPayloads>;
 };
 
 export interface IngestOptions {
   tokens: Pick<CompanionIngestTokenStore, 'mint' | 'list' | 'revoke' | 'authenticate'>;
-  push: Pick<ApnsPushDispatcher, 'dispatch'>;
+  push: Pick<ApnsPushDispatcher, 'dispatch' | 'dispatchEncrypted'>;
   alerts: RecentAlerts;
 }
 
@@ -94,23 +107,64 @@ function producerAuth(options: IngestOptions, windows: CompanionAuthOptions['win
     if (!await reserveRequest(windows, principal.userId, 'companion:ingest')) {
       return rejectRequest(res, 429, 'ingest_rate_limited');
     }
-    if (!req.is('application/json')) return rejectRequest(res, 415, 'json_required');
+    if (req.method === 'POST' && !req.is('application/json')) return rejectRequest(res, 415, 'json_required');
     res.locals.producer = principal;
     next();
   };
 }
 
-export function ingestHandlers(options: IngestOptions, windows: CompanionAuthOptions['windows']): RequestHandler[] {
-  return [producerAuth(options, windows), json({ limit: '8kb', inflate: false }), async (req, res) => {
-    const input = integrationEvent.safeParse(req.body);
+type Devices = Pick<CompanionDeviceStore, 'list'>;
+
+async function activeKeys(devices: Devices, userId: string) {
+  const rows = await devices.list(userId);
+  return rows.flatMap(({ device_id, push_encryption_key: key }) => key
+    ? [{ device_id, key_id: key.key_id, alg: key.alg, public_key: key.public_key }] : []);
+}
+
+const eventJson = json({
+  limit: '64kb', inflate: false,
+  verify: (_req, res, buffer) => { (res as Response).locals.eventBytes = buffer.length; },
+});
+
+async function acceptEvent(options: IngestOptions, devices: Devices | undefined, res: Response, event: IntegrationEvent) {
+  const { userId, sourceScope } = res.locals.producer;
+  if (sourceScope !== 'generic' && sourceScope !== event.source) {
+    return rejectRequest(res, 403, 'source_scope_mismatch');
+  }
+  const encrypted = 'encrypted_payloads' in event;
+  if (encrypted && !devices) return rejectRequest(res, 503, 'companion_unavailable');
+  const keys = encrypted && devices ? await activeKeys(devices, userId) : [];
+  const result = options.alerts.accept(userId, event, keys);
+  if (!result) return encrypted ? rejectRequest(res, 400, 'invalid_event') : rejectRequest(res, 413, 'alert_too_large');
+  if (result.push && 'encrypted' in result.push) await options.push.dispatchEncrypted(userId, result.push);
+  else if (result.push) await options.push.dispatch(userId, result.push);
+  res.json({ accepted: true, deduplicated: !result.push, alert_id: result.alert_id });
+}
+
+export function producerRouter(options: IngestOptions | undefined, windows: CompanionAuthOptions['windows'], devices?: Devices) {
+  const router = Router();
+  const unavailable: RequestHandler = (_req, res) => {
+    res.locals.ingest = true;
+    res.set('Cache-Control', 'no-store');
+    rejectRequest(res, 503, 'companion_unavailable');
+  };
+  if (!options) {
+    router.get('/push-keys', unavailable);
+    router.post('/ingest', unavailable);
+    return router;
+  }
+  const authenticate = producerAuth(options, windows);
+  if (devices) {
+    router.get('/push-keys', authenticate, async (_req, res) => {
+      res.json({ push_keys: await activeKeys(devices, res.locals.producer.userId) });
+    });
+  } else router.get('/push-keys', unavailable);
+  router.post('/ingest', authenticate, eventJson, async (req, res) => {
+    const encrypted = Object.hasOwn(req.body ?? {}, 'encrypted_payloads');
+    if (!encrypted && res.locals.eventBytes > 8192) return rejectRequest(res, 413, 'request_too_large');
+    const input = (encrypted ? encryptedEvent : integrationEvent).safeParse(req.body);
     if (!input.success) return rejectRequest(res, 400, 'invalid_event');
-    const { userId, sourceScope } = res.locals.producer;
-    if (sourceScope !== 'generic' && sourceScope !== input.data.source) {
-      return rejectRequest(res, 403, 'source_scope_mismatch');
-    }
-    const result = options.alerts.accept(userId, input.data);
-    if (!result) return rejectRequest(res, 413, 'alert_too_large');
-    if (result.push) await options.push.dispatch(userId, result.push);
-    res.json({ accepted: true, deduplicated: !result.push, alert_id: result.alert_id });
-  }];
+    return acceptEvent(options, devices, res, input.data);
+  });
+  return router;
 }

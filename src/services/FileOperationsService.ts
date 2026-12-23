@@ -84,7 +84,18 @@ export interface FileOperationsConfig {
   maxFileSize?: number;
 }
 
+export async function createExclusiveBytes(destination: string, bytes: Buffer, created: () => void): Promise<void> {
+  const handle = await fs.open(destination, 'wx');
+  try {
+    created();
+    await handle.writeFile(bytes);
+  } finally {
+    await handle.close();
+  }
+}
+
 export interface IFileOperationsService {
+  createExclusiveBytes(destination: string, bytes: Buffer, created: () => void): Promise<void>;
   /**
    * Read a file securely with atomic locking
    * @param filePath - Absolute path to file
@@ -503,6 +514,11 @@ export class FileOperationsService implements IFileOperationsService {
     } finally {
       await handle.close();
     }
+  }
+
+  async createExclusiveBytes(destination: string, bytes: Buffer, created: () => void): Promise<void> {
+    const target = await this.enforceWriteAllowlist(destination, 'copyFile:destination');
+    await createExclusiveBytes(target, bytes, created);
   }
 
   async copyFile(sourcePath: string, destPath: string, options: FileCopyOptions = {}): Promise<void> {

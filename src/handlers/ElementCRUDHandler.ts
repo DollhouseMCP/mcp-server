@@ -1,7 +1,7 @@
 import {withMemoryManager, type ElementManagerLookup} from '../elements/ElementManagerLookup.js';
 import { ElementRequestValidationError } from '../services/validation/ElementRequestValidationError.js';
 import type { PolicyReport, PolicyReadFailure } from '../services/policy/PolicyReport.js';
-import type { CollectionReport } from '../elements/base/CollectionReport.js';
+import { collectionReportEvidence, collectionReportNotice, type CollectionReport } from '../elements/base/CollectionReport.js';
 import { ElementIndeterminateError, ElementReadError, clientReadFailureReason, type ElementReadFailure } from '../elements/base/ElementReadError.js';
 import { PolicyUnavailableError } from '../services/policy/PolicyUnavailableError.js';
 import { ValidationError } from '../security/errors.js';
@@ -393,19 +393,15 @@ export class ElementCRUDHandler {
    * Validate an element
    * Extracted from index.ts:1941-2054 (114 lines - exact copy)
    */
-  async validateElement(args: {name: string; type: string; strict?: boolean}) {
+  async validateElement(args: {name: string; type: string; strict?: boolean}, scope?: InstructionOptions) {
     if (!this.memoryProvider) {
       this.operationCheck?.();
-      return this.performValidateElement(args);
+      return validateElementCommand(this.getContext(), args, scope);
     }
     const bound = await this.bindMemoryOperation();
-    const result = await bound.performValidateElement(args);
+    const result = await validateElementCommand(bound.getContext(), args, scope);
     bound.operationCheck?.();
     return result;
-  }
-
-  private async performValidateElement(args: {name: string; type: string; strict?: boolean}) {
-    return validateElementCommand(this.getContext(), args);
   }
 
   /**
@@ -1398,73 +1394,14 @@ export class ElementCRUDHandler {
       // Normalize the type to handle both plural and singular forms
       const normalizedType = this.normalizeElementType(type);
 
-      switch (normalizedType) {
-        case ElementType.PERSONA:
-          return this.personaManager.reloadPersonas();
-
-        case ElementType.SKILL: {
-          this.skillManager.clearCache();
-          const skills = await this.skillManager.list();
-          return {
-            content: [{
-              type: "text",
-              text: `🔄 Reloaded ${skills.length} skills from portfolio`
-            }]
-          };
-        }
-
-        case ElementType.TEMPLATE: {
-          // Template manager doesn't have clearCache, just list
-          const templates = await this.templateManager.list();
-          return {
-            content: [{
-              type: "text",
-              text: `🔄 Reloaded ${templates.length} templates from portfolio`
-            }]
-          };
-        }
-
-        case ElementType.AGENT: {
-          // Agent manager doesn't have clearCache, just list
-          const agents = await this.agentManager.list();
-          return {
-            content: [{
-              type: "text",
-              text: `🔄 Reloaded ${agents.length} agents from portfolio`
-            }]
-          };
-        }
-
-        case ElementType.MEMORY: {
-          // Memory manager doesn't have clearCache, just list
-          const memories = await this.memoryManager.list();
-          return {
-            content: [{
-              type: "text",
-              text: `🔄 Reloaded ${memories.length} memories from portfolio`
-            }]
-          };
-        }
-
-        case ElementType.ENSEMBLE: {
-          // Ensemble manager doesn't have clearCache, just list
-          const ensembles = await this.ensembleManager.list();
-          return {
-            content: [{
-              type: "text",
-              text: `🔄 Reloaded ${ensembles.length} ensembles from portfolio`
-            }]
-          };
-        }
-
-        default:
-          return {
-            content: [{
-              type: "text",
-              text: `❌ Unknown element type '${type}'`
-            }]
-          };
-      }
+      if (normalizedType === ElementType.PERSONA) return await this.personaManager.reloadPersonas();
+      const manager = this.getManagerForType(normalizedType);
+      if (!manager) return { content: [{ type: 'text', text: `❌ Unknown element type '${type}'` }] };
+      if (normalizedType === ElementType.SKILL) this.skillManager.clearCache();
+      const report = await manager.listReport();
+      const summary = `🔄 Reloaded ${report.items.length} ${normalizedType} from portfolio`;
+      const text = report.complete ? summary : [report.items.length ? summary : '', collectionReportNotice(report)].filter(Boolean).join('\n');
+      return { content: [{ type: 'text', text }], ...collectionReportEvidence(report) };
     } catch (error) {
       logger.error(`Failed to reload ${type}:`, error);
       return {

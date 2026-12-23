@@ -10,5 +10,5 @@
     "inlineSources": false,
     "types": ["node"]
   },
-  "include": ["../../src/cli/permission-hooks.ts"]
+  "include": ["../../src/cli/permission-hooks.ts", "companion.ts"]
 }

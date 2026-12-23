@@ -4,7 +4,8 @@ import { importPKCS8, SignJWT } from 'jose';
 import { env, type Env } from '../../../config/env.js';
 import { logger } from '../../../utils/logger.js';
 import type { CompanionDeviceStore } from './CompanionDeviceStore.js';
-import type { IntegrationAlert } from './CompanionIngestRouter.js';
+import type { EncryptedAlert, IntegrationAlert } from './CompanionIngestRouter.js';
+import { matchesPushKey, type EncryptedPayload } from './PushEncryption.js';
 
 type Settings = Partial<Pick<Env, 'DOLLHOUSE_APNS_TEAM_ID' | 'DOLLHOUSE_APNS_KEY_ID' | 'DOLLHOUSE_APNS_BUNDLE_ID'
   | 'DOLLHOUSE_APNS_PRIVATE_KEY' | 'DOLLHOUSE_APNS_PRIVATE_KEY_FILE' | 'DOLLHOUSE_APNS_ENVIRONMENT'>>;
@@ -19,6 +20,7 @@ export interface ApnsAlert {
   category?: 'GATEKEEPER_APPROVAL' | 'INTEGRATION_ALERT' | 'AUTH_MFA_CHALLENGE';
   interruptionLevel?: 'time-sensitive';
   userInfo?: (IntegrationAlert & { url?: string }) | { challenge_id: string; url: string } | {
+    source?: 'supervision_gateway';
     approval_id: string; session_id: string; tool_name: string; risk_level: string; expires_at: string;
   };
   collapseId?: string;
@@ -32,6 +34,18 @@ export function apnsPayload(alert: ApnsAlert): string {
     category: alert.category,
     'interruption-level': alert.interruptionLevel ?? (alert.timeSensitive ? 'time-sensitive' : undefined),
   } });
+}
+
+export function encryptedApnsPayload(alert: Pick<EncryptedAlert, 'source' | 'alert_id' | 'created_at'>,
+  { alg, key_id, epk, nonce, ct }: EncryptedPayload): string {
+  return JSON.stringify({
+    aps: {
+      alert: { title: 'Dollhouse', body: 'New encrypted alert' },
+      'mutable-content': 1, sound: 'default', category: 'INTEGRATION_ALERT',
+    },
+    alert_id: alert.alert_id, source: alert.source, created_at: alert.created_at,
+    dollhouse_e2ee: { v: 1, alg, key_id, epk, nonce, ct },
+  });
 }
 
 const REFRESH_SECONDS = 45 * 60;
@@ -123,6 +137,10 @@ export class ApnsPushDispatcher {
     this.config = configuration(settings);
   }
 
+  get enabled(): boolean {
+    return !!this.config && !this.closed;
+  }
+
   close(): void {
     this.closed = true;
     this.session?.close();
@@ -139,7 +157,8 @@ export class ApnsPushDispatcher {
     return this.session;
   }
 
-  private async deliver(config: Config, target: Target, alert: ApnsAlert, payload: string): Promise<boolean> {
+  private async deliver(config: Config, target: Target, alert: Pick<ApnsAlert, 'collapseId' | 'expiration'>,
+    payload: string): Promise<boolean> {
     const headers = {
       ':method': 'POST', ':path': '/3/device/' + target.token,
       authorization: 'bearer ' + await config.providerToken(),
@@ -158,14 +177,31 @@ export class ApnsPushDispatcher {
   async dispatch(userId: string, alert: ApnsAlert): Promise<number> {
     if (!this.config || this.closed) return 0;
     const payload = apnsPayload(alert);
+    return this.dispatchTo(alert, () => payload, config => alert.category === 'AUTH_MFA_CHALLENGE'
+      ? this.devices.deliveryTargets(userId, config.environment, true)
+      : this.devices.deliveryTargets(userId, config.environment));
+  }
+
+  async dispatchEncrypted(userId: string, alert: EncryptedAlert): Promise<number> {
+    const recipients = new Map(alert.encrypted_payloads.map(item => [item.device_id, item]));
+    // Recheck the active registration in the APNs environment after ingest, including rotation.
+    return this.dispatchTo({ collapseId: alert.alert_id }, target => {
+      const item = recipients.get(target.id);
+      if (!item || !matchesPushKey(item, target.pushKey)) return undefined;
+      const payload = encryptedApnsPayload(alert, item);
+      return Buffer.byteLength(payload) <= 4096 ? payload : undefined;
+    }, config => this.devices.deliveryTargets(userId, config.environment, false, [...recipients.keys()]));
+  }
+
+  private async dispatchTo(alert: Pick<ApnsAlert, 'collapseId' | 'expiration'>,
+    payloadFor: (target: Target) => string | undefined, load: (config: Config) => Promise<Target[]>): Promise<number> {
+    if (!this.config || this.closed) return 0;
     let delivered = 0;
     try {
-      const targets = alert.category === 'AUTH_MFA_CHALLENGE'
-        ? await this.devices.deliveryTargets(userId, this.config.environment, true)
-        : await this.devices.deliveryTargets(userId, this.config.environment);
-      for (const target of targets) {
+      for (const target of await load(this.config)) {
         if (this.closed) break;
-        if (await this.deliver(this.config, target, alert, payload)) delivered++;
+        const payload = payloadFor(target);
+        if (payload && await this.deliver(this.config, target, alert, payload)) delivered++;
       }
     } catch {
       // Transport exceptions may contain request paths, credentials or key file names.

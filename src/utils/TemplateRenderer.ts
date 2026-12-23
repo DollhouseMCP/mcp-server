@@ -79,7 +79,7 @@ export class TemplateRenderer {
 
       // STEP 1: Find template with performance tracking
       const lookupStart = performance.now();
-      const template = await this.templateManager.find(t => t.metadata.name === normalizedName);
+      const template = await this.templateManager.findByName(normalizedName);
       const lookupTime = performance.now() - lookupStart;
 
       logger.debug(`Template lookup for '${normalizedName}' completed in ${lookupTime.toFixed(2)}ms`);
@@ -249,7 +249,7 @@ export class TemplateRenderer {
       // SECURITY: Normalize template name
       const normalizedName = UnicodeValidator.normalize(name).normalizedContent;
       
-      const template = await this.templateManager.find(t => t.metadata.name === normalizedName);
+      const template = await this.templateManager.findByName(normalizedName);
       
       if (!template) {
         return { valid: false, reason: 'Template not found' };

@@ -1,4 +1,4 @@
-import {effectiveEnsembleMemberName} from './ensembleConfiguration.js';
+import { effectiveEnsembleMemberName, sequentialActivationOrder } from './ensembleConfiguration.js';
 /**
  * Ensemble Element - Orchestrates multiple elements working together
  *
@@ -232,19 +232,6 @@ export class Ensemble extends BaseElement implements IElement {
     if (elements && elements.length > 0) {
       this.loadElementsFromMetadata(elements);
     }
-
-    // SECURITY: Log ensemble creation
-    SecurityMonitor.logSecurityEvent({
-      type: 'ELEMENT_CREATED',
-      severity: 'LOW',
-      source: 'Ensemble.constructor',
-      details: `Ensemble created: ${this.metadata.name}`,
-      additionalData: {
-        elementCount: this.elements.length,
-        activationStrategy: this.metadata.activationStrategy,
-        conflictResolution: this.metadata.conflictResolution
-      }
-    });
   }
 
   // ==================== ARRAY HELPER METHODS ====================
@@ -958,8 +945,7 @@ export class Ensemble extends BaseElement implements IElement {
   private getActivationOrder(): string[] {
     switch (this.metadata.activationStrategy) {
       case 'sequential':
-        // Topological sort based on dependencies
-        return this.topologicalSort();
+        return sequentialActivationOrder(this.elements).map(el => el.element_name);
 
       case 'priority': {
         // Sort by priority (highest first)
@@ -977,36 +963,6 @@ export class Ensemble extends BaseElement implements IElement {
       default:
         return this.elements.map(el => el.element_name);
     }
-  }
-
-  /**
-   * Topological sort for dependency-based activation order
-   */
-  private topologicalSort(): string[] {
-    const visited = new Set<string>();
-    const order: string[] = [];
-
-    const visit = (elementName: string) => {
-      if (visited.has(elementName)) return;
-      visited.add(elementName);
-
-      const element = this.findElementByName(elementName);
-      if (element?.dependencies) {
-        for (const dep of element.dependencies) {
-          if (this.hasElement(dep)) {
-            visit(dep);
-          }
-        }
-      }
-
-      order.push(elementName);
-    };
-
-    for (const element of this.elements) {
-      visit(element.element_name);
-    }
-
-    return order;
   }
 
   /**

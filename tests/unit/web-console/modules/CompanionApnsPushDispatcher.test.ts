@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { envelope, pushKey } from '../../../helpers/web-console/companionPush.js';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { connect, createServer, type IncomingHttpHeaders } from 'node:http2';
@@ -48,7 +49,7 @@ function fixture() {
     if (!address || typeof address === 'string') throw new Error('Missing test port');
     return connect('http://127.0.0.1:' + address.port);
   });
-  const target = { token, bundleId: 'org.example.app', revoke: jest.fn(async () => true) };
+  const target = { id: randomUUID(), pushKey: pushKey(), token, bundleId: 'org.example.app', revoke: jest.fn(async () => true) };
   const devices = { deliveryTargets: jest.fn<CompanionDeviceStore['deliveryTargets']>(async () => [target]) };
   const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
   const dispatcher = new ApnsPushDispatcher(devices, { ...config, DOLLHOUSE_APNS_PRIVATE_KEY: pem }, open);
@@ -119,6 +120,34 @@ describe('Companion APNs HTTP/2 delivery', () => {
     await f.dispatcher.dispatch(user, { ...display, category: 'INTEGRATION_ALERT', userInfo, collapseId: 'job' });
     expect(f.received[0].headers['apns-collapse-id']).toBe('job');
     expect(JSON.parse(f.received[0].body)).toEqual({ ...userInfo, aps: { alert: display, category: 'INTEGRATION_ALERT' } });
+  });
+
+  it('routes exactly one opaque envelope per matching device, excluding stale, legacy and untargeted devices', async () => {
+    const second = { ...f.target, id: randomUUID(), token: randomBytes(32).toString('hex'), pushKey: pushKey() };
+    const stale = { ...f.target, id: randomUUID() };
+    const legacy = { ...f.target, id: randomUUID(), pushKey: undefined };
+    f.devices.deliveryTargets.mockResolvedValue([second, legacy, stale, f.target, { ...f.target, id: randomUUID() }]);
+    const firstPayload = envelope(f.target.id, f.target.pushKey);
+    const secondPayload = envelope(second.id, second.pushKey);
+    const encrypted_payloads = [firstPayload, secondPayload, envelope(stale.id, pushKey()), envelope(legacy.id, pushKey())];
+    const metadata = { source: 'agent' as const, alert_id: randomUUID(), created_at: new Date().toISOString() };
+    const push = { ...metadata, encrypted: true as const, encrypted_payloads };
+    expect(await f.dispatcher.dispatchEncrypted(user, push)).toBe(2);
+    expect(f.devices.deliveryTargets).toHaveBeenCalledWith(user, 'sandbox', false, encrypted_payloads.map(p => p.device_id));
+    expect(f.received).toHaveLength(2);
+    for (const [target, payload] of [[f.target, firstPayload], [second, secondPayload]] as const) {
+      const sent = f.received.find(row => row.headers[':path'] === '/3/device/' + target.token)!;
+      const { alg, key_id, epk, nonce, ct } = payload;
+      expect(Buffer.byteLength(sent.body)).toBeLessThanOrEqual(4096);
+      expect(JSON.parse(sent.body)).toEqual({ ...metadata,
+        aps: { alert: { title: 'Dollhouse', body: 'New encrypted alert' },
+          'mutable-content': 1, sound: 'default', category: 'INTEGRATION_ALERT' },
+        dollhouse_e2ee: { v: 1, alg, key_id, epk, nonce, ct },
+      });
+    }
+    f.devices.deliveryTargets.mockRejectedValueOnce(new Error(JSON.stringify(push) + token));
+    expect(await f.dispatcher.dispatchEncrypted(user, push)).toBe(0);
+    expect(f.warn.mock.calls).toEqual([['APNs dispatch unavailable']]);
   });
 
   it('supports production with a mounted key, default topic and ordinary alerts', async () => {

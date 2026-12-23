@@ -33,7 +33,7 @@
 
 import * as yaml from 'js-yaml';
 import { markContentRejection } from '../security/contentRejection.js';
-import matter from '../security/frontmatter.js';
+import matter, { frameManualBody } from '../security/frontmatter.js';
 import { assertSupportedFrontmatterLanguage } from '../security/frontmatterLanguage.js';
 import { SecureYamlParser, hasFrontmatterFraming } from '../security/secureYamlParser.js';
 import { SecurityMonitor, SecurityEvent } from '../security/securityMonitor.js';
@@ -157,6 +157,7 @@ export interface YamlDumpOptions {
  * Options for frontmatter creation
  */
 export interface FrontmatterDumpOptions extends YamlDumpOptions {
+  exactBody?: boolean;
   /** Method to use for creating frontmatter (default: 'manual') */
   method?: FrontmatterMethod;
 
@@ -644,12 +645,7 @@ export class SerializationService {
         noRefs
       });
 
-      // Construct frontmatter manually
-      if (content) {
-        return `---\n${yamlString}---\n\n${content}`;
-      } else {
-        return `---\n${yamlString}---\n`;
-      }
+      return `---\n${yamlString}---${frameManualBody(content, options.exactBody === true)}`;
     }
   }
 

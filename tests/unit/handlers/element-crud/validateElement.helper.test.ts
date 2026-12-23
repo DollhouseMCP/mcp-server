@@ -50,6 +50,113 @@ describe('validateElement helper', () => {
     } as Record<string, unknown>)[type];
   });
 
+  describe('ensemble wiring', () => {
+    const member = (element_name: string, element_type: string, role: string, priority: number, activation = 'always') =>
+      ({ element_name, element_type, role, priority, activation });
+    function setMembers(elements: (ReturnType<typeof member> & { dependencies?: string[] })[], description = 'Start with setup') {
+      mockContext.ensembleManager.findByName = jest.fn().mockResolvedValue({
+        metadata: {
+          name: 'team', description, elements,
+          activationStrategy: 'sequential', conflictResolution: 'last-write',
+        },
+        validate: () => ({ valid: true }),
+      });
+    }
+    const review = async (strict = false, blockedTypes?: ReadonlySet<string>) =>
+      (await validateElement(mockContext, { name: 'team', type: 'ensemble', strict }, { blockedTypes })).content[0].text;
+
+    it('escalates descending last-write and persona collisions only in strict mode', async () => {
+      setMembers([member('author', 'persona', 'primary', 100), member('critic', 'personas', 'monitor', 98)]);
+      mockContext.personaManager.findByName = jest.fn().mockResolvedValue({ instructions: 'Check results.' });
+      const standard = await review();
+      expect(standard).toContain('Status: Valid');
+      expect(standard).toContain('priority inversion');
+      expect(standard).toContain('conflictResolution: priority');
+      expect(standard).toContain('conditional activation');
+      expect(await review(true)).toContain('Errors (2)');
+    });
+
+    it('allows a higher-priority core that runs after its support dependency', async () => {
+      setMembers([{ ...member('core', 'skill', 'core', 90), dependencies: ['support'] },
+        member('support', 'skill', 'support', 50)]);
+      mockContext.skillManager.findByName = jest.fn().mockResolvedValue({ instructions: 'Check results.' });
+      expect(await review(true)).toContain('Status: Valid');
+    });
+
+    it('detects descending priorities introduced by dependency order', async () => {
+      setMembers([{ ...member('support', 'skill', 'support', 50), dependencies: ['core'] },
+        member('core', 'skill', 'core', 90)]);
+      mockContext.skillManager.findByName = jest.fn().mockResolvedValue({ instructions: 'Check results.' });
+      expect(await review()).toContain('priority inversion');
+    });
+
+    it('identifies lower-priority core and entry skills', async () => {
+      setMembers([member('setup', 'skill', 'core', 50), member('check', 'skill', 'support', 51)]);
+      mockContext.skillManager.findByName = jest.fn().mockResolvedValue({ instructions: 'Check results.' });
+      const report = await review();
+      expect(report).toContain("outranks core member 'setup'");
+      expect(report).toContain("Entry skill 'setup'");
+      expect(report).not.toContain('priority inversion');
+    });
+
+    it.each([
+      ['Start with the setup skill', true],
+      ['Entry point: SETUP before check.', true],
+      ['Begin with check before setup.', false],
+      ['Start with pre-setup. Use setup later.', false],
+    ])('matches the first declared skill in the entry clause "%s"', async (description, warns) => {
+      setMembers([member('check', 'skill', 'core', 90), member('setup', 'skill', 'support', 50)], description);
+      mockContext.skillManager.findByName = jest.fn().mockResolvedValue({ instructions: 'Check results.' });
+      expect((await review()).includes("Entry skill 'setup'")).toBe(warns);
+    });
+
+    it('compares the entry skill with finite priorities even when another priority is NaN', async () => {
+      setMembers([member('setup', 'skill', 'core', 50), member('invalid', 'skill', 'monitor', Number.NaN),
+        member('check', 'skill', 'monitor', 51)]);
+      mockContext.skillManager.findByName = jest.fn().mockResolvedValue({ instructions: 'Check results.' });
+      expect(await review()).toContain("Entry skill 'setup'");
+    });
+
+    it('skips the entry comparison when no skill has a finite priority', async () => {
+      setMembers([member('setup', 'skill', 'core', Number.NEGATIVE_INFINITY), member('check', 'skill', 'monitor', Number.POSITIVE_INFINITY)]);
+      mockContext.skillManager.findByName = jest.fn().mockResolvedValue({ instructions: 'Check results.' });
+      expect(await review()).not.toContain('Entry skill');
+    });
+
+    it('checks memory and nested ensemble references without requiring instructions', async () => {
+      setMembers([member('notes', 'memory', 'support', 50), member('nested', 'ensemble', 'support', 50),
+        member('empty', 'skill', 'core', 50)]);
+      mockContext.memoryManager.findByName = jest.fn().mockResolvedValue({ entries: [] });
+      mockContext.skillManager.findByName = jest.fn().mockResolvedValue({ instructions: '' });
+      const report = await review();
+      expect(mockContext.memoryManager.findByName).toHaveBeenCalledWith('notes');
+      expect(mockContext.ensembleManager.findByName).toHaveBeenCalledWith('nested');
+      expect(report).not.toContain('Empty instructions for memory');
+      expect(report).not.toContain('Empty instructions for ensemble');
+      expect(report).toContain("Empty instructions for skill 'empty'");
+    });
+
+    it('isolates unreadable, missing, and empty members without exposing internal errors', async () => {
+      setMembers([member('unknown', 'skill', 'primary', 10), member('absent', 'skill', 'support', 10),
+        member('empty', 'persona', 'primary', 10), member('observer', 'persona', 'monitor', 10, 'conditional')]);
+      mockContext.skillManager.findByName = jest.fn().mockRejectedValueOnce(new Error('confidential')).mockResolvedValue(undefined);
+      mockContext.personaManager.findByName = jest.fn().mockResolvedValueOnce({ instructions: '  ' }).mockResolvedValue({ instructions: 'Read.' });
+      const report = await review();
+      expect(report).toContain('Status: Invalid');
+      expect(report).toContain("Could not resolve member skill 'unknown'");
+      expect(report).toContain("Missing member skill 'absent'");
+      expect(report).toContain("Empty instructions for persona 'empty'");
+      expect(report).not.toMatch(/confidential|priority inversion|always-active/);
+      expect(mockContext.personaManager.findByName).toHaveBeenCalledWith('observer');
+    });
+
+    it('never reads a scope-blocked member', async () => {
+      setMembers([member('restricted', 'skills', 'core', 60)]);
+      expect(await review(false, new Set(['skill']))).toContain('Scope policy prevents checking');
+      expect(mockContext.skillManager.findByName).not.toHaveBeenCalled();
+    });
+  });
+
   describe('type validation', () => {
     it('should return error for invalid element type', async () => {
       const result = await validateElement(mockContext, {

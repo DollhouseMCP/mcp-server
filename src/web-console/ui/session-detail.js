@@ -1,5 +1,6 @@
 /** Owned MCP session detail, HITL decisions, activations, and telemetry snapshots. */
 
+import { openTrace, remainingTime, updateCountdowns } from './gateway-actions.js';
 import { get, post, del } from './api.js';
 import { createVisiblePoller, isAbortError } from './polling.js';
 import { escapeHtml, relAgo } from './ui-utils.js';
@@ -10,7 +11,8 @@ const ACTIVATABLE_TYPES = ['personas', 'skills', 'agents', 'memories', 'ensemble
 export async function createSessionDetail(host, sessionId, ctx) {
   const encodedSessionId = encodeURIComponent(sessionId);
   const basePath = `/me/sessions/${encodedSessionId}`;
-  const routes = routeAvailability(ctx.hasRoute);
+  const routes = { ...routeAvailability(ctx.hasRoute), gateway: ctx.gatewayLinked };
+  const countdown = ctx.gatewayLinked && setInterval(() => updateCountdowns(host), 1000);
   const state = createState(routes);
   const actionControllers = new Set();
   let destroyed = false;
@@ -162,6 +164,10 @@ export async function createSessionDetail(host, sessionId, ctx) {
       poller.refresh();
       return;
     }
+    if (button.matches('[data-session-trace]')) {
+      await openTrace({ session_id: sessionId }, ctx.toast);
+      return;
+    }
     if (button.matches('[data-session-disconnect]')) {
       await ctx.onDisconnect(sessionId);
       return;
@@ -226,7 +232,7 @@ export async function createSessionDetail(host, sessionId, ctx) {
   }
 
   async function decideApproval(approvalId, action, scope = 'once') {
-    if (action === 'deny') {
+    if (action === 'deny' && !approvalId.startsWith('gateway-')) {
       const confirmed = await ctx.confirm('Deny this request? The waiting operation will not run.', 'Deny request');
       if (!confirmed) return;
     }
@@ -243,6 +249,11 @@ export async function createSessionDetail(host, sessionId, ctx) {
       { body: action === 'approve' ? { scope } : {}, signal },
     ));
     if (!response) return;
+    if (response.status === 409) {
+      ctx.toast('This request expired or was already decided.', 'warn');
+      await refreshAfterAction(loadApprovals, loadGatekeeper);
+      return;
+    }
     if (response.status !== 200) {
       ctx.toast('That approval could not be updated.', 'error');
       return;
@@ -362,6 +373,7 @@ export async function createSessionDetail(host, sessionId, ctx) {
           ${sessionIdCode(session.session_id)}
         </div>
         <div class="session-detail-actions">
+          ${routes.gateway ? '<button class="btn btn-ghost" data-session-trace type="button">Open Deep Trace in Gateway Console</button>' : ''}
           ${routes.disconnect ? '<button class="btn btn-ghost session-danger" data-session-disconnect type="button">Disconnect</button>' : ''}
           <button class="btn btn-ghost" data-detail-refresh type="button">Refresh</button>
         </div>
@@ -400,6 +412,7 @@ export async function createSessionDetail(host, sessionId, ctx) {
 
   function destroy() {
     destroyed = true;
+    if (countdown) clearInterval(countdown);
     poller.stop();
     actionControllers.forEach(controller => controller.abort());
     actionControllers.clear();
@@ -502,10 +515,16 @@ function approvalsMarkup(approvals, routes) {
   const items = Array.isArray(approvals) ? approvals : [];
   if (items.length === 0) return empty('No approval requests for this session.');
   return items.map(approval => {
+    const gateway = approval.source === 'supervision_gateway';
+    const source = gateway ? 'Supervision Gateway' : 'MCP-AQL';
+    const badge = routes.gateway ? `<span class="gateway-badge">${source}</span>` : '';
+    const ttl = routes.gateway && approval.status === 'pending'
+      ? `<time data-expires-at="${escapeHtml(approval.expires_at)}">${remainingTime(approval.expires_at)}</time>` : '';
+    const risk = gateway ? '' : `${escapeHtml(approval.risk_level)} risk · score ${Number(approval.risk_score || 0)} · `;
     const actions = approval.status === 'pending' ? approvalActions(approval, routes) : '';
     return `<article class="session-approval session-approval--${escapeHtml(approval.status)}">
       <div class="session-detail-row">
-        <div><strong>${escapeHtml(approval.tool_name)}</strong><span>${escapeHtml(approval.risk_level)} risk · score ${Number(approval.risk_score || 0)} · ${escapeHtml(approval.status)}</span></div>
+        <div>${badge}<strong>${escapeHtml(approval.tool_name)}</strong><span>${risk}${escapeHtml(approval.status)}</span>${ttl}</div>
         ${actions}
       </div>
       <p>${escapeHtml(approval.reason || 'No reason supplied.')}</p>

@@ -357,6 +357,8 @@ export interface ElementPublication {
 }
 
 export interface ElementSaveOptions {
+  /** Internal evidence for a generated memory destination, scoped to one write. */
+  generatedMemoryAllocation?: { failed: boolean };
   readonly importDates?: ImportDates;
   /** Synchronous observation of the write's own bytes/locator; observer errors never fail the save. */
   onPublished?: (publication: Readonly<ElementPublication>) => void;

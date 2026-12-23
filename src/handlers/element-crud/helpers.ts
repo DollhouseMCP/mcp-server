@@ -222,7 +222,7 @@ export const KNOWN_METADATA_PROPERTIES: Record<ElementType, Set<string>> = {
     'gatekeeper',
     // Persona-specific
     'triggers', 'tone', 'voice', 'domain', 'context', 'style', 'instructions',
-    'personality', 'expertise', 'communication_style', 'communicationStyle'
+    'personality', 'expertise', 'communication_style', 'communicationStyle', 'generation_method'
   ]),
   [ElementType.SKILL]: new Set([
     // Common metadata
@@ -231,7 +231,7 @@ export const KNOWN_METADATA_PROPERTIES: Record<ElementType, Set<string>> = {
     'gatekeeper',
     // Skill-specific
     'triggers', 'domain', 'domains', 'category', 'examples', 'prerequisites',
-    'content', 'instructions', 'usage', 'capabilities'
+    'content', 'instructions', 'usage', 'capabilities', 'complexity', 'proficiency_level'
   ]),
   [ElementType.TEMPLATE]: new Set([
     // Common metadata
@@ -240,7 +240,7 @@ export const KNOWN_METADATA_PROPERTIES: Record<ElementType, Set<string>> = {
     'gatekeeper',
     // Template-specific
     'variables', 'template', 'category', 'outputFormat', 'output_format',
-    'content', 'instructions', 'format', 'schema'
+    'content', 'instructions', 'format', 'schema', 'examples'
   ]),
   [ElementType.AGENT]: new Set(AGENT_KNOWN_METADATA_FIELDS),
   [ElementType.MEMORY]: new Set([

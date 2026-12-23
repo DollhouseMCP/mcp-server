@@ -1,0 +1,63 @@
+.gateway-card {
+  background: var(--paper-strong);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 1.25rem;
+  margin: 1rem 0;
+  overflow-wrap: anywhere;
+}
+.gateway-card p, .gateway-metric span { color: var(--ink-700); font-size: var(--step--1); }
+.gateway-card progress { width: 100%; accent-color: var(--signal); height: 1.15rem; }
+.gateway-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
+  gap: 1rem;
+  margin: 1.2rem 0;
+}
+.gateway-metric { display: grid; align-content: start; }
+.gateway-metric strong { font-size: var(--step-1); font-variant-numeric: tabular-nums; }
+.gateway-badge {
+  display: inline-block;
+  color: var(--signal);
+  background: var(--surface-1);
+  font-weight: 700;
+  border-radius: var(--radius-sm);
+  padding: .25rem .5rem;
+  margin-right: .4rem;
+}
+.gateway-warning:not(:empty) { padding: .55rem; border-left: .25rem solid var(--accent); background: var(--surface-1); }
+#tab-gateway h3 { margin: 1.25rem 0 .6rem; }
+.gateway-queue .data-list-action:last-child { width: 12rem; }
+.gateway-actions { display: flex; gap: .35rem; flex-wrap: wrap; }
+.gateway-actions time { flex-basis: 100%; font-variant-numeric: tabular-nums; }
+#tab-gateway pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.gateway-trace { overflow-wrap: anywhere; display: grid; gap: .75rem; }
+.gateway-trace .btn { justify-self: start; }
+.gateway-ledger .data-list-frame {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+}
+.gateway-ledger .data-list-pager { grid-column: 1 / -1; }
+.gateway-ledger .data-list-viewport { grid-column: 1; min-height: 19rem; }
+.gateway-ledger .data-list-row.is-open { box-shadow: inset .25rem 0 var(--signal); }
+.data-list-drawer {
+  grid-column: 2;
+  width: min(33vw, 30rem);
+  max-height: 55vh;
+  overflow: auto;
+  padding: 1rem;
+  border-left: 2px solid var(--signal);
+  background: var(--paper-strong);
+}
+@media (max-width: 28rem) {
+  .site-header:has([data-tab="gateway"]:not([hidden])) {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas: "brand controls" "nav nav";
+    row-gap: .4rem;
+  }
+}
+@media (max-width: 50rem) {
+  .gateway-ledger .data-list-viewport { min-height: 0; }
+  .data-list-drawer { grid-column: 1 / -1; width: 100%; max-height: 40vh; }
+}

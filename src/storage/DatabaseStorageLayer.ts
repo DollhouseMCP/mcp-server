@@ -12,6 +12,7 @@
  * @since v2.2.0 — Phase 4, Step 4.3
  */
 
+import { ElementCreateConflict } from './ElementCreateConflict.js';
 import { createHash } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import type { DatabaseInstance } from '../database/connection.js';
@@ -260,9 +261,7 @@ export class DatabaseStorageLayer extends AbstractDatabaseStorageLayer {
       if (isUniqueViolation(error)) {
         if (saveAttempt) saveAttempt.refusedBeforeWrite = true;
         const label = elementLabel ?? capitalize(values.elementType);
-        const conflict = new Error(`${label} '${values.name}' already exists`) as NodeJS.ErrnoException;
-        conflict.code = 'EEXIST';
-        throw conflict;
+        throw new ElementCreateConflict(`${label} '${values.name}' already exists`);
       }
       throw error;
     }

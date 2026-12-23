@@ -21,7 +21,7 @@ describe('TemplateRenderer - Unicode Security', () => {
   
   beforeEach(() => {
     mockTemplateManager = {
-      find: jest.fn(),
+      findByName: jest.fn(),
       list: jest.fn(),
       load: jest.fn(),
       save: jest.fn(),
@@ -50,10 +50,10 @@ describe('TemplateRenderer - Unicode Security', () => {
       mockTemplate.render = jest.fn<() => Promise<string>>().mockResolvedValue('Content: data');
       
       // Only return template for normalized name
-      mockTemplateManager.find.mockImplementation(async (predicate) => {
-        // The predicate should be checking for normalized name
+      mockTemplateManager.findByName.mockImplementation(async (name) => {
+        // Look up the normalized name
         const testTemplate = { metadata: { name: 'test' } };
-        if (predicate(testTemplate as any)) {
+        if (name === testTemplate.metadata.name) {
           return mockTemplate;
         }
         return undefined;
@@ -79,9 +79,9 @@ describe('TemplateRenderer - Unicode Security', () => {
       // Mock the render method
       mockTemplate.render = jest.fn<() => Promise<string>>().mockResolvedValue('Content');
       
-      mockTemplateManager.find.mockImplementation(async (predicate) => {
+      mockTemplateManager.findByName.mockImplementation(async (name) => {
         const testTemplate = { metadata: { name: 'template' } };
-        if (predicate(testTemplate as any)) {
+        if (name === testTemplate.metadata.name) {
           return mockTemplate;
         }
         return undefined;
@@ -106,10 +106,10 @@ describe('TemplateRenderer - Unicode Security', () => {
       // Mock the render method
       mockTemplate.render = jest.fn<() => Promise<string>>().mockResolvedValue('Secure content');
       
-      mockTemplateManager.find.mockImplementation(async (predicate) => {
+      mockTemplateManager.findByName.mockImplementation(async (name) => {
         // After normalization, '\u202Eeruces' becomes 'eruces'
         const testTemplate = { metadata: { name: 'eruces' } };
-        if (predicate(testTemplate as any)) {
+        if (name === testTemplate.metadata.name) {
           return mockTemplate;
         }
         return undefined;
@@ -144,14 +144,14 @@ describe('TemplateRenderer - Unicode Security', () => {
       template2.render = jest.fn<() => Promise<string>>().mockResolvedValue('Second: B');
       
       let callCount = 0;
-      mockTemplateManager.find.mockImplementation(async (predicate) => {
+      mockTemplateManager.findByName.mockImplementation(async (name) => {
         callCount++;
         if (callCount === 1) {
           const test = { metadata: { name: 'first' } };
-          if (predicate(test as any)) return template1;
+          if (name === test.metadata.name) return template1;
         } else if (callCount === 2) {
           const test = { metadata: { name: 'second' } };
-          if (predicate(test as any)) return template2;
+          if (name === test.metadata.name) return template2;
         }
         return undefined;
       });
@@ -179,9 +179,9 @@ describe('TemplateRenderer - Unicode Security', () => {
         metadataService
       );
       
-      mockTemplateManager.find.mockImplementation(async (predicate) => {
+      mockTemplateManager.findByName.mockImplementation(async (name) => {
         const testTemplate = { metadata: { name: 'validate' } };
-        if (predicate(testTemplate as any)) {
+        if (name === testTemplate.metadata.name) {
           return mockTemplate;
         }
         return undefined;
@@ -205,9 +205,9 @@ describe('TemplateRenderer - Unicode Security', () => {
       // Mock the render method
       mockTemplate.render = jest.fn<() => Promise<string>>().mockResolvedValue('Admin access: restricted');
       
-      mockTemplateManager.find.mockImplementation(async (predicate) => {
+      mockTemplateManager.findByName.mockImplementation(async (name) => {
         const testTemplate = { metadata: { name: 'admin' } };
-        if (predicate(testTemplate as any)) {
+        if (name === testTemplate.metadata.name) {
           return mockTemplate;
         }
         return undefined;
@@ -226,7 +226,7 @@ describe('TemplateRenderer - Unicode Security', () => {
   describe('Error Messages with Unicode', () => {
     // FIX: Issue #275 - TemplateRenderer now throws ElementNotFoundError for missing templates
     it('should use normalized name in error messages', async () => {
-      mockTemplateManager.find.mockResolvedValue(undefined);
+      mockTemplateManager.findByName.mockResolvedValue(undefined);
 
       const nameWithUnicode = 'tеmplatе'; // Cyrillic 'е' characters
 

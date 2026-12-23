@@ -1,3 +1,4 @@
+import type { DefinitionAdmission } from '../../elements/base/ElementLoader.js';
 /**
  * SharedPoolInstaller
  *
@@ -53,7 +54,8 @@ export class SharedPoolInstaller implements ISharedPoolInstaller {
     private readonly writeStrategy: SharedPoolWriteStrategy,
   ) {}
 
-  async install(request: SharedPoolInstallRequest): Promise<SharedPoolInstallResult> {
+  async install(input: SharedPoolInstallRequest): Promise<SharedPoolInstallResult> {
+    const request = Object.freeze({ ...input });
     const contentHash = createHash('sha256')
       .update(request.content, 'utf-8')
       .digest('hex');
@@ -183,15 +185,22 @@ export class SharedPoolInstaller implements ISharedPoolInstaller {
  * File-mode write strategy — writes element content to `shared/<type>/<name>.md`.
  */
 export class FileSharedPoolWriteStrategy implements SharedPoolWriteStrategy {
-  constructor(private readonly sharedPoolDir: string) {}
+  constructor(private readonly sharedPoolDir: string, private readonly admit: DefinitionAdmission) {}
 
   private static readonly VALID_ELEMENT_TYPES = new Set([
     'personas', 'skills', 'templates', 'agents', 'memories', 'ensembles',
   ]);
 
-  async writeElement(request: SharedPoolInstallRequest, _contentHash: string): Promise<string> {
+  async writeElement(input: SharedPoolInstallRequest, _contentHash: string): Promise<string> {
+    const request = Object.freeze({ ...input });
     const elementType = this.requireElementType(request.elementType);
 
+    const safeName = path.basename(request.name.replaceAll('\\', '/').replaceAll('\0', ''));
+    if (safeName === '' || safeName === '.' || safeName === '..') {
+      throw new Error('Shared-pool element name must contain a valid filename');
+    }
+    const filename = safeName.endsWith('.md') ? safeName : `${safeName}.md`;
+    await this.admit(elementType, request.content, filename);
     await fs.mkdir(this.sharedPoolDir, { recursive: true });
     const resolvedBase = await fs.realpath(this.sharedPoolDir);
     const typeDir = path.join(resolvedBase, elementType);
@@ -199,11 +208,6 @@ export class FileSharedPoolWriteStrategy implements SharedPoolWriteStrategy {
     const resolvedTypeDir = await fs.realpath(typeDir);
     this.assertContainedPath(resolvedBase, resolvedTypeDir, request.elementType);
 
-    const safeName = path.basename(request.name.replaceAll('\\', '/').replaceAll('\0', ''));
-    if (safeName === '' || safeName === '.' || safeName === '..') {
-      throw new Error('Shared-pool element name must contain a valid filename');
-    }
-    const filename = safeName.endsWith('.md') ? safeName : `${safeName}.md`;
     const filePath = path.join(resolvedTypeDir, filename);
 
     const resolvedPath = path.resolve(filePath);
@@ -245,9 +249,10 @@ export class DatabaseSharedPoolWriteStrategy implements SharedPoolWriteStrategy 
 
   constructor(
     private readonly db: DatabaseInstance,
+    private readonly admit: DefinitionAdmission,
     options?: Readonly<{ registry: DatabaseTenantMemoryRegistry; applicationDb: DatabaseInstance }>,
   ) {
-    this.enforceMemoryMode = arguments.length >= 2;
+    this.enforceMemoryMode = arguments.length >= 3;
     if (this.enforceMemoryMode && (!(options?.registry instanceof DatabaseTenantMemoryRegistry) ||
       !options.registry.matchesDatabase(options.applicationDb))) {
       throw new TypeError('Actual application memory registry required for configured SYSTEM writes');
@@ -257,6 +262,7 @@ export class DatabaseSharedPoolWriteStrategy implements SharedPoolWriteStrategy 
   async writeElement(request: SharedPoolInstallRequest, contentHash: string): Promise<string> {
     // Retain primitive request fields before imports/transaction acquisition can yield.
     const captured = Object.freeze({ ...request });
+    await this.admit(captured.elementType, captured.content, '00000000-0000-4000-8000-000000000001');
     const { withSystemContext } = await import('../../database/admin.js');
     const { elements } = await import('../../database/schema/elements.js');
     const { FrontmatterParser } = await import('../../storage/FrontmatterParser.js');

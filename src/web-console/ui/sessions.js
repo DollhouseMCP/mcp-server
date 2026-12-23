@@ -21,6 +21,7 @@ import { confirmDialog, escapeHtml, relAgo } from './ui-utils.js';
 // same page lifetime.
 let host;
 let notify = () => {};
+let gatewayLinked = false;
 let viewLogs = null; // ctx.viewSessionLogs(logSessionId) — set by the shell
 let canViewLogs = false;
 let routeAvailable = noConsoleRoute;
@@ -52,6 +53,7 @@ let globalListenersBound = false;
 export async function init(panelEl, ctx = {}) {
   host = panelEl;
   notify = ctx.toast || notify;
+  gatewayLinked = ctx.gatewayLinked === true;
   viewLogs = ctx.viewSessionLogs || null;
   routeAvailable = ctx.hasRoute || routeAvailable;
   canViewLogs = ctx.hasRoute?.('GET', '/me/logs') === true;
@@ -82,6 +84,7 @@ async function showDetail(sessionId) {
   detailController?.destroy();
   detailSessionId = sessionId;
   detailController = await createSessionDetail(host, sessionId, {
+    gatewayLinked,
     toast: notify,
     hasRoute: routeAvailable,
     confirm: confirmDialog,

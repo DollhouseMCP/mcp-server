@@ -1,3 +1,5 @@
+import { visitSequentially } from '../../utils/visitSequentially.js';
+import { ElementRequestValidationError, isUnreadableDefinition } from '../../services/validation/ElementRequestValidationError.js';
 import { MemoryDrainRefusedError, MemoryWriteOutcomeError } from '../../lifecycle/MemoryUpgradeLifecycle.js';
 import { MEMORY_SECURITY_EVENTS } from '../../elements/memories/constants.js';
 import { STORAGE_LAYER_CONFIG } from '../../config/performance-constants.js';
@@ -229,7 +231,7 @@ export class MemorySaveHandler {
       const removedBefore = candidate.getPolicyRemovedCount();
       const clearCount = candidate.getEntries().size;
       const { response, audit, removedCount } = await this.prepareGuardedMutation(method, memoryName, candidate, params, removedBefore, clearCount);
-      await manager.assertPersistable(candidate);
+      await manager.assertPersistable(candidate, source.getFilePath());
       this.checkOrigin(origin);
       context.check();
       accepted = true;
@@ -368,7 +370,7 @@ export class MemorySaveHandler {
       logger.info(`[MCPAQLHandler] Flushing ${pending.length} pending memory save(s) on shutdown (total coalesced: ${this.debounceMetrics.coalesced}, total written: ${this.debounceMetrics.written})`);
     }
     const flushedKeys = new Set<string>();
-    for (const [key, entry] of pending) {
+    await visitSequentially(pending.values(), async ([key, entry]) => {
       const { memory, manager } = entry;
       flushedKeys.add(key);
       const saved = await this.flushOne(key, memory, manager, 'shutdown', entry);
@@ -376,19 +378,19 @@ export class MemorySaveHandler {
       // candidates. Preserve newer coalesced work under the same key too.
       if (this.pendingSaves.get(key) === entry &&
         (saved || this.failedMemorySaves.get(key)?.memory === memory)) this.pendingSaves.delete(key);
-    }
+    });
     // Retry any failure-ledger entry not already attempted above. Direct Map
     // iteration is safe: saveMemoryTracked only deletes the current key on
     // success, which the iteration protocol tolerates.
-    for (const [key, entry] of this.failedMemorySaves) {
-      if (flushedKeys.has(key)) continue;
+    await visitSequentially(this.failedMemorySaves.entries(), async ([key, entry]) => {
+      if (flushedKeys.has(key)) return;
       const recovered = await this.runInOrigin(entry, () =>
         this.retryLedgerEntryIfAlive(key, entry, 'Shutdown retry')
       );
       if (recovered) {
         this.debounceMetrics.written++;
       }
-    }
+    });
   }
 
   /** Write one tracked save during shutdown flush, reporting unrecoverable loss. */
@@ -543,6 +545,25 @@ export class MemorySaveHandler {
     }
   }
 
+  private async savePendingAppend(memoryName: string, saveKey: string, candidate: Memory, manager: MemoryManager,
+    origin: SaveOrigin, targetMemory: Memory): Promise<void> {
+    try {
+      await this.saveMemoryTracked(saveKey, candidate, manager, origin, targetMemory);
+    } catch (error) {
+      if (error instanceof MemoryWriteOutcomeError && error.outcome === 'refused-before-write') {
+        this.projectAppendRefusal(memoryName, error.cause);
+      }
+      throw error;
+    }
+  }
+
+  private projectAppendRefusal(name: string, cause: unknown): void {
+    if (!isUnreadableDefinition(cause)) return;
+    const failure = new ElementRequestValidationError(cause.errors, cause.issues);
+    failure.message = `Entry NOT saved to memory '${name}': ${cause.message}`;
+    throw failure;
+  }
+
   private async appendValidated(
     memoryName: string,
     targetMemory: Memory,
@@ -581,8 +602,9 @@ export class MemorySaveHandler {
     // an id and then silently lost when the memory outgrew save limits.
     try {
       entryResult = await candidate.addEntry(content, tags, metadata);
-      await manager.assertPersistable(candidate);
+      await manager.assertPersistable(candidate, targetMemory.getFilePath?.(), {previewRepair: true});
     } catch (validationErr) {
+      this.projectAppendRefusal(memoryName, validationErr);
       throw new Error(
         `Entry NOT saved to memory '${memoryName}': ` +
         `${validationErr instanceof Error ? validationErr.message : validationErr}`
@@ -597,7 +619,7 @@ export class MemorySaveHandler {
       if (targetMemory.captureAppendState().fingerprint !== before.fingerprint) {
         throw new Error(`Entry NOT saved to memory '${memoryName}': memory changed during validation, so the append was not applied. Check the current memory and retry.`);
       }
-      await this.saveMemoryTracked(saveKey, candidate, manager, origin, targetMemory);
+      await this.savePendingAppend(memoryName, saveKey, candidate, manager, origin, targetMemory);
       this.publishSavedAppend(saveKey, targetMemory, candidate, before, entryResult, manager, origin);
     } else if (!targetMemory.commitAppendCandidate(before, candidate, entryResult)) {
       throw new Error(

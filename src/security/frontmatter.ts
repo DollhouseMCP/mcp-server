@@ -70,6 +70,17 @@ function isEmptyMatter(source: string): boolean {
   });
 }
 
+const boundary = '\n';
+
+export function frameManualBody(body: string, exact: boolean): string {
+  return boundary + (body && !exact ? boundary : '') + body;
+}
+
+function readFramedBody(body: string): string {
+  const start = body.startsWith('\r') ? 1 : 0;
+  return body.slice(body.startsWith(boundary, start) ? start + boundary.length : start);
+}
+
 function parseMatter(file: FrontmatterFile, options: FrontmatterOptions, open: string, close: string): void {
   let source = file.content.slice(open.length);
   const originalLength = source.length;
@@ -89,7 +100,7 @@ function parseMatter(file: FrontmatterFile, options: FrontmatterOptions, open: s
   } else {
     file.data = engine(file.language, options).parse(file.matter) ?? {};
   }
-  file.content = found === -1 ? '' : source.slice(end + closing.length).replace(/^\r/, '').replace(/^\n/, '');
+  file.content = found === -1 ? '' : readFramedBody(source.slice(end + closing.length));
 }
 
 function excerpt(file: FrontmatterFile, options: FrontmatterOptions, open: string): void {

@@ -1,3 +1,5 @@
+import { refuseMemoryPublication } from '../helpers/refuseMemoryPublication.js';
+import { SecurityMonitor } from '../../src/security/securityMonitor.js';
 /**
  * Unit tests for Memory seed installation functionality
  *
@@ -13,6 +15,8 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, jest } from '@jest/globals';
+import { STORAGE_LAYER_CONFIG } from '../../src/config/performance-constants.js';
+import { ElementLoader } from '../../src/elements/base/ElementLoader.js';
 import { PortfolioManager } from '../../src/portfolio/PortfolioManager.js';
 import { FileLockManager } from '../../src/security/fileLockManager.js';
 import { FileOperationsService } from '../../src/services/FileOperationsService.js';
@@ -118,6 +122,167 @@ describe('MemoryManager - Seed Installation', () => {
         expect(save).not.toHaveBeenCalled();
         await expect(fs.readdir(memoriesDir)).resolves.not.toContain('system');
       } finally { read.mockRestore(); save.mockRestore(); }
+    });
+
+    it.each(['valid', 'refused'])('publishes seed eviction and body notices only after removal for %s input', async phase => {
+      const files = memoryManager['fileOperations'];
+      const read = files.readFile.bind(files);
+      const target = path.join(memoriesDir, 'system', SEED_MEMORY_FILE);
+      await fs.mkdir(path.dirname(target), {recursive: true});
+      await fs.writeFile(target, `name: ${SEED_MEMORY_NAME}\nentries: []\n`);
+      const shipped = `---\nname: ${SEED_MEMORY_NAME}\nmaxEntries: 1\nonFull: evict_oldest\nentries:\n  - id: old\n    content: Old entry\n    timestamp: 2026-02-01T00:00:00Z\n---\nNew shipped body`;
+      jest.spyOn(files, 'readFile').mockImplementation((source, options) =>
+        source.includes('seed-elements') ? Promise.resolve(shipped) : read(source, options));
+      const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+      const mutations = () => audit.mock.calls
+        .filter(([event]) => event.type === 'MEMORY_ADDED' || event.type === 'RETENTION_POLICY_ENFORCED')
+        .map(([event]) => event.type + '/' + event.severity);
+      const remove = memoryManager.delete.bind(memoryManager);
+      const save = memoryManager.save.bind(memoryManager);
+      let beforeSave: string[] = [];
+      const deletion = jest.spyOn(memoryManager, 'delete').mockImplementation(async (...args) => {
+        await remove(...args);
+        expect(mutations()).toEqual([]);
+      });
+      jest.spyOn(memoryManager, 'save').mockImplementation((...args) => {
+        beforeSave = mutations();
+        return save(...args);
+      });
+      if (phase === 'refused') jest.spyOn(memoryManager, 'assertPersistable').mockRejectedValue(new Error('seed rejected'));
+      try {
+        await memoryManager.installSeedMemories();
+        if (phase === 'refused') {
+          expect(deletion).not.toHaveBeenCalled();
+          expect(mutations()).toEqual([]);
+          expect(audit.mock.calls.some(([event]) => event.type === 'MEMORY_LOAD_FAILED' && event.details.includes('seed rejected'))).toBe(true);
+        } else {
+          expect(beforeSave).toEqual(['RETENTION_POLICY_ENFORCED/MEDIUM', 'RETENTION_POLICY_ENFORCED/LOW', 'MEMORY_ADDED/LOW']);
+          expect(mutations()).toEqual(beforeSave);
+          expect(await fs.readFile(target, 'utf8')).toContain('New shipped body');
+        }
+      } finally { jest.restoreAllMocks(); }
+    });
+
+    it.each(['read', 'parse', 'retention', 'copy', 'verify', 'valid'])('protects the selected file during %s', async phase => {
+      const files = memoryManager['fileOperations'];
+      const destination = path.join(memoriesDir, 'system', SEED_MEMORY_FILE);
+      await fs.mkdir(path.dirname(destination), {recursive: true});
+      const original = `name: ${SEED_MEMORY_NAME}\ninstructions: Keep my instructions\nentries: []\n`;
+      await fs.writeFile(destination, original);
+      const read = files.readFile.bind(files);
+      const replacement = `name: ${SEED_MEMORY_NAME}\ndescription: Replacement\nretentionDays: ${phase === 'retention' ? 1000000 : 30}\nentries: []\n`;
+      const copy = jest.spyOn(files, 'copyFile');
+      if (phase === 'copy') copy.mockRejectedValue(new Error('copy unavailable'));
+      if (phase === 'verify') copy.mockImplementation((_source, target) => fs.writeFile(target, 'incomplete'));
+      jest.spyOn(files, 'readFile').mockImplementation((source, options) => {
+        if (!source.includes('seed-elements')) return read(source, options);
+        if (phase === 'read') return Promise.reject(new Error('read unavailable'));
+        return Promise.resolve(phase === 'parse' ? 'name: [' : replacement);
+      });
+      const remove = jest.spyOn(memoryManager, 'delete');
+      const save = jest.spyOn(memoryManager, 'save');
+      try {
+        await memoryManager.installSeedMemories();
+        if (phase === 'valid') {
+          expect(copy).toHaveBeenCalledTimes(1);
+          expect(await fs.readFile(copy.mock.calls[0][1], 'utf8')).toBe(original);
+          expect(await fs.readFile(destination, 'utf8')).toContain('Replacement');
+          expect(remove).toHaveBeenCalledTimes(1);
+          return;
+        }
+        await memoryManager.installSeedMemories();
+        expect(await fs.readFile(destination, 'utf8')).toBe(original);
+        expect(remove).not.toHaveBeenCalled();
+        expect(save).not.toHaveBeenCalled();
+        if (phase === 'verify') {
+          for (const [, target] of copy.mock.calls) expect(await fs.readdir(path.dirname(target))).not.toContain(path.basename(target));
+        }
+        expect(copy).toHaveBeenCalledTimes(['copy','verify'].includes(phase) ? 2 : 0);
+      } finally { jest.restoreAllMocks(); }
+    });
+
+    it('chooses another backup on a non-YAML collision', async () => {
+      const source = path.join(memoriesDir, 'source.yaml');
+      const occupied = path.join(memoriesDir, 'taken.yml');
+      await fs.writeFile(source, 'checked bytes');
+      await fs.writeFile(occupied, 'prior bytes');
+      const files = memoryManager['fileOperations'];
+      const copy = files.copyFile.bind(files);
+      const attempts = new Set<string>();
+      const spy = jest.spyOn(files, 'copyFile').mockImplementation((from, to, options) => {
+        if (attempts.has(to)) throw new Error('Collision repeated');
+        attempts.add(to);
+        return copy(from, to, options);
+      });
+      try {
+        const target = await memoryManager['copySeedBackup'](source, memoriesDir, 'taken.yml');
+        expect(await fs.readFile(path.join(memoriesDir, target), 'utf8')).toBe('checked bytes');
+        expect(await fs.readFile(occupied, 'utf8')).toBe('prior bytes');
+      } finally { spy.mockRestore(); }
+    });
+
+    it.each([0, 1])('keeps the verified seed backup at limit %i after a collision and final refusal', async limit => {
+      const date = new Date(2026, 3, 5, 12);
+      const directory = path.join(memoriesDir, 'backups', 'user', '2026-04-05');
+      const destination = path.join(memoriesDir, 'system', SEED_MEMORY_FILE);
+      const original = `name: ${SEED_MEMORY_NAME}\nentries: []\n`;
+      await fs.mkdir(directory, {recursive: true});
+      await fs.mkdir(path.dirname(destination), {recursive: true});
+      await fs.writeFile(destination, original);
+      const timestamp = date.toISOString().replaceAll(/[:.]/g, '-');
+      await fs.writeFile(path.join(directory, `${SEED_MEMORY_NAME}.backup-${timestamp}.yaml`), 'collision');
+      await fs.writeFile(path.join(directory, `${SEED_MEMORY_NAME}.backup-2099.yaml`), 'future');
+      jest.useFakeTimers({doNotFake: ['nextTick', 'setImmediate', 'setTimeout']});
+      jest.setSystemTime(date);
+      try {
+        jest.replaceProperty(STORAGE_LAYER_CONFIG, 'MAX_BACKUPS_PER_MEMORY', limit);
+        jest.replaceProperty(STORAGE_LAYER_CONFIG, 'BACKUPS_ENABLED', Boolean(limit));
+        const check = refuseMemoryPublication(memoryManager, new Error('final refusal'), (_, ref) => ref.endsWith(SEED_MEMORY_FILE));
+        await memoryManager.installSeedMemories();
+        expect(check.rejected()).toContain(SEED_MEMORY_NAME);
+        const backups = await fs.readdir(directory);
+        expect(backups).toHaveLength(1);
+        expect(backups[0]).toContain(timestamp + '-');
+        expect(await fs.readFile(path.join(directory, backups[0]), 'utf8')).toBe(original);
+        await expect(fs.stat(destination)).rejects.toMatchObject({code: 'ENOENT'});
+      } finally { jest.restoreAllMocks(); jest.useRealTimers(); }
+    });
+
+    it('checks the repaired destination before removal and only reports repair on publication', async () => {
+      const files = memoryManager['fileOperations'];
+      const read = files.readFile.bind(files);
+      const backupName = SEED_MEMORY_NAME + '.backup-2026-01-01-12-34-56-789';
+      const replacement = `name: ${backupName}\ndescription: Checked name\nentries: []\n`;
+      const destination = path.join(memoriesDir, 'system', SEED_MEMORY_FILE);
+      await fs.mkdir(path.dirname(destination), {recursive: true});
+      await fs.writeFile(destination, `name: ${SEED_MEMORY_NAME}\nentries: []\n`);
+      jest.spyOn(files, 'readFile').mockImplementation((source, options) =>
+        source.includes('seed-elements') ? Promise.resolve(replacement) : read(source, options));
+      const trial = jest.spyOn(ElementLoader.prototype, 'assertDefinitionReadable');
+      const repair = jest.spyOn(memoryManager as unknown as {recordLegacyNameRepair(old: string, next: string): void}, 'recordLegacyNameRepair');
+      const remove = jest.spyOn(memoryManager, 'delete');
+      try {
+        await memoryManager.installSeedMemories();
+        expect(new Set(trial.mock.calls.map(call => call[1].replaceAll('\\', '/')))).toEqual(new Set(['system/' + SEED_MEMORY_FILE]));
+        expect(trial.mock.calls[0][0]).not.toContain(backupName);
+        expect(trial.mock.invocationCallOrder[0]).toBeLessThan(remove.mock.invocationCallOrder[0]);
+        expect(repair).toHaveBeenCalledTimes(1);
+        expect(repair.mock.invocationCallOrder[0]).toBeGreaterThan(remove.mock.invocationCallOrder[0]);
+        expect(await fs.readFile(destination, 'utf8')).toContain('Checked name');
+      } finally { jest.restoreAllMocks(); }
+    });
+
+    it('leaves rejected system bytes at the active path until the shipped content is admitted', async () => {
+      const file = path.join(memoriesDir, 'system', SEED_MEMORY_FILE);
+      await fs.mkdir(path.dirname(file), {recursive: true});
+      await fs.writeFile(file, 'name: [invalid');
+      const refused = jest.spyOn(memoryManager, 'assertPersistable').mockRejectedValue(new Error('invalid replacement'));
+      try {
+        await memoryManager.installSeedMemories();
+        expect(refused).toHaveBeenCalledTimes(1);
+        expect(await fs.readFile(file, 'utf8')).toBe('name: [invalid');
+        await expect(fs.stat(path.join(memoriesDir, 'backups', 'user'))).rejects.toMatchObject({code: 'ENOENT'});
+      } finally { refused.mockRestore(); }
     });
 
     it('should install seed memory successfully', async () => {

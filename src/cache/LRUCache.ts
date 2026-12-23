@@ -12,6 +12,7 @@ import {
 export type SizeEstimationMode = 'fast' | 'balanced' | 'accurate';
 
 export interface LRUCacheOptions {
+  quietInitialization?: boolean;
   name?: string;
   maxSize: number;
   maxMemoryMB?: number;
@@ -92,7 +93,7 @@ export class LRUCache<T> {
     this.sizeEstimationMode = options.sizeEstimationMode || 'fast';
 
     // FIX: DMCP-SEC-006 - Audit cache initialization (logs only for the first cache constructed)
-    if (!LRUCache.hasLoggedInit) {
+    if (!options.quietInitialization && !LRUCache.hasLoggedInit) {
       SecurityMonitor.logSecurityEvent({
         type: 'PORTFOLIO_INITIALIZATION',
         severity: 'LOW',

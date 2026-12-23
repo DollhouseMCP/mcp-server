@@ -15,6 +15,9 @@ import { PackageResourceLocator } from '../../../src/paths/PackageResourceLocato
 import { PathService } from '../../../src/paths/PathService.js';
 import { ElementCRUDHandler } from '../../../src/handlers/ElementCRUDHandler.js';
 import { logger } from '../../../src/utils/logger.js';
+import { DatabaseTenantMemoryRegistry } from '../../../src/storage/DatabaseTenantMemoryRegistry.js';
+import type { DatabaseInstance } from '../../../src/database/connection.js';
+import { PathsServiceRegistrar } from '../../../src/di/registrars/PathsServiceRegistrar.js';
 import { DefaultElementProvider } from '../../../src/portfolio/DefaultElementProvider.js';
 import { SEED_MEMORY_FILENAME } from '../../../src/elements/memories/constants.js';
 import { MemoryManager } from '../../../src/elements/memories/MemoryManager.js';
@@ -82,7 +85,7 @@ describe('Storage layout across startup and restart', () => {
     cleanups.push(stop);
     const tracker = container.resolve<ContextTracker>('ContextTracker');
     const run = <T>(work: () => Promise<T>) => tracker.runAsync(tracker.createSessionContext('llm-request', session), work);
-    return { stop, run, handler: scoped.resolve<ElementCRUDHandler>('ElementCRUDHandler'),
+    return { stop, run, admitDefinition: scoped.resolve<import('../../../src/elements/base/ElementLoader.js').DefinitionAdmission>('DefinitionAdmission'), handler: scoped.resolve<ElementCRUDHandler>('ElementCRUDHandler'),
       manager: scoped.resolve<SkillManager>('SkillManager'),
       memory: scoped.resolve<MemoryManager>('MemoryManager'),
       store: scoped.resolve<FileActivationStateStore>('ActivationStore'),
@@ -137,6 +140,28 @@ describe('Storage layout across startup and restart', () => {
     expect((await fs.lstat(path.join(home, 'DollhouseMCP', PORTFOLIO_LAYOUT_MARKER_FILENAME))).isFile()).toBe(true);
   });
 
+  it('admits starter data lazily during local user initialization with an ownerless memory registry', async () => {
+    const container = new DollhouseContainer();
+    cleanups.push(() => container.dispose());
+    await new PathsServiceRegistrar().bootstrapAndRegister(container);
+    const demandOwner = jest.fn(() => { throw new Error('Startup cannot open an owned memory'); });
+    container.register('DatabaseTenantMemoryRegistry', () => new DatabaseTenantMemoryRegistry({
+      db: {} as DatabaseInstance, getEffectiveTenant: demandOwner, createManagerDeps: demandOwner, getAttribution: demandOwner,
+    }));
+    const environment = jest.replaceProperty(process, 'env', {...process.env, NODE_ENV: 'production', DOLLHOUSE_LOAD_TEST_DATA: 'true'});
+    try {
+      const reader = container.resolve<import('../../../src/elements/base/ElementLoader.js').DefinitionAdmission>('DefinitionAdmission');
+      await reader('memories', 'name: ownerless\nentries: []', 'system/ownerless.yaml');
+      await expect(reader('memories', 'name: [broken', 'system/broken.yaml')).rejects.toMatchObject({code: 'element_request_invalid'});
+      const portfolio = container.resolve<import('../../../src/portfolio/PortfolioManager.js').PortfolioManager>('PortfolioManager');
+      await portfolio.initializeLocalUser('restart-user');
+      const root = container.resolve<PathService>('PathService').getUserPortfolioDir('restart-user');
+      expect((await fs.readdir(path.join(root, 'skills'))).length).toBeGreaterThan(0);
+      expect(await fs.readdir(path.join(root, 'agents'))).toContain('hello-world-agent.md');
+      expect(demandOwner).not.toHaveBeenCalled();
+    } finally { environment.restore(); }
+  });
+
   it('recovers an already flipped install and keeps the recovered record across restart', async () => {
     const root = path.join(home, 'DollhouseMCP');
     const portfolio = path.join(root, 'users', 'restart-user', 'portfolio');
@@ -145,7 +170,7 @@ describe('Storage layout across startup and restart', () => {
     const flat = await start('stdio');
     expect(flat.portfolio).toBe(path.join(home, '.dollhouse', 'portfolio'));
     // PortfolioManager skips default population under NODE_ENV=test; invoke its real provider.
-    await new DefaultElementProvider().populateDefaults(flat.portfolio);
+    await new DefaultElementProvider({admitDefinition: flat.admitDefinition}).populateDefaults(flat.portfolio);
     await flat.run(() => flat.memory.installSeedMemories());
     const installedSeeds = (await fs.readdir(path.join(flat.portfolio, 'memories', 'system'))).filter(file => file.endsWith('.yaml'));
     expect(installedSeeds).toContain(SEED_MEMORY_FILENAME);

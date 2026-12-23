@@ -246,7 +246,7 @@ describe('ElementCRUDHandler (DI)', () => {
   it.each(['skill', 'template', 'agent', 'memory', 'ensemble'] as const)('reports a failed %s reload instead of zero reloaded elements', async type => {
     const managers = { skill: skillManager, template: templateManager, agent: agentManager,
       memory: memoryManager, ensemble: ensembleManager };
-    managers[type].list = jest.fn<any>().mockRejectedValue(new ElementUnreadableError('Definition storage unavailable'));
+    managers[type].listReport = jest.fn<any>().mockRejectedValue(new ElementUnreadableError('Definition storage unavailable'));
     skillManager.clearCache = jest.fn();
     const result = await handler.reloadElements(type);
     expect(result.content[0].text).toContain('Definition storage unavailable');
@@ -260,6 +260,12 @@ describe('ElementCRUDHandler (DI)', () => {
       failures: [{ reference: 'broken.md', error: new ElementUnreadableError('Definition storage unavailable') }] };
     (managers[type] as any).listReport = jest.fn(async () => report);
     expect(await handler.getElements(type)).toBe(report);
+    if (type !== 'persona') {
+      skillManager.clearCache = jest.fn();
+      const reload = await handler.reloadElements(type);
+      expect(reload).toMatchObject({ complete: false, failures: [{ reference: 'broken.md' }] });
+      expect(reload.content[0].text).toContain('Reloaded 1');
+    }
   });
 
   describe('sequential policy lookup equivalence', () => {

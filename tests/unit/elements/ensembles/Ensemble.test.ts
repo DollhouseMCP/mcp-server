@@ -754,9 +754,9 @@ describe('Ensemble Element', () => {
   });
 
   describe('Security', () => {
-    it('should log security events', () => {
+    it('does not announce creation when constructing an ensemble', () => {
       new Ensemble(mockMetadata, mockElements, metadataService);
-      expect(SecurityMonitor.logSecurityEvent).toHaveBeenCalled();
+      expect(SecurityMonitor.logSecurityEvent).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'ELEMENT_CREATED' }));
     });
 
     it('should reject excessively long names', () => {

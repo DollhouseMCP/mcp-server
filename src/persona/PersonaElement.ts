@@ -22,7 +22,7 @@ export interface PersonaElementMetadata extends IElementMetadata {
   age_rating?: 'all' | '13+' | '18+';
   content_flags?: string[];
   ai_generated?: boolean;
-  generation_method?: 'human' | 'ChatGPT' | 'Claude' | 'hybrid';
+  generation_method?: 'human' | 'ChatGPT' | 'Claude' | 'hybrid' | 'manual' | 'mcp-aql';
   price?: string;
   revenue_split?: string;
   license?: string;
@@ -88,7 +88,7 @@ export class PersonaElement extends BaseElement implements IElement {
       age_rating: legacyPersona.metadata.age_rating as "all" | "13+" | "18+" | undefined,
       content_flags: legacyPersona.metadata.content_flags,
       ai_generated: legacyPersona.metadata.ai_generated,
-      generation_method: legacyPersona.metadata.generation_method as "human" | "ChatGPT" | "Claude" | "hybrid" | undefined,
+      generation_method: legacyPersona.metadata.generation_method as PersonaElementMetadata['generation_method'],
       price: legacyPersona.metadata.price,
       revenue_split: legacyPersona.metadata.revenue_split,
       license: legacyPersona.metadata.license,
@@ -265,7 +265,7 @@ export class PersonaElement extends BaseElement implements IElement {
         age_rating: metadata.age_rating as "all" | "13+" | "18+" | undefined,
         content_flags: metadata.content_flags,
         ai_generated: metadata.ai_generated,
-        generation_method: metadata.generation_method as "human" | "ChatGPT" | "Claude" | "hybrid" | undefined,
+        generation_method: metadata.generation_method as PersonaElementMetadata['generation_method'],
         price: metadata.price,
         revenue_split: metadata.revenue_split,
         license: metadata.license,

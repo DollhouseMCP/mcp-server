@@ -14,7 +14,7 @@ describe('Metadata Detection - Edge Cases', () => {
 
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'metadata-edge-test-'));
-    provider = new DefaultElementProvider({ loadTestData: true });
+    provider = new DefaultElementProvider({ admitDefinition: () => Promise.resolve(), loadTestData: true });
   });
 
   afterEach(async () => {

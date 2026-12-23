@@ -8,9 +8,11 @@ Use this contract to check one proposed tool call **before** executing it. The p
 npx -y @dollhousemcp/hooks setup --platform custom --device-label "Example agent on laptop"
 ```
 
-Check the code and approve in **Connect → Local Hooks**. Register the printed command in your host. Setup never detects this platform or edits host configuration. You need Node.js, Bash, jq and curl. The wrapper lives at `~/.dollhouse/hooks/pretooluse-custom.sh`. It reads `hook-config-custom.json` (0600) in `~/.dollhouse/run/` (0700). If you set `DOLLHOUSE_RUN_DIR`, use the same directory at runtime. One run directory holds one custom installation.
+Check the code and approve in **Connect → Local Hooks**. Register the printed command in your host. Setup never detects this platform or edits host configuration. You need Node.js, Bash, jq and curl. The wrapper at `~/.dollhouse/hooks/pretooluse-custom.sh` reads `hook-config-custom.json` from `~/.dollhouse/run/`. If you set `DOLLHOUSE_RUN_DIR`, use the same directory at runtime. One run directory holds one custom installation.
 
-The default hosted policy requires a live, verified MCP connection for this account whose client name resolves to `custom` (use `custom` or `generic`). Unpinned sessions use the strictest applicable result. To work without a session, explicitly select a fallback element during manual token setup. An unavailable session or a disconnected pin cannot grant permission.
+On Unix, setup uses `0700` when creating the run directory. An existing `0755` directory is accepted if you own it and neither group nor others can write to it. The token profile must be a regular file with one link, owned by you and set to exactly `0600`. The reader checks ownership and opens it without following symlinks.
+
+The default hosted policy requires a live, verified MCP connection for this account. The MCP client names `custom` and `generic` both resolve to the `custom` platform after trimming and case normalization. Other names do not automatically qualify. If several unpinned sessions match, the strictest applicable result wins. To work without a session, explicitly select a fallback element during manual token setup. An unavailable session or a disconnected pin cannot grant permission.
 
 ### Standard input
 
@@ -25,7 +27,9 @@ printf '%s\n' '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{
 | `hook_event_name` | Optional. Use `PreToolUse`. The parser also recognizes `hookEventName`, `agent_action_name`, `event_name`, `eventName` and `event`. |
 | `tool_name` | Required nonblank string, up to 200 characters. Supply exactly one of `tool_name`, `toolName`, `tool` or `name`. Use standard case-sensitive names such as `Bash`, `Read`, `Write` or `Edit`. |
 | `tool_input` | Required JSON object. Supply exactly one of `tool_input`, `toolInput`, `toolArgs` or `input`. Use `{}` for a call without arguments. |
-| `cwd`, `model`, `turn_id`, `tool_use_id`, `transcript_path` | Optional nonblank strings. `turnId`, `toolUseId` and `transcriptPath` also work. The wrapper forwards the path only. |
+| `cwd`, `model`, `turn_id`, `tool_use_id`, `transcript_path` | Optional nonblank strings. `turnId`, `toolUseId` and `transcriptPath` also work. The wrapper forwards the transcript path and leaves transcript contents on the device. |
+
+Static Bash rules match the exact tool name `Bash`. If your host calls its shell tool `bash` or `shell`, map it to `Bash` with a `command` argument or add an explicit rule for that name. Otherwise the call follows the unknown-tool path.
 
 Keep controls, formatting characters and line separators out of names and metadata. The wrapper discards caller-supplied session IDs and sets `platform` itself.
 
@@ -61,7 +65,9 @@ Send a single `POST /hooks/v1/evaluate` to the issued origin over HTTPS. Verify 
 {"platform":"custom","tool_name":"Bash","input":{"command":"pwd"}}
 ```
 
-Send `tool_name` and an object named `input`. Perform the same minimization yourself. If omitted, `platform` comes from the credential. If present it must match exactly. The optional wrapper metadata is accepted as context and cannot select a policy session. Omit session selectors from the body, query and headers. The native Claude HTTP `tool_input` envelope is a separate protocol.
+Send `tool_name` and an object named `input`. Perform the same minimization yourself. The hosted route uses these two fields for evaluation. If omitted, `platform` comes from the credential. If present it must match exactly. For a custom installation send `custom`, even when the MCP client name is `generic`.
+
+The wrapper validates and forwards optional top-level `cwd`, `model`, `turn_id`, `tool_use_id` and `transcript_path`. The hosted route accepts these fields but ignores them for evaluation and session selection. You can omit them from direct calls. Only Claude Code credentials support `model_integrity` reports. The custom route ignores that field. Omit session selectors from the body, query and headers. Sending `session_id` or `sessionId` in a custom request body or query causes rejection. The native Claude HTTP `tool_input` envelope is a separate protocol.
 
 Accept only HTTP 200 with a valid v1 binding and a standard decision.
 
@@ -69,7 +75,7 @@ Accept only HTTP 200 with a valid v1 binding and a standard decision.
 {
   "_dollhouseHook": {
     "version": 1,
-    "installationId": "97e45e36-08de-4e97-b910-4d9d3bed2781"
+    "installationId": "00000000-0000-4000-8000-000000000001"
   },
   "hookSpecificOutput": {
     "hookEventName": "PreToolUse",
@@ -82,7 +88,7 @@ Match `_dollhouseHook.installationId` exactly to the locally stored UUID. The HT
 
 Use a 2-second connect timeout and a 5-second total request timeout to match the wrapper defaults. The hosted wrapper makes one attempt and pauses probes for 20 seconds after DNS or connection failures. Block on any transport error, invalid or unbound response, or outage such as `{"status":"outage","code":"session_unavailable","reason":"…"}`. HTTP 400 indicates an invalid request or required HTTPS, 429 indicates throttling and 503 includes invalid, expired or revoked credentials and unavailable policy sessions. Resolve the cause before requesting a fresh decision.
 
-Review redacted decisions in **Connect → Local Hooks**. Administrators can filter **Audit → Approvals** by source `hook:custom`. Revoking an installation prevents further evaluation with its token. CLI status checks local files only.
+Review your account’s redacted decisions in **Connect → Local Hooks**. Elevated administrators with `console:admin:audit` can view approval metadata across accounts and platforms in **Audit → Approvals**. Filter by source `hook:custom` to see custom decisions. Hook decisions follow the account’s audit retention window, with a 90-day maximum and a 90-day default when no plan is available. Revoking an installation prevents further evaluation with its token. CLI status checks local files only.
 
 ## Optional Claude Code model integrity reports
 

@@ -30,6 +30,8 @@ const schemas = {
     ...common,
     sortBy: z.enum(['occurred_at', 'tool_name', 'operation', 'decision_source', 'result']).optional(),
     tool_name: token.optional(), operation: token.optional(), decision_source: token.optional(),
+    session_id: text.min(1).max(200).regex(/^[^\p{Cc}]+$/u).optional(),
+    correlation_id: text.min(1).max(200).regex(/^[\w.:~-]+$/u).optional(),
     result: z.enum(['approved', 'denied', 'errored', 'allow', 'deny', 'ask', 'outage']).optional(),
   }),
   authentication: z.strictObject({

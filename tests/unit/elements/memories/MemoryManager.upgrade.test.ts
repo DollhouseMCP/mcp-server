@@ -1,3 +1,6 @@
+import { refuseMemoryPublication } from '../../../helpers/refuseMemoryPublication.js';
+import { ElementLoader } from '../../../../src/elements/base/ElementLoader.js';
+import { refusedElementContent } from '../../../../src/services/validation/ElementRequestValidationError.js';
 import { jest, describe, it, expect } from '@jest/globals';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -57,6 +60,64 @@ async function owned(body: (manager: MemoryManager, lifecycle: MemoryUpgradeLife
 }
 
 describe('Memory manager upgrade obligations', () => {
+  const suffix = '.backup-2025-11-14-22-40-57-303';
+
+  it('generates a first-save filename from the final repaired name', () => owned(async (manager, _lifecycle, memory) => {
+    memory.metadata.name = 'repaired' + suffix.repeat(2);
+    await manager.save(memory);
+    expect(memory.metadata.name).toBe('repaired');
+    expect(path.basename(memory.getFilePath()!)).toBe('repaired.yaml');
+  }));
+
+  it('keeps the intermediate seed path intact after two name repairs', () => owned(async manager => {
+    const files = manager['fileOperations'];
+    const read = files.readFile.bind(files);
+    const name = 'dollhousemcp-baseline-knowledge';
+    const folder = path.join(manager['memoriesDir'], 'system');
+    await mkdir(folder, {recursive: true});
+    const intermediate = path.join(folder, manager['normalizeFilename'](name + suffix) + '.yaml');
+    await writeFile(intermediate, 'Occupied');
+    const shipped = `name: ${name + suffix.repeat(2)}\ndescription: Two repairs\nentries: []\n`;
+    const capture = jest.spyOn(files, 'readFile').mockImplementation((source, options) =>
+      source.includes('seed-elements') ? Promise.resolve(shipped) : read(source, options));
+    try {
+      await manager.installSeedMemories();
+      expect(await readFile(intermediate, 'utf8')).toBe('Occupied');
+      expect(await readFile(path.join(folder, name + '.yaml'), 'utf8')).toContain('Two repairs');
+    } finally { capture.mockRestore(); }
+  }));
+
+  it('uses a retained path acquired during suspended preflight', () => owned(async (manager, _lifecycle, memory) => {
+    const root = manager['memoriesDir'];
+    const original = manager.assertPersistable.bind(manager);
+    const preview = jest.spyOn(manager, 'assertPersistable').mockImplementationOnce(async (candidate, reference, options) => {
+      const stale = path.join(root, reference!);
+      await mkdir(path.dirname(stale), {recursive: true});
+      await writeFile(stale, 'Occupied');
+      candidate.setFilePath('retained.yaml');
+      return original(candidate, reference, options);
+    });
+    try {
+      await manager.save(memory);
+      expect(await readFile(path.join(root, preview.mock.calls[0][1]!), 'utf8')).toBe('Occupied');
+      expect(await readFile(path.join(root, 'retained.yaml'), 'utf8')).toContain(memory.metadata.name);
+    } finally { preview.mockRestore(); }
+  }));
+
+  it('retains a tracked path failure with the original message', () => owned(async (manager, lifecycle, memory) => {
+    const cause = new Error('Refused explicit target');
+    const paths = manager as unknown as {validateAndResolvePath(path: string): Promise<string>};
+    const check = jest.spyOn(paths, 'validateAndResolvePath').mockRejectedValueOnce(cause);
+    try {
+      await expect(manager.save(memory, 'retry.yaml')).rejects.toMatchObject({
+        name: 'MemoryWriteOutcomeError', outcome: 'refused-before-write', message: cause.message, cause,
+      });
+      expect(lifecycle.getSummary()).toMatchObject({failedWrites: 1, retainedOwners: 1});
+      await manager.save(memory, 'retry.yaml');
+      expect(lifecycle.getSummary().failedWrites).toBe(0);
+    } finally { check.mockRestore(); }
+  }));
+
   it('does not duplicate an unacknowledged append after an injected definite prewrite failure', () => owned(async (manager, lifecycle, memory) => {
     await memory.addEntry('Baseline retained');
     await manager.save(memory);
@@ -270,7 +331,7 @@ describe('Memory manager upgrade obligations', () => {
   it('retains a background-validation candidate across disposal refusal and retries its exact known prewrite failure', () => owned(async (manager, lifecycle, memory) => {
     await memory.addEntry('Ordinary benign text');
     await manager.save(memory);
-    jest.spyOn(manager, 'list').mockResolvedValue([memory]);
+    jest.spyOn(manager, 'listReport').mockResolvedValue({ items: [memory], complete: true, failures: [] });
     const validator = new BackgroundValidator({} as PatternExtractor, manager, { enabled: false }, lifecycle);
     const known = manager as unknown as { saveMemoryKnown: (...args: unknown[]) => Promise<void> };
     const original = known.saveMemoryKnown.bind(manager);
@@ -289,20 +350,109 @@ describe('Memory manager upgrade obligations', () => {
     await validator.dispose();
   }));
 
-  it('retries the exact repaired candidate after an injected prewrite directory failure and clears drain', () => owned(async (manager, lifecycle, memory) => {
+  it('retains a refused clear for handler retry without creating upgrade debt', () => owned(async (manager, lifecycle, memory) => {
+    await memory.addEntry('Durable until retry');
+    await manager.save(memory);
+    const handler = new MemorySaveHandler({ memoryManager: manager, memoryUpgradeLifecycle: lifecycle } as
+      ConstructorParameters<typeof MemorySaveHandler>[0], name => name);
+    const refusal = refusedElementContent({path: 'content', reason: 'definition_unreadable', message: 'cannot reload'});
+    const trial = refuseMemoryPublication(manager, refusal, text => !text.includes('Durable until retry'));
+    try {
+      await expect(handler.dispatch('clear', {element_name: memory.metadata.name})).rejects.toBe(refusal);
+      expect(handler.hasRetainedMemoryWork()).toBe(true);
+      expect(lifecycle.getSummary().failedWrites).toBe(0);
+      manager.clearCache();
+      const stored = await manager.load(memory.getFilePath()!);
+      expect(stored.getAllEntries()).toHaveLength(1);
+      await handler.flushPendingSaves();
+      expect(handler.hasRetainedMemoryWork()).toBe(false);
+      manager.clearCache();
+      expect((await manager.load(memory.getFilePath()!)).getAllEntries()).toHaveLength(0);
+    } finally { trial.mockRestore(); await handler.dispose(); }
+  }));
+
+  it('keeps a moved backup after an allocation fault and reconciles the exact retry', () => owned(async (manager, lifecycle, memory) => {
+    const files = manager['fileOperations'];
+    const destination = manager['generateMemoryPath'](memory);
+    await mkdir(path.dirname(destination), {recursive: true});
+    await writeFile(destination, 'original bytes');
+    const rename = files.renameFile.bind(files);
+    const failure = new Error('interrupted after move');
+    let backup = '';
+    const move = jest.spyOn(files, 'renameFile').mockImplementationOnce(async (from, to) => {
+      await rename(from, to);
+      backup = to;
+      throw failure;
+    });
+    try {
+      await expect(manager.save(memory)).rejects.toMatchObject({outcome: 'refused-before-write', cause: failure});
+      expect(await readFile(backup, 'utf8')).toBe('original bytes');
+      expect(lifecycle.getSummary().failedWrites).toBe(1);
+      await manager.save(memory);
+      expect(lifecycle.getSummary().failedWrites).toBe(0);
+      expect(await readFile(destination, 'utf8')).toContain(memory.metadata.name);
+    } finally { move.mockRestore(); }
+  }));
+
+  it.each(['preview', 'publication'])('rejects the append at %s without publication or retry debt', phase => owned(async (manager, lifecycle, memory) => {
+    await memory.addEntry('Original');
+    await manager.save(memory);
+    const handler = new MemorySaveHandler({ memoryManager: manager, memoryUpgradeLifecycle: lifecycle } as
+      ConstructorParameters<typeof MemorySaveHandler>[0], name => name);
+    const refusal = refusedElementContent({path: 'content', reason: 'definition_unreadable', message: 'cannot reload'});
+    const trial = phase === 'publication'
+      ? refuseMemoryPublication(manager, refusal, text => text.includes('Not published'))
+      : jest.spyOn(manager, 'assertDefinitionReadable').mockRejectedValue(refusal);
+    try {
+      await expect(handler.dispatch('addEntry', {element_name: memory.metadata.name, content: 'Not published'}))
+        .rejects.toMatchObject({code: 'element_request_invalid', message: `Entry NOT saved to memory '${memory.metadata.name}': ${refusal.message}`,
+          issues: refusal.issues});
+      expect(handler.hasRetainedMemoryWork()).toBe(false);
+      expect(lifecycle.getSummary()).toMatchObject({failedWrites: 0, retainedOwners: 0});
+      manager.clearCache();
+      const loaded = await manager.load(memory.getFilePath()!);
+      expect(loaded.getAllEntries().map(item => item.content)).toEqual(['Original']);
+    } finally { trial.mockRestore(); }
+  }));
+
+  it.each(['source', 'object'])('distinguishes final reader refusal from indeterminate writes for %s', route => owned(async (manager, lifecycle, memory) => {
+    const refusal = refusedElementContent({path: 'content', reason: 'definition_unreadable', message: 'cannot reload'});
+    const files = (manager as unknown as {fileOperations: FileOperationsService}).fileOperations;
+    const mkdirSpy = jest.spyOn(files, 'createDirectory');
+    const trial = refuseMemoryPublication(manager, refusal, text => text.includes(route === 'source' ? 'checked-source' : memory.metadata.name));
+    try {
+      const source = 'metadata:\n  name: checked-source\nentries: []\n';
+      const save = route === 'source'
+        ? manager.writeDefinitionContent(source, {kind: 'create', path: 'checked-source.yaml'})
+        : manager.save(memory);
+      await expect(save).rejects.toBe(refusal);
+      if (route === 'source') expect(trial.rejected()).toBe(source);
+      expect(mkdirSpy).not.toHaveBeenCalled();
+      expect(lifecycle.getSummary()).toMatchObject({ failedWrites: 0, retainedOwners: 0 });
+    } finally {
+      trial.mockRestore();
+      mkdirSpy.mockRestore();
+    }
+  }));
+
+  it.each([true, false])('retries the exact repaired candidate after directory failure, exclusive=%s', exclusive => owned(async (manager, lifecycle, memory) => {
     memory.metadata.name = 'Upgrade repaired memory.backup-2025-11-14-22-40-57-303';
     await memory.addEntry('Preserve the exact repaired entry');
     const files = (manager as unknown as { fileOperations: FileOperationsService }).fileOperations;
+    const admission = jest.spyOn(ElementLoader.prototype, 'assertDefinitionReadable');
     const cause = Object.assign(new Error('Owned date directory failure'), { code: 'EIO' });
     const create = jest.spyOn(files, 'createDirectory').mockRejectedValueOnce(cause);
     try {
-      await expect(manager.save(memory)).rejects.toMatchObject({ outcome: 'refused-before-write', cause });
+      await expect(manager.save(memory, undefined, { exclusive })).rejects.toMatchObject({ outcome: 'refused-before-write', cause });
       expect(create).toHaveBeenCalledTimes(1);
+      expect(admission.mock.calls.at(-1)?.[0]).toContain('Upgrade repaired memory');
+      expect(admission.mock.invocationCallOrder.at(-1)).toBeLessThan(create.mock.invocationCallOrder[0]);
+      admission.mockRestore();
       expect(memory.metadata.name).toBe('Upgrade repaired memory');
       const repairedCandidate = memory.serialize();
       expect(lifecycle.getSummary()).toMatchObject({ writes: 0, failedWrites: 1, retainedOwners: 1 });
       await expect(manager.dispose()).rejects.toThrow('retain');
-      await manager.save(memory);
+      await manager.save(memory, undefined, { exclusive });
       expect(memory.serialize()).toBe(repairedCandidate);
       expect(lifecycle.getSummary()).toMatchObject({ writes: 0, failedWrites: 0, retainedOwners: 0 });
       const root = (manager as unknown as { portfolioManager: PortfolioManager }).portfolioManager.getElementDir(ElementType.MEMORY);
@@ -321,7 +471,7 @@ describe('Memory manager upgrade obligations', () => {
   it('retains a normalized background candidate through directory failure and known drain retry', () => owned(async (manager, lifecycle, memory) => {
     memory.metadata.name = 'Background repaired memory.backup-2025-11-14-22-40-57-303';
     await memory.addEntry('Preserve the validated normalized background entry');
-    jest.spyOn(manager, 'list').mockResolvedValue([memory]);
+    jest.spyOn(manager, 'listReport').mockResolvedValue({ items: [memory], complete: true, failures: [] });
     const validator = new BackgroundValidator({} as PatternExtractor, manager, { enabled: false }, lifecycle);
     const files = (manager as unknown as { fileOperations: FileOperationsService }).fileOperations;
     const create = jest.spyOn(files, 'createDirectory').mockRejectedValueOnce(new Error('Owned background directory failure'));

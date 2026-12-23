@@ -1146,7 +1146,8 @@ export class MCPAQLHandler {
   /** The outer request can target an ensemble or omit its type. Apply the same
    * Gatekeeper snapshot to every additional type before loading its instructions. */
   private blockedInstructionTypes(input: OperationInput, elements: ActiveElement[]): ReadonlySet<string> | undefined {
-    if (input.params?.include_instructions !== true && input.params?.expand_members !== true) return undefined;
+    if (input.operation !== 'validate_element' && input.params?.include_instructions !== true
+        && input.params?.expand_members !== true) return undefined;
     if (!elements.some(element => element.metadata.gatekeeper?.scopeRestrictions)
         || !this.gatekeeper.allowsElementPolicyOverrides()) return undefined;
     return new Set(Object.values(AqlElementType).filter(type =>

@@ -200,7 +200,7 @@ posix('guarded background validation refusal with an owned file manager', () => 
       const sourceState = source.serialize();
       const cachedState = cached?.serialize();
       const original = await f.owners.readHeadSnapshot('head.yaml');
-      const list = jest.spyOn(manager, 'list');
+      const list = jest.spyOn(manager, 'listReport');
       const save = jest.spyOn(manager, 'save');
       const read = jest.spyOn(f.owners, 'readHeadSnapshot');
       const update = jest.spyOn(f.owners, 'updateOwnedHead');
@@ -364,12 +364,36 @@ posix('dormant central owned memory UPDATE', () => {
       expect((await f.owners.readHeadSnapshot('head.yaml')).token).toMatchObject({ revision: '1' });
     } finally { await f.cleanup(); }
   });
+  it('holds the reservation until the final definition check, then records and releases a refusal', async () => {
+    const f = await fixture();
+    try {
+      const {manager} = f.makeManager();
+      const memory = await manager.load('head.yaml');
+      const before = await f.owners.readHeadSnapshot('head.yaml');
+      const write = jest.spyOn(f.owners, 'updateOwnedHead');
+      const refusal = new Error('reader unavailable');
+      const trial = jest.spyOn(manager, 'assertDefinitionReadable').mockImplementationOnce(async (content, reference) => {
+        expect(reference).toBe('head.yaml');
+        expect(content).toContain('Owned memory');
+        await expect(manager.save(memory)).rejects.toMatchObject({ code: 'EHEADCONFLICT' });
+        throw refusal;
+      });
+      await expect(manager.save(memory)).rejects.toBe(refusal);
+      expect(manager.getPendingHeadUpdate(memory)).toMatchObject({status: 'refused', originalToken: before.token, cause: refusal});
+      expect(write).not.toHaveBeenCalled();
+      expect(await f.owners.readHeadSnapshot('head.yaml')).toEqual(before);
+      trial.mockRestore();
+      await manager.save(memory);
+      expect(manager.getPendingHeadUpdate(memory)).toBeUndefined();
+    } finally { await f.cleanup(); }
+  });
   it('retains a genuine invalid-head refusal and permits corrected same-instance save', async () => {
     const f = await fixture();
     try {
       const { manager } = f.makeManager(); const memory = await manager.load('head.yaml');
       const before = await f.owners.readHeadSnapshot('head.yaml');
-      // Defer this candidate's validation to the actual file backend, not a mocked error.
+      // Bypass the reader here to exercise the independent backend validation path.
+      jest.spyOn(manager, 'assertDefinitionReadable').mockResolvedValueOnce(undefined);
       manager.backendValidationCandidate = 'metadata: [invalid YAML';
       let rejected: unknown;
       try { await manager.save(memory); } catch (cause) { rejected = cause; }
@@ -1664,7 +1688,7 @@ posix('guarded console unrelated malformed summary', () => {
     const f = await withMalformed();
     try {
       const failure = new Error('Unexpected validation infrastructure failure');
-      const validation = (f.manager as unknown as {validationService: ValidationService}).validationService;
+      const validation = (f.manager as unknown as {reader: {validationService: ValidationService}}).reader.validationService;
       jest.spyOn(validation, 'validateAndSanitizeInput').mockImplementation(() => {throw failure;});
       const write = jest.spyOn(f.owners, 'updateOwnedHead'); await expect(f.manager.findGuardedMemoryForUpdate('owned-memory', USER)).rejects.toBe(failure); expect(write).not.toHaveBeenCalled();
     } finally {await f.cleanup();}

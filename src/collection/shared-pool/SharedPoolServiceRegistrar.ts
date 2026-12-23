@@ -112,15 +112,15 @@ export class SharedPoolServiceRegistrar {
       const dbForInstaller = sharedDb!;
       container.register('SharedPoolInstaller', () => {
         const store = container.resolve<import('./IProvenanceStore.js').IProvenanceStore>('ProvenanceStore');
-        return new SharedPoolInstaller(store, configuredMemory ? new DatabaseSharedPoolWriteStrategy(dbForInstaller, { registry: registry!, applicationDb: applicationDb! })
-          : new DatabaseSharedPoolWriteStrategy(dbForInstaller));
+        return new SharedPoolInstaller(store, configuredMemory ? new DatabaseSharedPoolWriteStrategy(dbForInstaller, container.resolve('DefinitionAdmission'), { registry: registry!, applicationDb: applicationDb! })
+          : new DatabaseSharedPoolWriteStrategy(dbForInstaller, container.resolve('DefinitionAdmission')));
       });
     } else {
       const { resolveDataDirectory } = await import('../../paths/resolveDataDirectory.js');
       const sharedPoolDir = config.sharedPoolDir ?? resolveDataDirectory('shared-pool');
       container.register('SharedPoolInstaller', () => {
         const store = container.resolve<import('./IProvenanceStore.js').IProvenanceStore>('ProvenanceStore');
-        return new SharedPoolInstaller(store, new FileSharedPoolWriteStrategy(sharedPoolDir));
+        return new SharedPoolInstaller(store, new FileSharedPoolWriteStrategy(sharedPoolDir, container.resolve('DefinitionAdmission')));
       });
     }
 

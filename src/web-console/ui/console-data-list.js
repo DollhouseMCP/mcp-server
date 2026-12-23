@@ -124,6 +124,7 @@ function pager(list, position) {
  * filters, signal } and returns { items, page: { next_cursor } }. The cursor
  * anchors the current result set even for an arbitrary numbered jump.
  * renderDetail(item, signal, highlight) returns a node or a promise of one.
+ * renderAction(item) returns an optional button, only triggered explicitly.
  * Selection is opt-in, keyed by stable item IDs across pages.
  */
 export class ConsoleDataList {
@@ -258,6 +259,7 @@ export class ConsoleDataList {
       header.append(th);
     }
     if (this.config.renderDetail) header.append(element('th', 'data-list-action', 'Details'));
+    if (this.config.renderAction) header.append(element('th', 'data-list-action', 'Action'));
   }
 
   highlightField(key) {
@@ -265,6 +267,11 @@ export class ConsoleDataList {
     for (const cell of this.table.querySelectorAll('[data-field]')) {
       cell.classList.toggle('is-highlighted', cell.dataset.field === key);
     }
+  }
+
+  applyFilters(filters) {
+    for (const [key, { input }] of this.inputs) input.value = filters[key] ?? '';
+    this.resetPage();
   }
 
   resetPage(delay = 0) {
@@ -375,9 +382,14 @@ export class ConsoleDataList {
       if (event.target.closest('button, input')) return;
       const field = event.target.closest('td')?.dataset.field;
       if (field) this.highlightField(field);
-      row.querySelector('button')?.click();
+      row.querySelector('button[aria-expanded]')?.click();
     });
     if (this.config.renderDetail) this.addDisclosure(row, item);
+    if (this.config.renderAction) {
+      const cell = row.insertCell();
+      const action = this.config.renderAction(item);
+      if (action) cell.append(action);
+    }
     return row;
   }
 
@@ -426,12 +438,9 @@ export class ConsoleDataList {
     }
     const top = row.getBoundingClientRect().top;
     this.closeDetail();
-    const detail = element('tr', 'data-list-detail');
-    const cell = detail.insertCell();
-    cell.colSpan = row.cells.length;
+    const { detail, cell } = this.mountDetail(row);
     cell.setAttribute('aria-live', 'polite');
     cell.textContent = 'Loading record…';
-    row.after(detail);
     open.textContent = 'Close';
     open.setAttribute('aria-expanded', 'true');
     row.classList.add('is-open');
@@ -439,6 +448,22 @@ export class ConsoleDataList {
     const controller = new AbortController();
     this.detail = { controller, detail, row, open };
     void this.loadDetail(item, cell, controller.signal);
+  }
+
+  mountDetail(row) {
+    if (this.config.drawer) {
+      const detail = element('aside', 'data-list-drawer');
+      detail.setAttribute('aria-label', this.config.label + ' detail');
+      const cell = element('div');
+      detail.append(button('Close details', () => this.closeDetail(true)), cell);
+      this.viewport.after(detail);
+      return { detail, cell };
+    }
+    const detail = element('tr', 'data-list-detail');
+    const cell = detail.insertCell();
+    cell.colSpan = row.cells.length;
+    row.after(detail);
+    return { detail, cell };
   }
 
   async loadDetail(item, cell, signal) {
@@ -467,6 +492,7 @@ export class ConsoleDataList {
   }
 
   rowKey(event, row) {
+    if (event.target.closest('button')) return;
     const index = nextIndex(event.key, this.rows.indexOf(row), this.rows.length);
     if (index >= 0) {
       event.preventDefault();
@@ -474,7 +500,7 @@ export class ConsoleDataList {
     } else if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       const selectRow = event.key === ' ' && this.config.selectable;
-      row.querySelector(selectRow ? 'input' : 'button')?.click();
+      row.querySelector(selectRow ? 'input' : 'button[aria-expanded]')?.click();
     }
   }
 }

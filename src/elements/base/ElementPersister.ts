@@ -1,3 +1,5 @@
+import { isUnreadableDefinition } from '../../services/validation/ElementRequestValidationError.js';
+import { ElementCreateConflict } from '../../storage/ElementCreateConflict.js';
 import { notifyElementPublished } from './notifyElementPublished.js';
 /**
  * ElementPersister - Save, delete, exists, and content-validation logic.
@@ -16,7 +18,7 @@ import { ElementMissingError, ElementReadError, ElementUnreadableError, identity
 import { certifyNamedReference, type NameEvidenceSource } from './ElementNameEvidence.js';
 import * as path from 'node:path';
 import type { IElement } from '../../types/elements/IElement.js';
-import type { ElementType } from '../../portfolio/types.js';
+import { ElementType } from '../../portfolio/types.js';
 import { logger } from '../../utils/logger.js';
 import type { FileLockManager } from '../../security/fileLockManager.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
@@ -66,13 +68,15 @@ export interface ElementPersisterHost<T extends IElement> {
   canDelete?(element: T): Promise<{ allowed: boolean; reason?: string }>;
   canDeleteRepair(storageIdentity: string, reason: string, storedName?: string): Promise<{ allowed: boolean; reason?: string }>;
   onSaveError?(element: T, filePath: string, error: unknown): void;
-  createBackupBeforeSave(absolutePath: string): Promise<void>;
+  createBackupBeforeSave(absolutePath: string, allocation?: ElementSaveOptions['generatedMemoryAllocation']): Promise<void>;
   createBackupBeforeDelete(absolutePath: string, onCommitted?: () => void): Promise<boolean>;
   getElementLabel(): string;
   getElementLabelCapitalized(): string;
   getElementFilename(name: string): string;
   scanAndEvict(): Promise<void>;
   extractNameFromPath(relativePath: string): string;
+  normalizeReference(filePath: string): { relativePath: string; absolutePath: string };
+  validateStoragePath(absolutePath: string, filePath: string): Promise<void>;
   normalizeAndValidatePath(filePath: string): Promise<{ relativePath: string; absolutePath: string }>;
   readonly constructor: { name: string };
 }
@@ -173,7 +177,12 @@ export class ElementPersister<T extends IElement> {
     if (options?.updateOnly && options.exclusive) {
       throw new Error('An update-only save cannot also create exclusively');
     }
-    const { relativePath, absolutePath } = await this.host.normalizeAndValidatePath(filePath);
+    const isDbMode = isWritableStorageLayer(this.storageLayer);
+    const allocation = !isDbMode && this.host.elementType === ElementType.MEMORY
+      ? options?.generatedMemoryAllocation : undefined;
+    const { relativePath, absolutePath } = allocation
+      ? this.host.normalizeReference(filePath)
+      : await this.host.normalizeAndValidatePath(filePath);
 
     return this.fileLockManager.withLock(`element:${absolutePath}`, async () => {
       const correlationId = randomUUID();
@@ -197,7 +206,6 @@ export class ElementPersister<T extends IElement> {
         this.events.createEventPayload({ correlationId, filePath: relativePath, element }),
       );
 
-      const isDbMode = isWritableStorageLayer(this.storageLayer);
       let savedRelativePath = relativePath;
       // The written file's version, as the write itself observed it; none means the instance is unversioned.
       let writtenVersion: StorageCacheVersion | undefined;
@@ -229,9 +237,10 @@ export class ElementPersister<T extends IElement> {
       });
 
       await transaction.run(async () => {
-        const content = await this.prepareSaveContent(element, relativePath, source);
+        const content = await this.prepareSaveContent(element, relativePath, source, options);
         this.cache.assertPublicationLease(lease);
 
+        if (!isDbMode) await this.allocateDirectory(absolutePath, filePath, options, allocation);
         if (isDbMode) {
           const elementId = await this.storageLayer.writeContent(
             this.host.elementType,
@@ -254,7 +263,6 @@ export class ElementPersister<T extends IElement> {
           );
           savedRelativePath = elementId;
         } else if (options?.exclusive) {
-          await this.fileOperations.createDirectory(path.dirname(absolutePath));
           // The created file's version, observed at its published destination.
           let createdVersion: StorageCacheVersion | undefined;
           const created = await this.fileOperations.createFileExclusive(absolutePath, content, {
@@ -267,10 +275,6 @@ export class ElementPersister<T extends IElement> {
           }
           writtenVersion = createdVersion;
         } else {
-          if (!options?.updateOnly) {
-            await this.fileOperations.createDirectory(path.dirname(absolutePath));
-          }
-          await this.host.createBackupBeforeSave(absolutePath);
           // Under this process-local lock, updateOnly never inserts after deletion.
           // Unguarded updateOnly checks existence only; expectedFileSnapshot also
           // checks content and inode identity. External writers are not coordinated.
@@ -293,24 +297,49 @@ export class ElementPersister<T extends IElement> {
     });
   }
 
-  private async prepareSaveContent(element: T, filePath: string, source?: string): Promise<string> {
-    if (source !== undefined) {
-      await this.host.beforeSourceSave?.(element, filePath);
-      return source;
+  private async allocateDirectory(absolutePath: string, filePath: string, options?: ElementSaveOptions,
+    allocation?: ElementSaveOptions['generatedMemoryAllocation']): Promise<void> {
+    try {
+      if (allocation || !options?.updateOnly) await this.fileOperations.createDirectory(path.dirname(absolutePath));
+      if (!options?.exclusive && (!allocation || await this.fileOperations.exists(absolutePath))) {
+        await this.host.createBackupBeforeSave(absolutePath, allocation);
+      }
+    } catch (error) {
+      if (allocation) allocation.failed = true;
+      throw error;
     }
-    await this.host.beforeSave?.(element, filePath);
-    const content = await this.host.serializeElement(element);
-    this.host.validateSerializedContent(content);
+    // A policy-resolved backup can move the referent and leave a dangling link.
+    // Check the actual leaf after the move, outside the allocation failure handler.
+    if (allocation) await this.host.validateStoragePath(absolutePath, filePath);
+  }
+
+  private async prepareSaveContent(element: T, filePath: string, source?: string, options?: ElementSaveOptions): Promise<string> {
+    let content: string;
+    if (source === undefined) {
+      await this.host.beforeSave?.(element, filePath);
+      content = await this.host.serializeElement(element);
+      this.host.validateSerializedContent(content);
+    } else {
+      await this.host.beforeSourceSave?.(element, filePath);
+      content = source;
+    }
+    try {
+      await this.loader.assertDefinitionReadable(content, filePath);
+    } catch (error) {
+      if (options?.saveAttempt && isUnreadableDefinition(error)) options.saveAttempt.refusedBeforeWrite = true;
+      throw error;
+    }
     return content;
   }
 
   private async occupiedFileError(reference: string): Promise<NodeJS.ErrnoException> {
-    let occupant: string;
-    let cause: unknown;
-    try { occupant = (await this.loader.loadDefinition(reference)).metadata.name; }
-    catch (error) { occupant = `unreadable definition at ${reference}`; cause = error; }
-    return Object.assign(new Error(`${this.host.getElementLabelCapitalized()} '${occupant}' already exists at '${reference}'`,
-      { cause }), { code: 'EEXIST', occupantName: occupant });
+    let storedName: string | undefined;
+    let unreadable;
+    try { storedName = (await this.loader.loadDefinition(reference)).metadata.name; }
+    catch (cause) { unreadable = { occupantName: `unreadable definition at ${reference}`, cause }; }
+    const occupant = storedName ?? unreadable?.occupantName;
+    return new ElementCreateConflict(`${this.host.getElementLabelCapitalized()} '${occupant}' already exists at '${reference}'`,
+      storedName, unreadable);
   }
 
   private async assertFileDeletionIdentity(target: ElementDeletionTarget<T>, reference: string): Promise<void> {

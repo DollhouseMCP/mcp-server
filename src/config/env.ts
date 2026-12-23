@@ -162,6 +162,7 @@ export const envSchema = z.object({
   DOLLHOUSE_HTTP_SESSION_POOL_SIZE: z.coerce.number().int().min(0).max(32).default(0),
   /** Start the web console alongside HTTP transport for session monitoring. */
   DOLLHOUSE_HTTP_WEB_CONSOLE: envBool(true),
+  DOLLHOUSE_SUPERVISION_GATEWAY_LINKS: z.string().optional(),
   DOLLHOUSE_COMPANION_API_ENABLED: z.string().optional().transform(value => value === 'true'),
   DOLLHOUSE_COMPANION_PUSH_MFA_PER_HOUR: z.coerce.number().int().min(1).max(60).default(10),
   DOLLHOUSE_COMPANION_TRUST_CF_IPCOUNTRY: z.string().optional().transform(value => value === 'true'),

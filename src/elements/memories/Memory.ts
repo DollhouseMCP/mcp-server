@@ -20,7 +20,7 @@ import { ElementType } from '../../portfolio/types.js';
 import { IElementMetadata } from '../../types/elements/IElement.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import crypto from 'crypto';
-import { SecurityMonitor } from '../../security/securityMonitor.js';
+import { SecurityMonitor, type SecurityEvent } from '../../security/securityMonitor.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
 import { MetadataService } from '../../services/MetadataService.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
@@ -198,15 +198,23 @@ export class Memory extends BaseElement implements IElement {
   // instructions inherited from BaseElement (v2.0 dual-field architecture)
   // content: overridden below with a custom getter that returns formatted entries
 
-  /** Bounded set for log deduplication — caps at 10k to prevent unbounded growth in long-running HTTP servers. */
-  private static readonly createdMemoryNames = new Set<string>();
-  private static readonly MAX_CREATED_MEMORY_NAMES = 10_000;
   // Issue #1948: Instance-injected service refs (replaces static resolvers).
   // Set via constructor params when MemoryManager creates Memory instances.
   private readonly _memoryManagerRef?: { list(): Promise<Memory[]>; save(memory: Memory, filePath?: string): Promise<void> };
   private readonly _retentionPolicyRef?: { shouldEnforceOnLoad(): boolean; isEnabled(): boolean };
   private readonly metadataServiceRef: MetadataService;
   private readonly appendCandidate: boolean;
+  private importEvents?: SecurityEvent[];
+
+  /** Hold mutation notices until the installer has admitted the replacement. */
+  collectImportEvents(events?: SecurityEvent[]): void {
+    this.importEvents = events;
+  }
+
+  private reportMutation(event: SecurityEvent): void {
+    if (this.importEvents) this.importEvents.push(event);
+    else SecurityMonitor.logSecurityEvent(event);
+  }
 
   /**
    * @deprecated Issue #1948: Use constructor injection instead.
@@ -300,6 +308,7 @@ export class Memory extends BaseElement implements IElement {
     /** Issue #1948: RetentionPolicyService ref for retention enforcement. */
     retentionPolicyRef?: { shouldEnforceOnLoad(): boolean; isEnabled(): boolean },
     appendCandidate = false,
+    quietInitialization = false,
   ) {
     // SECURITY FIX: Sanitize all inputs during construction
     const sanitizedMetadata = {
@@ -353,6 +362,7 @@ export class Memory extends BaseElement implements IElement {
     // Initialize LRU caches with size limits to prevent memory leaks
     this.sanitizationCache = new LRUCache<string>({
       name: 'memory-sanitization',
+      quietInitialization,
       maxSize: Memory.MAX_SANITIZATION_CACHE_SIZE,
       maxMemoryMB: Memory.MAX_SANITIZATION_CACHE_MEMORY_MB,
     });
@@ -402,19 +412,6 @@ export class Memory extends BaseElement implements IElement {
       enablePersistence: false // Future enhancement
     };
     this.searchIndex = new MemorySearchIndex(indexConfig);
-
-    // Log memory creation (once per unique name, bounded to prevent unbounded growth)
-    if (!this.appendCandidate && !Memory.createdMemoryNames.has(this.metadata.name)) {
-      SecurityMonitor.logSecurityEvent({
-        type: MEMORY_SECURITY_EVENTS.MEMORY_CREATED,
-        severity: 'LOW',
-        source: 'Memory.constructor',
-        details: `Memory created: ${this.metadata.name} with ${this.storageBackend} backend`
-      });
-      if (Memory.createdMemoryNames.size < Memory.MAX_CREATED_MEMORY_NAMES) {
-        Memory.createdMemoryNames.add(this.metadata.name);
-      }
-    }
   }
 
   /**
@@ -501,7 +498,7 @@ export class Memory extends BaseElement implements IElement {
     }
 
     // Log memory addition
-    if (!this.appendCandidate) SecurityMonitor.logSecurityEvent({
+    if (!this.appendCandidate) this.reportMutation({
       type: MEMORY_SECURITY_EVENTS.MEMORY_ADDED,
       severity: 'LOW',
       source: 'Memory.addEntry',
@@ -810,7 +807,7 @@ export class Memory extends BaseElement implements IElement {
       return;
     }
     this._isDirty = true;
-    if (!this.appendCandidate) SecurityMonitor.logSecurityEvent({
+    if (!this.appendCandidate) this.reportMutation({
       type: MEMORY_SECURITY_EVENTS.RETENTION_POLICY_ENFORCED,
       severity: 'MEDIUM',
       source,
@@ -1132,7 +1129,7 @@ export class Memory extends BaseElement implements IElement {
 
     if (deletedCount > 0) {
       this._isDirty = true;
-      if (!this.appendCandidate) SecurityMonitor.logSecurityEvent({
+      if (!this.appendCandidate) this.reportMutation({
         type: MEMORY_SECURITY_EVENTS.RETENTION_POLICY_ENFORCED,
         severity: 'LOW',
         source: 'Memory.enforceRetentionPolicy',

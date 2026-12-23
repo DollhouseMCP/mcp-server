@@ -1,5 +1,5 @@
+import { MemoryDefinitionReader } from './MemoryDefinitionReader.js';
 import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
-import { parseMemoryRetentionDays, resolveMemoryStorageBackend } from './memoryConfiguration.js';
 import { notifyElementPublished } from '../base/notifyElementPublished.js';
 import type { DefinitionSourceFrame } from '../base/ElementPersister.js';
 import { storageReferenceFromPath } from '../../storage/StorageReference.js';
@@ -31,7 +31,7 @@ import {
   STORAGE_LAYER_CONFIG
 } from '../../config/performance-constants.js';
 import { isWritableStorageLayer, type ElementSaveOptions, type SaveAttemptWitness, type UnindexedEntry } from '../../storage/IStorageLayer.js';
-import { ELEMENT_FILE_EXTENSIONS, acceptedExtensions, canonicalElementName } from '../../storage/ElementNameKeys.js';
+import { ELEMENT_FILE_EXTENSIONS, acceptedExtensions, canonicalElementName, storedElementName } from '../../storage/ElementNameKeys.js';
 import { markContentRejection } from '../../security/contentRejection.js';
 import { callerNamesOf, certifyNamedCandidate } from '../base/ElementNameEvidence.js';
 import { PackageResourceLocator } from '../../paths/PackageResourceLocator.js';
@@ -48,16 +48,12 @@ import { ValidationError } from '../../security/errors.js';
 import { BoundedDiagnosticMap } from '../../utils/BoundedDiagnosticMap.js';
 import type { ElementIndexEntry } from '../../storage/types.js';
 import { LRUCache } from '../../cache/LRUCache.js';
-import { SecurityMonitor } from '../../security/securityMonitor.js';
+import { SecurityMonitor, type SecurityEvent } from '../../security/securityMonitor.js';
 import { logger } from '../../utils/logger.js';
-import { sanitizeInput } from '../../security/InputValidator.js';
 import { SecureYamlParser, hasFrontmatterFraming, matchFrontmatterFrame } from '../../security/secureYamlParser.js';
-import { SECURITY_LIMITS } from '../../security/constants.js';
-import { MEMORY_CONSTANTS, MEMORY_SECURITY_EVENTS, SEED_MEMORY_FILENAME, DEFAULT_MEMORY_NAME } from './constants.js';
+import { MEMORY_CONSTANTS, MEMORY_SECURITY_EVENTS, SEED_MEMORY_FILENAME } from './constants.js';
 import { validateMemoryControlFields } from './memoryYamlValidation.js';
 import { MemoryType } from './types.js';
-import type { TriggerValidationService } from '../../services/validation/TriggerValidationService.js';
-import type { ValidationService } from '../../services/validation/ValidationService.js';
 import type { SerializationService } from '../../services/SerializationService.js';
 import type { MetadataService } from '../../services/MetadataService.js';
 import * as path from 'node:path';
@@ -65,7 +61,7 @@ import * as fs from 'node:fs/promises';
 import * as crypto from 'node:crypto';
 import { MemoryDrainRefusedError, MemoryWriteOutcomeError, type MemoryWriteOutcome } from '../../lifecycle/MemoryUpgradeLifecycle.js';
 import { ElementMessages } from '../../utils/elementMessages.js';
-import { sanitizeGatekeeperPolicy, getGatekeeperAuthoringErrors } from '../../handlers/mcp-aql/policies/ElementPolicies.js';
+import { getGatekeeperAuthoringErrors } from '../../handlers/mcp-aql/policies/ElementPolicies.js';
 
 // Issue #83: Centralized active element limits (configurable via env vars)
 import { getActiveElementLimitConfig } from '../../config/active-element-limits.js';
@@ -107,6 +103,10 @@ function extractOriginalName(corruptedName: string): string {
   return corruptedName.replace(/\.backup-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}-\d{3}(-v\d+)?$/, '');
 }
 
+function legacySaveName(name: string): string | undefined {
+  return isCorruptedBackupName(name) ? extractOriginalName(name) : undefined;
+}
+
 // Internal interface for parsed YAML structure
 interface ParsedMemoryData {
   data: Record<string, any>;
@@ -123,8 +123,10 @@ interface BackupCleanupResult {
 }
 
 type GuardedMemoryRead = Readonly<{memory: Memory; content: string; locator: string; definition?: ParsedMemoryData}>;
+type MemoryFormat = 'json' | 'yaml' | 'markdown';
 type MemoryWritePhase = 'not-started' | 'started' | 'known-committed';
 interface MemoryWriteAttempt {
+  allocation?: {failed: boolean};
   phase: MemoryWritePhase;
   saveAttempt?: SaveAttemptWitness;
 }
@@ -158,9 +160,8 @@ export class MemoryManager extends BaseElementManager<Memory> {
     maxMemoryMB: 5,
     ttlMs: 0,
   });
-  private readonly triggerValidationService: TriggerValidationService;
-  private readonly validationService: ValidationService;
   private readonly serializationService: SerializationService;
+  private readonly reader: MemoryDefinitionReader;
   private readonly metadataService: MetadataService;
   /** Issue #1948: Retention policy service ref, passed to Memory instances at construction. */
   private _retentionPolicyService?: { shouldEnforceOnLoad(): boolean; isEnabled(): boolean };
@@ -202,8 +203,9 @@ export class MemoryManager extends BaseElementManager<Memory> {
     this.memoryUpgrade = deps.memoryUpgradeLifecycle;
     this.memoryUpgrade?.registerOwner(this);
     this.metadataService = deps.metadataService;
-    this.triggerValidationService = deps.validationRegistry.getTriggerValidationService();
-    this.validationService = deps.validationRegistry.getValidationService();
+    this.reader = new MemoryDefinitionReader(deps, {
+      manager: this, retention: () => this._retentionPolicyService, bodyIds: this.loadedMarkdownBodyIds,
+    });
     this.serializationService = deps.serializationService;
     this._retentionPolicyService = deps.memoryRetentionPolicyService;
   }
@@ -234,9 +236,10 @@ export class MemoryManager extends BaseElementManager<Memory> {
     return 'memory';
   }
 
-  // MemoryManager has its own backup system (moveToUserBackup) and its
-  // save/delete don't call super — no-op the universal backup hooks.
-  protected override async createBackupBeforeSave(): Promise<void> { /* no-op */ }
+  // Only generated memory destinations use the dated user backup policy.
+  protected override async createBackupBeforeSave(target: string, allocation?: ElementSaveOptions['generatedMemoryAllocation']): Promise<void> {
+    if (allocation) await this.moveToUserBackup(target);
+  }
   protected override createBackupBeforeDelete(): Promise<boolean> { return Promise.resolve(false); }
 
   /**
@@ -404,145 +407,24 @@ export class MemoryManager extends BaseElementManager<Memory> {
       maxSourceLength: MEMORY_CONSTANTS.MAX_YAML_SIZE, maxMetadataLength: MEMORY_CONSTANTS.MAX_YAML_SIZE };
   }
 
-  protected override parseContent(content: string): { data: Record<string, unknown>; content: string } {
-    if (content.length > MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE) {
-      throw markContentRejection(new Error('Memory exceeds the bounded legacy recovery read limit'));
-    }
-    if (!content.trim()) return { data: {}, content: '' };
-
-    // Issue #2864: read with the legacy recovery limit, not the write limit.
-    // Files written before #2329 could reach 2MB; rejecting them here made the
-    // memory report "not found" with no warning. They load read-only instead:
-    // validateSerializedMemoryYaml still enforces MAX_YAML_SIZE on every save.
-    const parsed = this.serializationService.parseFrontmatter(content, {
-      maxYamlSize: MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE,
-      maxContentSize: MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE,
-      validateContent: false,  // FIX (#1206): Local files are pre-trusted
-      source: 'MemoryManager.parseContent',
-      schema: 'json',  // FIX #1430: Preserve booleans (autoLoad) and numbers (priority)
-    });
-
-    if (content.length > MEMORY_CONSTANTS.MAX_YAML_SIZE) {
-      this.reportOversizedLegacyMemory(parsed.data as Record<string, unknown>, content.length);
-    }
-
-    return { data: parsed.data as Record<string, unknown>, content: parsed.content };
+  protected override parseContent(content: string): ParsedMemoryData {
+    return this.reader.parseContent(content);
   }
 
-  /**
-   * Issue #2864: an older memory over the write limit loads read-only. Record
-   * it at HIGH severity so it can be found and split, instead of disappearing.
-   */
-  private reportOversizedLegacyMemory(data: Record<string, unknown>, contentLength: number): void {
-    const nested = data.metadata && typeof data.metadata === 'object'
-      ? (data.metadata as Record<string, unknown>).name
-      : undefined;
-    const rawName = typeof nested === 'string' ? nested : data.name;
-    const name = typeof rawName === 'string' ? sanitizeInput(rawName, 100) : 'unknown';
-    const details = `Memory '${name}' is ${contentLength} characters, over the ${MEMORY_CONSTANTS.MAX_YAML_SIZE} limit. ` +
-      `Loaded read-only: new entries are rejected until it is split into smaller memories.`;
-    logger.warn(`[MemoryManager] ${details}`);
-    SecurityMonitor.logSecurityEvent({
-      type: 'CONTENT_SIZE_EXCEEDED',
-      severity: 'HIGH',
-      source: 'MemoryManager.parseContent',
-      details,
-      metadata: { contentLength, limit: MEMORY_CONSTANTS.MAX_YAML_SIZE },
-    });
+  protected override migrateMetadataDefaults(data: Record<string, unknown>, filePath: string): void {
+    this.reader.migrateMetadataDefaults(data, filePath);
   }
 
-  /**
-   * Memory-specific metadata defaults.
-   *
-   * Preserves memory's existing default behavior which differs from the
-   * base class: memories use 'Unnamed Memory' (not filename-derived) for
-   * missing names, and leave author as undefined (not 'unknown').
-   */
-  protected override migrateMetadataDefaults(data: Record<string, unknown>, _filePath: string): void {
-    if (!data.type) {
-      data.type = 'memory';
-    }
-    if (!data.name) {
-      data.name = DEFAULT_MEMORY_NAME;
-    }
-    if (!data.version) {
-      data.version = '1.0.0';
-    }
-    // Note: author intentionally NOT defaulted — memory's parseMemoryFile
-    // leaves author as undefined when not specified, unlike other element
-    // types which default to 'unknown'.
-  }
-
-  /**
-   * Post-load hook: populate memory-specific fields (entries, instructions, markdown body)
-   * from the YAML already parsed by super.load(). Avoids re-reading the file/DB record.
-   */
-  protected override afterLoad(
-    memory: Memory,
-    filePath: string,
-    parsedData?: { data: Record<string, unknown>; content: string },
-    options?: { suppressLoadPolicy?: boolean },
-  ): Promise<void> {
-    this.populateLoadedMemory(memory, parsedData, options);
-    const metadata = memory.metadata as MemoryMetadata;
-    if (!metadata.memoryType) {
-      const folder = filePath.split(/[\\/]/)[0];
-      if (folder === 'system') metadata.memoryType = MemoryType.SYSTEM;
-      if (folder === 'adapters') metadata.memoryType = MemoryType.ADAPTER;
-    }
-    return Promise.resolve();
-  }
-
-  private populateLoadedMemory(
-    memory: Memory,
-    parsedData?: { data: Record<string, unknown>; content: string },
-    options?: { suppressLoadPolicy?: boolean },
-  ): void {
-    if (!parsedData) return; // Defensive — base always supplies it, but the hook is optional.
-
-    // Fix #918: Read instructions from root-level YAML
-    const rootInstructions = parsedData.data.instructions;
-    if (rootInstructions && typeof rootInstructions === 'string') {
-      memory.instructions = rootInstructions;
-    }
-
-    // Strip format_version from runtime metadata (Fix #912)
-    delete (memory.metadata as any).format_version;
-
-    // Load saved entries if present (from pure YAML entries array)
-    const entries = parsedData.data.entries;
-    if (Array.isArray(entries) && entries.length > 0) {
-      memory.deserializeRuntimeState(JSON.stringify({
-        id: memory.id,
-        type: memory.type,
-        version: memory.version,
-        metadata: memory.metadata,
-        extensions: memory.extensions,
-        entries,
-      }), memory, options);
-    }
-
-    // If markdown content exists after frontmatter, add it as a memory entry.
-    // Preserves content from seed memories and memory files with markdown sections.
-    if (parsedData.content.trim()) {
-      // Loading existing bytes must not apply append-time capacity or retention
-      // policy: a full memory may be read-only, but its body is still data.
-      this.appendLoadedMarkdownBody(memory, parsedData.content.trim());
-    }
-  }
-
-  private appendLoadedMarkdownBody(memory: Memory, content: string): void {
-    const existingIds = new Set(memory.getEntries().keys());
-    memory.appendLoadedMarkdownBody(content);
-    const appended = [...memory.getEntries().values()].filter(entry => !existingIds.has(entry.id));
-    if (appended.length === 1) this.loadedMarkdownBodyIds.set(memory, appended[0].id);
+  protected override afterLoad(memory: Memory, reference: string, parsed?: ParsedMemoryData,
+    options?: { suppressLoadPolicy?: boolean }): Promise<void> {
+    return this.reader.afterLoad(memory, reference, parsed, options);
   }
 
   /**
    * Move existing memory file to user backup directory
    * Issue #49: Prevents duplicate files by backing up instead of versioning
    */
-  private async moveToUserBackup(existingPath: string): Promise<string> {
+  private async moveToUserBackup(existingPath: string, preserve = false): Promise<string> {
     const date = new Date();
     const dateFolder = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
     const backupDir = path.join(this.memoriesDir, 'backups', 'user', dateFolder);
@@ -552,6 +434,11 @@ export class MemoryManager extends BaseElementManager<Memory> {
     const timestamp = date.toISOString().replaceAll(/[:.]/g, '-');
     const backupName = filename.replace('.yaml', `.backup-${timestamp}.yaml`);
 
+    if (preserve) {
+      const copy = await this.copySeedBackup(existingPath, backupDir, backupName);
+      await this.pruneBackupsForMemory(backupDir, filename, copy);
+      return storageReferenceFromPath(path.relative(this.memoriesDir, path.join(backupDir, copy)));
+    }
     await this.fileOperations.renameFile(existingPath, path.join(backupDir, backupName));
     logger.info(`[MemoryManager] Issue #49: Moved existing file to backup: ${backupName}`);
 
@@ -560,20 +447,50 @@ export class MemoryManager extends BaseElementManager<Memory> {
     return storageReferenceFromPath(path.relative(this.memoriesDir, path.join(backupDir, backupName)));
   }
 
+  private async copySeedBackup(source: string, directory: string, name: string): Promise<string> {
+    let candidate = name;
+    for (;;) {
+      const destination = path.join(directory, candidate);
+      try {
+        await this.fileOperations.copyFile(source, destination, { exclusive: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        const { name: stem, ext } = path.parse(name);
+        candidate = `${stem}-${crypto.randomUUID()}${ext}`;
+        continue;
+      }
+      await this.verifySeedBackup(source, destination);
+      return candidate;
+    }
+  }
+
+  private async verifySeedBackup(source: string, destination: string): Promise<void> {
+    try {
+      const original = await fs.readFile(source);
+      const copy = await fs.readFile(destination);
+      if (!original.equals(copy)) throw new Error('Seed backup verification failed');
+    } catch (error) {
+      await this.fileOperations.deleteFile(destination).catch(cleanupError => {
+        logger.warn('Failed to remove unverified seed backup', {destination, cleanupError});
+      });
+      throw error;
+    }
+  }
+
   /**
    * Prune excess backups for a specific memory in a date folder.
    * Keeps only the N most recent backups (by timestamp in filename).
    * Issue #654: Prevents unbounded backup growth (was 197k+ files).
    */
-  private async pruneBackupsForMemory(backupDir: string, memoryFilename: string): Promise<void> {
-    const maxBackups = STORAGE_LAYER_CONFIG.MAX_BACKUPS_PER_MEMORY;
+  private async pruneBackupsForMemory(backupDir: string, memoryFilename: string, protectedName?: string): Promise<void> {
+    const maxBackups = Math.max(0, STORAGE_LAYER_CONFIG.MAX_BACKUPS_PER_MEMORY - (protectedName ? 1 : 0));
     const baseName = memoryFilename.replace('.yaml', '');
 
     try {
       const allFiles = await this.fileOperations.listDirectory(backupDir);
       // Find all backups for this specific memory
       const memoryBackups = allFiles
-        .filter(f => f.startsWith(`${baseName}.backup-`) && f.endsWith('.yaml'))
+        .filter(f => f !== protectedName && f.startsWith(`${baseName}.backup-`) && f.endsWith('.yaml'))
         .sort((a, b) => a.localeCompare(b)); // Lexicographic sort = chronological for ISO timestamps
 
       if (memoryBackups.length <= maxBackups) return;
@@ -609,10 +526,9 @@ export class MemoryManager extends BaseElementManager<Memory> {
    * - USER: YYYY-MM-DD/ (date-based folders)
    * @param element Memory element to save
    * @param memoryType Type of memory (defaults to USER)
-   * @param fileName Optional custom filename
    * @returns Full path to memory file
    */
-  private async generateMemoryPath(element: Memory, memoryType?: MemoryType, fileName?: string): Promise<string> {
+  private generateMemoryPath(element: Memory, memoryType?: MemoryType): string {
     const type = memoryType || MemoryType.USER;
     let targetDir: string;
 
@@ -634,19 +550,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
       }
     }
 
-    // Ensure target directory exists
-    await this.fileOperations.createDirectory(targetDir);
-
-    // Generate filename using unified normalization
-    // Note: Memory files use .yaml extension, so we use normalizeFilename() directly
-    const baseName = fileName || `${this.normalizeFilename(element.metadata.name || 'memory')}.yaml`;
-
-    // Issue #49: Check if file exists and move to backup if so (instead of version suffixes)
-    const targetPath = path.join(targetDir, baseName);
-    if (await this.fileOperations.exists(targetPath)) {
-      await this.moveToUserBackup(targetPath);
-    }
-    return targetPath;
+    return path.join(targetDir, `${this.normalizeFilename(element.metadata.name || 'memory')}.yaml`);
   }
 
   /**
@@ -824,12 +728,14 @@ export class MemoryManager extends BaseElementManager<Memory> {
     // Quiet candidates still normalize; the repair audit waits for live publication.
     if (!this.guardedUpdateAdapter && !source) this.repairLegacySaveName(element, !unacknowledgedAppend);
     // A definite pure validation refusal is not a started/unknown write.
-    const validation = element.validate();
-    if (!validation.valid) throw new Error(`Invalid memory: ${validation.errors?.map(error => error.message).join(', ')}`);
+    this.validateSaveValues(element);
     // Capture owner/root before the preflight await.
     const owner = this.captureUpgradeOwner();
     const root = this.memoriesDir;
-    await this.assertPersistable(element);
+    // Preview the locator without moving path errors outside the tracked write.
+    // A second repair or an intervening persisted path can change the final destination.
+    const reference = filePath || element.getFilePath() || await this.resolveMemorySavePath(element);
+    await this.assertPersistable(element, reference, {source: source?.content});
     if (this.captureUpgradeOwner() !== owner || this.memoriesDir !== root) throw new MemoryDrainRefusedError('Memory preflight ownership changed');
     const target = JSON.stringify([isWritableStorageLayer(this.storageLayer) ? 'database' : 'file', owner, root,
       filePath ?? element.getFilePath() ?? element.metadata.name]);
@@ -860,7 +766,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
           if (this.guardedUpdateAdapter) throw cause;
           if (attempt.saveAttempt?.refusedBeforeWrite && !unacknowledgedAppend) throw cause;
           let outcome: 'refused-before-write' | 'unknown' | 'known-committed' = 'unknown';
-          if (attempt.phase === 'not-started' || attempt.saveAttempt?.refusedBeforeWrite) outcome = 'refused-before-write';
+          if (attempt.phase === 'not-started' || attempt.allocation?.failed || attempt.saveAttempt?.refusedBeforeWrite) outcome = 'refused-before-write';
           else if (attempt.phase === 'known-committed') outcome = 'known-committed';
           throw new MemoryWriteOutcomeError(outcome, cause);
         }
@@ -992,8 +898,8 @@ export class MemoryManager extends BaseElementManager<Memory> {
   private repairLegacySaveName(element: Memory, emitAudit = true): void {
     // Issue #39: Auto-repair corrupted backup names before saving
     const memoryName = element.metadata.name;
-    if (isCorruptedBackupName(memoryName)) {
-      const originalName = extractOriginalName(memoryName);
+    const originalName = legacySaveName(memoryName);
+    if (originalName !== undefined) {
       logger.warn(
         `[MemoryManager] Issue #39: Detected corrupted backup name '${memoryName}', ` +
         `auto-repairing to '${originalName}'`
@@ -1013,6 +919,11 @@ export class MemoryManager extends BaseElementManager<Memory> {
     });
   }
 
+  private validateSaveValues(element: Memory): void {
+    const validation = element.validate();
+    if (!validation.valid) throw new Error(`Invalid memory: ${validation.errors?.map(error => error.message).join(', ')}`);
+  }
+
   private async saveMemoryKnown(element: Memory, filePath?: string, options?: ElementSaveOptions,
     attempt?: MemoryWriteAttempt, verifyUnacknowledgedSource?: () => void,
     source?: { readonly content: string; readonly publish: (resolvedPath: string, options?: ElementSaveOptions) => Promise<void> }): Promise<void> {
@@ -1023,11 +934,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     }
     if (!source) this.repairLegacySaveName(element);
 
-    // Validate element structure before save
-    const validation = element.validate();
-    if (!validation.valid) {
-      throw new Error(`Invalid memory: ${validation.errors?.map(e => e.message).join(', ')}`);
-    }
+    this.validateSaveValues(element);
 
     // Deduplication telemetry: emit MEMORY_DUPLICATE_DETECTED if this element's
     // content hash matches a previously saved memory (informational — does not block).
@@ -1049,6 +956,9 @@ export class MemoryManager extends BaseElementManager<Memory> {
     // 3) newly generated date/type-based path for first-time saves
     // Keeping #2 ahead of #3 prevents loaded memories from being copied into a new
     // date folder on each save (Issue #699).
+    const allocation = this.generatesDestination(element, filePath) ? { failed: false } : undefined;
+    if (attempt) attempt.allocation = allocation;
+    if (allocation || options?.generatedMemoryAllocation) options = { ...options, generatedMemoryAllocation: allocation };
     const resolvedRelativePath = await this.resolveMemorySavePath(element, filePath);
 
     // Delegate to base class — gains: file lock, transaction, events, DB/file branching.
@@ -1255,7 +1165,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
       ...(Object.hasOwn(metadata, 'triggers') ? {triggers: configured.triggers} : {}),
       ...(Object.hasOwn(metadata, 'gatekeeper') ? {gatekeeper: configured.gatekeeper} : {})};
     candidate.applyPersistenceReplacement(replacementMetadata, parsed.entries, parsed.extensions, parsed.instructions);
-    await this.assertPersistable(candidate);
+    await this.assertPersistable(candidate, source.getFilePath(), {rawName: this.consoleRawNames.has(source) ? rawName : undefined});
     if (this.consoleRawNames.has(source)) this.consoleSerializationNames.set(candidate, rawName);
     return candidate;
   }
@@ -1322,6 +1232,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
         visibility: (detached.metadata as MemoryMetadata & { visibility?: string }).visibility,
       } };
       this.validateSerializedContent(content);
+      await this.assertDefinitionReadable(content, locator ?? original.locator);
       this.requireGuardedContext(tenant, contextRoot);
       this.assertPublicationLease(lease);
       if (attempt) attempt.phase = 'started';
@@ -1393,6 +1304,10 @@ export class MemoryManager extends BaseElementManager<Memory> {
    * Resolve the target save path for a memory element.
    * Returns a relative path within memoriesDir suitable for super.save().
    */
+  private generatesDestination(element: Memory, filePath?: string): boolean {
+    return !filePath && !element.getFilePath() && !isWritableStorageLayer(this.storageLayer);
+  }
+
   private async resolveMemorySavePath(element: Memory, filePath?: string): Promise<string> {
     // DB mode: the storage layer is indexed by UUID, not filesystem path.
     // Pass UUIDs (or the element's persisted UUID) straight through without
@@ -1424,7 +1339,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     // First-time save — generate a new date/type-based path
     const memoryMeta = element.metadata as MemoryMetadata;
     const memoryType = memoryMeta.memoryType || MemoryType.USER;
-    const fullPath = await this.generateMemoryPath(element, memoryType);
+    const fullPath = this.generateMemoryPath(element, memoryType);
     return storageReferenceFromPath(path.relative(this.memoriesDir, fullPath));
   }
 
@@ -1434,9 +1349,17 @@ export class MemoryManager extends BaseElementManager<Memory> {
    * longer be persisted, instead of the failure surfacing only in a deferred save
    * where it cannot be reported back to the caller.
    */
-  async assertPersistable(element: Memory): Promise<void> {
+  async assertPersistable(element: Memory, reference?: string,
+    options?: {source?: string; rawName?: string; previewRepair?: boolean}): Promise<void> {
+    const repaired = options?.previewRepair ? legacySaveName(element.metadata.name) : undefined;
+    if (repaired !== undefined) {
+      element = element.createPersistenceCandidate();
+      element.assignName(repaired);
+    }
     const yamlContent = await this.serializeElement(element);
     this.validateSerializedContent(yamlContent);
+    const prospective = options?.rawName === undefined ? options?.source ?? yamlContent : this.serializeMemoryDefinition(element, options.rawName);
+    await this.assertDefinitionReadable(prospective, reference ?? await this.resolveMemorySavePath(element));
   }
 
   /**
@@ -2153,10 +2076,8 @@ export class MemoryManager extends BaseElementManager<Memory> {
       const existingMemory = await this.findExistingSeedMemory(seedFileName);
       if (existingMemory === 'skip') return;
 
-      // If existing memory found, check if we need to reinstall
-      if (existingMemory && await this.prepareExistingSeedForInstall(existingMemory, seedFileName)) {
-        return;
-      }
+      const removal = existingMemory instanceof Memory ? this.seedRemoval(existingMemory, seedFileName) : existingMemory;
+      if (removal === false) return;
 
       // Read the seed file
       logger.info(`[MemoryManager] Step 11: Reading seed file content...`);
@@ -2165,10 +2086,15 @@ export class MemoryManager extends BaseElementManager<Memory> {
 
       // Parse and create memory instance
       logger.info(`[MemoryManager] Step 12: Parsing seed content and creating memory instance...`);
-      const memory = await this.parseSeedMemory(seedContent);
+      const events: SecurityEvent[] = [];
+      const memory = await this.parseSeedMemory(seedContent, events);
 
       // Set memory type to SYSTEM and ensure autoLoad is enabled
       this.configureSeedMemory(memory);
+      await this.admitSeed(memory);
+      if (typeof removal === 'string') await this.deleteExistingSeedMemory(removal);
+      else if (removal) await this.backUpUnreadableSeed(removal.reference, removal.cause);
+      for (const event of events) SecurityMonitor.logSecurityEvent(event);
 
       // Save to portfolio (this will use system/ folder based on memoryType)
       logger.info(`[MemoryManager] Step 14: Saving seed memory to portfolio (should go to system/ folder)...`);
@@ -2199,14 +2125,13 @@ export class MemoryManager extends BaseElementManager<Memory> {
    * examined; an unreadable legacy copy is reported and left in place, and never blocks the system/
    * install.
    */
-  private async findExistingSeedMemory(seedFileName: string): Promise<Memory | undefined | 'skip'> {
+  private async findExistingSeedMemory(seedFileName: string): Promise<Memory | undefined | 'skip' | { reference: string; cause: unknown }> {
     const systemReference = `system/${seedFileName}`;
     try {
       return this.foundSeed(seedFileName, await this.loadStoredReference(systemReference, { optional: true }));
     } catch (error) {
       if (isRejectedDefinition(error)) {
-        await this.backUpUnreadableSeed(systemReference, error);
-        return undefined;
+        return { reference: systemReference, cause: error };
       }
       if (!isProvenAbsence(error)) {
         logger.warn(`[MemoryManager] Seed memory '${systemReference}' could not be examined; left untouched, install skipped`,
@@ -2245,10 +2170,10 @@ export class MemoryManager extends BaseElementManager<Memory> {
       { reason: elementReadFailure(cause, reference).message });
   }
 
-  private async prepareExistingSeedForInstall(
+  private seedRemoval(
     existingMemory: Memory,
     seedFileName: string
-  ): Promise<boolean> {
+  ): string | false {
     logger.info(`[MemoryManager] Step 8: Analyzing existing seed memory content...`);
     const entries = existingMemory.getAllEntries();
     logger.debug(`[MemoryManager] Found ${entries.length} entries in existing memory`);
@@ -2257,13 +2182,33 @@ export class MemoryManager extends BaseElementManager<Memory> {
       // FIX #1430: Reinstalling deletes the memory from cache, losing activation status.
       logger.info(`[MemoryManager] ✅ Seed memory already installed with content - skipping reinstallation`);
       logger.info(`[MemoryManager] 🎉 Seed memory installation check complete (already installed)`);
-      return true;
+      return false;
     }
 
     logger.info(`[MemoryManager] Step 9: Existing seed memory is empty (${entries.length} entries), will reinstall`);
-    // Delete the file the check loaded, never another file the seed filename could also address.
-    await this.deleteExistingSeedMemory(existingMemory.getFilePath() ?? seedFileName);
-    return false;
+    return existingMemory.getFilePath() ?? seedFileName;
+  }
+
+  private async admitSeed(memory: Memory): Promise<void> {
+    const original = memory.metadata.name;
+    try {
+      await this.checkSeedForm(memory);
+      if (this.memoryUpgrade && legacySaveName(memory.metadata.name) !== undefined) await this.checkSeedForm(memory);
+    } catch (error) {
+      logger.error('[MemoryManager] ❌ Failed to save seed memory:', error);
+      throw error;
+    } finally {
+      memory.metadata.name = original;
+    }
+  }
+
+  private async checkSeedForm(memory: Memory): Promise<void> {
+    const repaired = legacySaveName(memory.metadata.name);
+    if (repaired !== undefined) memory.assignName(repaired);
+    this.validateSaveValues(memory);
+    this.calculateContentHash(memory);
+    const { relativePath } = await this.normalizeAndValidatePath(await this.resolveMemorySavePath(memory));
+    await this.assertPersistable(memory, relativePath);
   }
 
   private seedEntriesHaveContent(entries: ReturnType<Memory['getAllEntries']>): boolean {
@@ -2280,6 +2225,10 @@ export class MemoryManager extends BaseElementManager<Memory> {
   private async deleteExistingSeedMemory(seedFileName: string): Promise<void> {
     logger.info(`[MemoryManager] Step 10: Removing existing seed memory...`);
     try {
+      if (!isWritableStorageLayer(this.storageLayer)) {
+        const { absolutePath } = await this.normalizeAndValidatePath(seedFileName);
+        await this.moveToUserBackup(absolutePath, true);
+      }
       await this.delete(seedFileName);
       logger.info(`[MemoryManager] ✅ Removed existing seed memory, will install latest version`);
     } catch (error) {
@@ -2288,9 +2237,9 @@ export class MemoryManager extends BaseElementManager<Memory> {
     }
   }
 
-  private async parseSeedMemory(seedContent: string): Promise<Memory> {
+  private async parseSeedMemory(seedContent: string, events: SecurityEvent[]): Promise<Memory> {
     try {
-      const memory = await this.importElement(seedContent, 'yaml');
+      const memory = await this.importMemory(seedContent, 'yaml', events);
       logger.info(`[MemoryManager] ✅ Successfully parsed seed memory`);
       logger.debug(`[MemoryManager] Memory name: ${memory.metadata.name}`);
       return memory;
@@ -2436,33 +2385,47 @@ export class MemoryManager extends BaseElementManager<Memory> {
       logger.warn(`Memory creation warnings: ${validationResult.warnings.join(', ')}`);
     }
 
-    // Check for duplicate (moved from createElement handler)
-    if (metadata.name !== undefined) await this.assertNameAvailable(metadata.name);
-
-    // Separate content and instructions from metadata fields
-    // Creation always assigns a fresh identity; only loading restores one.
-    const { content, instructions, ...metadataFields } = metadata;
-    delete metadataFields.unique_id;
-
-    // Create instance
-    const memory = new Memory(metadataFields, this.metadataService, this, this._retentionPolicyService);
-
-    // Set instructions if provided (v2.0 dual-field: memory-level directives)
-    if (instructions) {
-      memory.instructions = instructions;
+    const requested = storedElementName(metadata.name, ElementType.MEMORY);
+    // Resolve stacked backup suffixes before either save path can repair the name again.
+    let name = requested;
+    for (let repaired = legacySaveName(name); repaired !== undefined && repaired !== name; repaired = legacySaveName(name)) {
+      name = storedElementName(repaired, ElementType.MEMORY);
     }
+    const memory = await this.saveNewElement(name, async options => {
+      // Separate content and instructions from metadata fields
+      // Creation always assigns a fresh identity; only loading restores one.
+      const { content, instructions, ...metadataFields } = metadata;
+      delete metadataFields.unique_id;
+      metadataFields.name = name;
 
-    // Add initial entry if content provided (moved from createElement handler)
-    if (content) {
-      await memory.addEntry(content);
-    }
+      // Create instance
+      const memory = new Memory(metadataFields, this.metadataService, this, this._retentionPolicyService);
 
-    // Save (moved from createElement handler)
-    await this.validatePreparedRequest(memory, '', 'metadata.');
-    await this.save(memory);
+      // Set instructions if provided (v2.0 dual-field: memory-level directives)
+      if (instructions) {
+        memory.instructions = instructions;
+      }
+
+      // Add initial entry if content provided (moved from createElement handler)
+      if (content) {
+        await memory.addEntry(content);
+      }
+
+      // Save (moved from createElement handler)
+      await this.validatePreparedRequest(memory, await this.resolveMemorySavePath(memory), 'metadata.');
+      await this.save(memory, undefined, options);
+      return memory;
+    });
     // Note: No reload() here — save() caches the element correctly.
     // See Issue #491 for why PersonaManager's reload-after-create was removed.
 
+    if (requested !== name) this.recordLegacyNameRepair(requested, name);
+    SecurityMonitor.logSecurityEvent({
+      type: MEMORY_SECURITY_EVENTS.MEMORY_CREATED,
+      severity: 'LOW',
+      source: 'MemoryManager.create',
+      details: `Memory created: ${memory.metadata.name} with ${(memory.metadata as MemoryMetadata).storageBackend} backend`
+    });
     logger.info(`Memory created: ${memory.metadata.name}`);
     return memory;
   }
@@ -2494,7 +2457,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
    */
   private async createMemoryFromParsed(
     parsed: any,
-    markdownContent: string | undefined
+    markdownContent: string | undefined, events?: SecurityEvent[]
   ): Promise<Memory> {
     // Handle different structures from YAML parsing
     // Support both formats (see commit feb5ce0 on main):
@@ -2512,31 +2475,36 @@ export class MemoryManager extends BaseElementManager<Memory> {
     // Create memory instance
     const memory = new Memory(metadata, this.metadataService, this, this._retentionPolicyService);
 
-    if (typeof parsed.instructions === 'string') memory.instructions = parsed.instructions;
+    memory.collectImportEvents(events);
+    try {
+      if (typeof parsed.instructions === 'string') memory.instructions = parsed.instructions;
 
-    // Preserve the complete imported definition, including root-level extensions.
-    if (entries || parsed.extensions) {
-      memory.deserialize(JSON.stringify({
-        id: memory.id,
-        type: memory.type,
-        version: memory.version,
-        metadata: memory.metadata,
-        extensions: parsed.extensions,
-        entries: entries ?? []
-      }));
+      // Preserve the complete imported definition, including root-level extensions.
+      if (entries || parsed.extensions) {
+        memory.deserialize(JSON.stringify({
+          id: memory.id,
+          type: memory.type,
+          version: memory.version,
+          metadata: memory.metadata,
+          extensions: parsed.extensions,
+          entries: entries ?? []
+        }));
+      }
+
+      // If markdown content exists after the frontmatter, add it as a memory entry
+      // This preserves content from seed memories and imported YAML files with markdown sections
+      if (markdownContent?.trim()) {
+        await memory.addEntry(
+          markdownContent.trim(),
+          [],  // tags
+          { importedAt: new Date().toISOString() },  // metadata
+          'import'  // source
+        );
+      }
+
+    } finally {
+      memory.collectImportEvents();
     }
-
-    // If markdown content exists after the frontmatter, add it as a memory entry
-    // This preserves content from seed memories and imported YAML files with markdown sections
-    if (markdownContent?.trim()) {
-      await memory.addEntry(
-        markdownContent.trim(),
-        [],  // tags
-        { importedAt: new Date().toISOString() },  // metadata
-        'import'  // source
-      );
-    }
-
     return memory;
   }
 
@@ -2553,8 +2521,12 @@ export class MemoryManager extends BaseElementManager<Memory> {
    */
   override async importElement(
     data: string,
-    format: 'json' | 'yaml' | 'markdown' = 'yaml'
+    format: MemoryFormat = 'yaml'
   ): Promise<Memory> {
+    return this.importMemory(data, format);
+  }
+
+  private async importMemory(data: string, format: MemoryFormat, events?: SecurityEvent[]): Promise<Memory> {
     if (this.guardedUpdateAdapter) throw new Error('Dormant memory adapter supports UPDATE only');
     try {
       let parsed: any;
@@ -2579,7 +2551,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
         }
       }
 
-      return await this.createMemoryFromParsed(parsed, markdownContent);
+      return await this.createMemoryFromParsed(parsed, markdownContent, events);
 
     } catch (error) {
       SecurityMonitor.logSecurityEvent({
@@ -2597,7 +2569,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
    */
   override exportElement(
     element: Memory,
-    format: 'json' | 'yaml' | 'markdown' = 'yaml'
+    format: MemoryFormat = 'yaml'
   ): Promise<string> {
     try {
     if (format === 'json') {
@@ -2630,22 +2602,11 @@ export class MemoryManager extends BaseElementManager<Memory> {
   }
 
   protected override parseMetadata(data: any): Promise<MemoryMetadata> {
-    try {
-    const { metadata } = this.parseMemoryFile({ data, content: '' });
-    return Promise.resolve(metadata);
-    } catch (error) {
-      return Promise.reject(error);
-    }
+    return this.reader.parseMetadata(data);
   }
 
-  protected override createElement(metadata: MemoryMetadata, _content: string, options?: { quietMemory?: boolean }): Memory {
-    const memory = new Memory(metadata, this.metadataService, this, this._retentionPolicyService, options?.quietMemory);
-    // Extract instructions from metadata if present (v2 dual-field)
-    if (metadata.instructions) {
-      memory.instructions = metadata.instructions;
-      delete metadata.instructions;
-    }
-    return memory;
+  protected override createElement(metadata: MemoryMetadata, content: string, options?: { quietMemory?: boolean; trial?: boolean }): Memory {
+    return this.reader.createElement(metadata, content, options);
   }
 
   /** Preserve entry identities in request projections instead of the human-readable content view. */
@@ -2663,11 +2624,10 @@ export class MemoryManager extends BaseElementManager<Memory> {
     }
   }
 
-  private serializeMemoryDefinition(element: Memory): string {
+  private serializeMemoryDefinition(element: Memory, rawName = this.consoleSerializationNames.get(element)): string {
     const stats = element.getStats();
     // Issue #755: Serialize type as singular and persist unique_id
     const metadata = { ...element.metadata };
-    const rawName = this.consoleSerializationNames.get(element);
     if (rawName !== undefined) metadata.name = rawName;
     metadata.type = toSingularLabel(ElementType.MEMORY) as any;
     (metadata as any).format_version = 'v2';  // Fix #912/#918: Explicit format marker
@@ -2805,118 +2765,12 @@ export class MemoryManager extends BaseElementManager<Memory> {
   private normalizeMemoryName(input: string): string;
   private normalizeMemoryName(input: string, mode: 'skip-invalid'): string | undefined;
   private normalizeMemoryName(input: string, mode?: 'skip-invalid'): string | undefined {
-    const checked = this.validateMemoryName(input);
+    const checked = this.reader.validateMemoryName(input);
     if ('name' in checked) return checked.name;
     // Unrelated discovery hints may be unreadable; raw matches still undergo
     // strict hydration and all genuine matching candidates count for ambiguity.
     if (mode === 'skip-invalid') return undefined;
     throw checked.refusal;
-  }
-
-  /** The loader's name rule: the sanitized name, or the refusal saying why the name was refused. */
-  private validateMemoryName(input: string): { name: string } | { refusal: Error } {
-    const result = this.validationService.validateAndSanitizeInput(input, {
-      maxLength: SECURITY_LIMITS.MAX_NAME_LENGTH, allowSpaces: true,
-    });
-    return result.isValid && result.sanitizedValue !== undefined
-      ? { name: result.sanitizedValue }
-      : { refusal: new Error(`Invalid memory name: ${result.errors?.join(', ')}`) };
-  }
-
-  private parseMemoryFile(parsed: ParsedMemoryData): { metadata: MemoryMetadata; content: string } {
-    // FIX: SecureYamlParser returns data in 'data' property, not 'metadata'
-    // For markdown files with YAML frontmatter, the structure is:
-    // parsed.data = YAML frontmatter values
-    // parsed.content = markdown content after frontmatter
-
-    // For pure YAML memory files, we need to check if metadata is directly in data
-    const yamlData = parsed.data;
-
-    // Memory files saved by the system have metadata as a top-level key
-    const metadataSource = yamlData.metadata || yamlData;
-
-    // Extract metadata with validation
-    // SECURITY FIX: Validate BEFORE sanitization to prevent bypass attacks
-    // A refusal of the definition's own name or description is a content rejection.
-    const nameInput = metadataSource.name || DEFAULT_MEMORY_NAME;
-    const checkedName = this.validateMemoryName(nameInput);
-    if ('refusal' in checkedName) throw markContentRejection(checkedName.refusal, 'name');
-    const sanitizedName = checkedName.name;
-
-    // FIX: Must specify fieldType: 'description' to allow punctuation like colons, semicolons, etc.
-    let sanitizedDescription = '';
-    if (metadataSource.description) {
-      const descResult = this.validationService.validateAndSanitizeInput(metadataSource.description, {
-        maxLength: SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH,
-        allowSpaces: true,
-        fieldType: 'description'
-      });
-      const sanitizedDescriptionValue = descResult.sanitizedValue;
-      if (!descResult.isValid || sanitizedDescriptionValue === undefined) {
-        throw markContentRejection(new Error(`Invalid memory description: ${descResult.errors?.join(', ')}`), 'description');
-      }
-      sanitizedDescription = sanitizedDescriptionValue;
-    }
-
-    const metadata: MemoryMetadata = {
-      unique_id: metadataSource.unique_id,
-      name: sanitizedName,
-      description: sanitizedDescription,
-      version: metadataSource.version || '1.0.0',
-      author: metadataSource.author,
-      created: metadataSource.created,
-      modified: metadataSource.modified || new Date().toISOString(),
-      tags: Array.isArray(metadataSource.tags) ?
-        metadataSource.tags.map((tag: string) => sanitizeInput(tag, MEMORY_CONSTANTS.MAX_TAG_LENGTH)) :
-        [],
-      // FIX #1124: Extract triggers for Enhanced Index support
-      // Enhanced trigger validation logging for Issue #1139
-      triggers: [],  // Will be set below with enhanced logging
-      storageBackend: resolveMemoryStorageBackend<MemoryMetadata['storageBackend']>(metadataSource),
-      retentionDays: metadataSource.retention_policy?.default ?
-        this.parseRetentionDays(metadataSource.retention_policy.default) :
-        (metadataSource.retentionDays || MEMORY_CONSTANTS.DEFAULT_RETENTION_DAYS),
-      privacyLevel: metadataSource.privacy_level || metadataSource.privacyLevel || MEMORY_CONSTANTS.DEFAULT_PRIVACY_LEVEL,
-      searchable: metadataSource.searchable !== false,
-      maxEntries: metadataSource.maxEntries || MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT,
-      // A present invalid/null camelCase value must not fall through to an
-      // alias or the retention-based eviction default.
-      onFull: Object.hasOwn(metadataSource, 'onFull')
-        ? metadataSource.onFull
-        : metadataSource.on_full,
-      // FIX #1430: Extract auto-load configuration
-      autoLoad: metadataSource.autoLoad,
-      priority: metadataSource.priority,
-      // Memory type classification
-      memoryType: metadataSource.memoryType,
-      // Issue #524 — Gatekeeper policy (all element types)
-      gatekeeper: sanitizeGatekeeperPolicy(metadataSource.gatekeeper, sanitizedName, 'memory', metadataSource as Record<string, unknown>),
-    };
-
-    // Enhanced trigger validation and logging
-    // NOTE: Memory triggers may evolve to support date patterns (2024-Q3),
-    // semantic markers (recall-context), or natural language phrases.
-    // Kept separate from Skills (technical) and Personas (character names).
-    if (Array.isArray(metadataSource.triggers)) {
-      const validationResult = this.triggerValidationService.validateTriggers(
-        metadataSource.triggers,
-        ElementType.MEMORY,
-        metadata.name || 'unknown'
-      );
-      metadata.triggers = validationResult.validTriggers;
-    }
-
-    // Extract content (if any)
-    const content = parsed.content || '';
-
-    return { metadata, content };
-  }
-
-  /**
-   * Helper to parse retention days from various formats
-   */
-  private parseRetentionDays(retention: string | number): number {
-    return parseMemoryRetentionDays(retention);
   }
 
   /**

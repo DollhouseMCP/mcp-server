@@ -82,6 +82,7 @@ export class TemplateActivationStrategy extends BaseActivationStrategy implement
       `${template.metadata.description}`,
       ``,
       `**Output Format**: ${(template.metadata as any).output_format || 'text'}`,
+      ...(template.instructions?.trim() ? ['**Instructions**:', template.instructions, ''] : []),
       `**Template Content**:`,
       '```',
       template.content,

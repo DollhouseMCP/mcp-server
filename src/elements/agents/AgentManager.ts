@@ -1,3 +1,4 @@
+import { ElementCreateConflict } from '../../storage/ElementCreateConflict.js';
 import { normalizeAgentAliases } from './agentFields.js';
 import { agentGoalShapeIssues, normalizeAgentGoalDefaults } from './agentGoalInput.js';
 import { markContentRejection } from '../../security/contentRejection.js';
@@ -405,55 +406,50 @@ export class AgentManager extends BaseElementManager<Agent> {
         );
       }
 
-      const agent = this.buildAgentFromCreateInput(sanitizedInput, preparedInput.normalizedMetadata);
-      const referenceFailure = this.assignReferenceContent(agent, preparedInput.referenceContent);
-      if (referenceFailure) {
-        return referenceFailure;
-      }
+      const result = await this.saveNewElement(sanitizedInput.name, async options => {
+        const agent = this.buildAgentFromCreateInput(sanitizedInput, preparedInput.normalizedMetadata);
+        const referenceFailure = this.assignReferenceContent(agent, preparedInput.referenceContent);
+        if (referenceFailure) {
+          return referenceFailure;
+        }
 
-      // Issue #727: Validate and normalize V2 fields BEFORE assignment.
-      // This is the SECOND validation layer — AgentElementValidator (called above via
-      // this.validator.validateCreate) is the first. The validator catches camelCase
-      // invalid values; this method also normalizes snake_case keys (which the validator
-      // doesn't see) and validates them. Both layers are needed. See Issue #730.
-      const metadataV2 = preparedInput.normalizedMetadata;
-      const v2Errors = this.validateV2FieldsForCreate(metadataV2);
-      if (v2Errors.length > 0) {
-        return AgentManager.createFailure(`V2 field validation failed: ${v2Errors.join('; ')}`);
-      }
+        // Issue #727: Validate and normalize V2 fields BEFORE assignment.
+        // This is the SECOND validation layer — AgentElementValidator (called above via
+        // this.validator.validateCreate) is the first. The validator catches camelCase
+        // invalid values; this method also normalizes snake_case keys (which the validator
+        // doesn't see) and validates them. Both layers are needed. See Issue #730.
+        const metadataV2 = preparedInput.normalizedMetadata;
+        const v2Errors = this.validateV2FieldsForCreate(metadataV2);
+        if (v2Errors.length > 0) {
+          return AgentManager.createFailure(`V2 field validation failed: ${v2Errors.join('; ')}`);
+        }
 
-      // V2 FIELDS: Store V2-specific fields in agent metadata (not just extensions)
-      // This enables V2 agent creation via MCP-AQL create_element operation
-      this.assignV2MetadataFields(agent, metadataV2);
+        // V2 FIELDS: Store V2-specific fields in agent metadata (not just extensions)
+        // This enables V2 agent creation via MCP-AQL create_element operation
+        this.assignV2MetadataFields(agent, metadataV2);
 
-      // Issue #613: Check metadata name uniqueness (not just filename)
-      const duplicate = await this.duplicateNameRefusal(sanitizedInput.name);
-      if (duplicate) return { success: false, message: duplicate };
+        await this.validatePreparedRequest(agent, this.getFilename(sanitizedInput.name), 'metadata.');
+        await this.save(agent, this.getFilename(sanitizedInput.name), options);
 
-      // Save through the standard pipeline with exclusive flag for atomic create-or-fail.
-      // In file mode, this uses createFileExclusive (wx flag) to prevent TOCTOU races.
-      // In DB mode, the storage layer does a plain INSERT and converts the 23505 unique-
-      // constraint violation into an "already exists" error. The duplicate-name refusal above
-      // (duplicateNameRefusal) catches the common case; exclusive handles concurrent-create races.
-      await this.validatePreparedRequest(agent, this.getFilename(sanitizedInput.name), 'metadata.');
-      await this.saveNewElement(agent, this.getFilename(sanitizedInput.name));
-
-      SecurityMonitor.logSecurityEvent({
-        type: 'ELEMENT_CREATED',
-        severity: 'LOW',
-        source: 'AgentManager.create',
-        details: `Agent '${sanitizedInput.name}' created`,
-        additionalData: { agentId: agent.id }
+        return {
+          success: true,
+          message: `🤖 **${sanitizedInput.name}** by ${agent.metadata.author || 'anonymous'}`,
+          element: agent
+        };
       });
-
-      return {
-        success: true,
-        message: `🤖 **${sanitizedInput.name}** by ${agent.metadata.author || 'anonymous'}`,
-        element: agent
-      };
+      if (result.success && result.element) {
+        SecurityMonitor.logSecurityEvent({
+          type: 'ELEMENT_CREATED',
+          severity: 'LOW',
+          source: 'AgentManager.create',
+          details: `Agent '${sanitizedInput.name}' created`,
+          additionalData: { agentId: result.element.id }
+        });
+      }
+      return result;
     } catch (error) {
       if (error instanceof ElementRequestValidationError) throw error;
-      logger.error('Failed to create agent', error);
+      if (!(error instanceof ElementCreateConflict)) logger.error('Failed to create agent', error);
       return {
         success: false,
         message: error instanceof Error ? error.message : 'Failed to create agent'
@@ -746,10 +742,16 @@ export class AgentManager extends BaseElementManager<Agent> {
       maxSourceLength: MAX_FILE_SIZE, maxMetadataLength: MAX_YAML_SIZE };
   }
 
-  protected override parseContent(content: string): { data: Record<string, unknown>; content: string } {
+  private assertAgentFileSize(content: string): void {
     if (content.length > MAX_FILE_SIZE) {
       throw new Error(`Agent file exceeds maximum size of ${MAX_FILE_SIZE} bytes`);
     }
+  }
+
+  protected override parseContent(content: string, observe?: import('../base/ElementLoader.js').ReaderObserver): { data: Record<string, unknown>; content: string } {
+    observe?.('agent-file-size');
+    this.assertAgentFileSize(content);
+    observe?.('frontmatter');
     const result = this.serializationService.parseFrontmatter(content, {
       maxYamlSize: MAX_YAML_SIZE,
       validateContent: false,
@@ -769,7 +771,10 @@ export class AgentManager extends BaseElementManager<Agent> {
   protected override async afterLoad(
     agent: Agent,
     filePath: string,
+    _parsedData?: unknown,
+    options?: { suppressLoadPolicy?: boolean; trial?: boolean },
   ): Promise<void> {
+    if (options?.trial) return;
     const definitionPath = filePath || this.getElementFilename(agent.metadata.name);
     this.bindAgentStorageIdentity(agent, definitionPath);
     if (isWritableStorageLayer(this.storageLayer)) {

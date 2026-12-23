@@ -22,6 +22,7 @@
  * @module BackgroundValidator
  */
 
+import { collectionReportEvidence } from '../../elements/base/CollectionReport.js';
 import { logger } from '../../utils/logger.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { MemoryDrainRefusedError, MemoryWriteOutcomeError, type MemoryUpgradeLifecycle } from '../../lifecycle/MemoryUpgradeLifecycle.js';
@@ -224,7 +225,11 @@ export class BackgroundValidator {
    */
   private async findMemoriesWithUntrustedEntries(): Promise<Memory[]> {
     // Load all memories using the injected MemoryManager
-    const allMemories = await this.memoryManager.list();
+    const report = await this.memoryManager.listReport();
+    if (!report.complete) {
+      logger.warn('Skipping unreadable memories during background validation', collectionReportEvidence(report));
+    }
+    const allMemories = report.items;
 
     // Filter to only memories with UNTRUSTED entries
     const untrustedMemories: Memory[] = [];

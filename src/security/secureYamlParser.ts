@@ -112,7 +112,7 @@ export class SecureYamlParser {
     age_rating: (v) => ['all', '13+', '18+'].includes(v),
     price: (v) => typeof v === 'string' && (v === 'free' || /^\$\d+\.\d{2}$/.test(v)),
     ai_generated: (v) => typeof v === 'boolean' || v === 'true' || v === 'false',
-    generation_method: (v) => ['human', 'ChatGPT', 'Claude', 'hybrid'].includes(v),
+    generation_method: (v) => ['human', 'ChatGPT', 'Claude', 'hybrid', 'manual', 'mcp-aql'].includes(v),
     created_date: (v) => {
       if (typeof v !== 'string') return false;
       
