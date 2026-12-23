@@ -1,6 +1,7 @@
 import { json, Router, type ErrorRequestHandler } from 'express';
 import { z } from 'zod';
 import { decideGatewayApproval, findGatewayApproval, GATEWAY_PREFIX, mergedApprovals } from '../supervision/GatewayApprovals.js';
+import { gatewaySessionDecision } from '../supervision/GatewayContract.js';
 import type { GatewayLinks } from '../supervision/SupervisionGatewayClient.js';
 import { signingKeyId, signingPublicKey } from './authChallengeCrypto.js';
 import { mobileChallengeRouter } from './AuthChallengeRouter.js';
@@ -69,6 +70,11 @@ const approveBody = z.strictObject({
   confirmation_method: z.enum(['biometric', 'passcode']).optional(),
 });
 const denyBody = z.strictObject({}).transform((): z.infer<typeof approveBody> => ({}));
+const gatewayApprove = gatewaySessionDecision.extend({ confirmation_method: approveBody.shape.confirmation_method });
+const gatewayDeny = gatewaySessionDecision.omit({ scope: true });
+const localJson = json({ limit: '1kb', inflate: false });
+// Leave room for up to 512 JSON-escaped characters in the gateway reason.
+const gatewayJson = json({ limit: '4kb', inflate: false });
 const keySchema = z.string().regex(/^[a-zA-Z0-9._~-]{1,128}$/u);
 const detailPath = '/sessions/:session_id/approvals/:approval_id';
 
@@ -90,22 +96,27 @@ function approvalRouter(store: ApprovalStore, links?: GatewayLinks): Router {
     return dto ? res.json(dto) : res.status(404).json({ code: 'approval_not_found' });
   });
   for (const action of ['approve', 'deny'] as const) {
-    router.post(`${detailPath}/${action}`, json({ limit: '1kb', inflate: false }), async (req, res) => {
+    router.post(`${detailPath}/${action}`, (req, res, next) => {
+      const parse = req.params.approval_id.startsWith(GATEWAY_PREFIX) ? gatewayJson : localJson;
+      return parse(req, res, next);
+    }, async (req, res) => {
       const key = keySchema.safeParse(req.get('Idempotency-Key'));
       if (!key.success) return res.status(400).json({ code: 'invalid_idempotency_key' });
       const hasBody = req.get('Transfer-Encoding') || Number(req.get('Content-Length')) > 0;
       if (hasBody && !req.is('application/json')) return res.status(400).json({ code: 'invalid_request' });
-      const body = (action === 'approve' ? approveBody : denyBody).safeParse(req.body ?? {});
-      if (!body.success) return res.status(400).json({ code: 'invalid_request' });
-      const { scope, confirmation_method: confirmationMethod } = body.data;
       const userId = res.locals.companionUserId;
       if (req.params.approval_id.startsWith(GATEWAY_PREFIX)) {
-        if (scope && scope !== 'once') return res.status(400).json({ code: 'invalid_request' });
+        const input = (action === 'approve' ? gatewayApprove : gatewayDeny).safeParse(req.body ?? {});
+        if (!input.success) return res.status(400).json({ code: 'invalid_request' });
         const gateway = await decideGatewayApproval(links?.get(userId), {
           userId, sessionId: req.params.session_id, approvalId: req.params.approval_id, action, source: 'companion',
+          reason: input.data.reason,
         });
         return res.status(gateway.status).json(gateway.body);
       }
+      const body = (action === 'approve' ? approveBody : denyBody).safeParse(req.body ?? {});
+      if (!body.success) return res.status(400).json({ code: 'invalid_request' });
+      const { scope, confirmation_method: confirmationMethod } = body.data;
       const result = await store.decide({ userId, sessionId: req.params.session_id,
         approvalId: req.params.approval_id, key: key.data, decision: action === 'approve' ? 'approved' : 'denied',
         scope, confirmationMethod });

@@ -27,4 +27,13 @@ Use the audit ledger to search, sort or filter by mode, decision, status, time r
 
 Authenticated console routes under `/api/v1/me/supervision-gateway` expose `link`, `status`, `approvals`, `ledger` and `ledger/:effect_id`. The two POST operations are `approvals/:confirmation_id/decision` and `handoff`. The console supplies the actor and source. Normal CSRF and request-key checks apply. Handoff tickets bypass response replay storage.
 
-The server calls the gateway's `/api/v1/console` API. When signing is enabled, it sends Unix seconds in `X-Console-Timestamp`, a fresh UUID in `X-Console-Nonce` and a hex HMAC-SHA256 in `X-Console-Signature`. The decision input joins the tenant, confirmation ID and exact JSON body with LF separators. The handoff input joins the tenant, timestamp, nonce and exact JSON body the same way. The returned `url` or `handoff_url` must point to the configured origin's `/console` with only `handoff` and the matching `tenant` in its fragment.
+The server calls the gateway's `/api/v1/console` API. Each decision includes `actor`, `decision`, `source` and `reason`. The server trims the reason and limits it to 512 characters. A missing or blank reason becomes a description of the action and source, such as `Approved via Dollhouse Console` or `Denied via Companion`.
+
+When signing is enabled, both POST requests include ten ASCII digits of Unix seconds in `X-Console-Timestamp`, a fresh UUID v4 in `X-Console-Nonce` and a 64-character lowercase hex HMAC-SHA256 in `X-Console-Signature`. Each `\n` below represents a single LF byte. Sign the exact UTF-8 JSON body sent on the wire without adding a trailing newline.
+
+| Request | Signed message |
+| --- | --- |
+| `POST /handoff` | `${tenant}\nhandoff\n${timestamp}\n${nonce}\n${rawJsonBody}` |
+| `POST /approvals/:confirmation_id/decision` | `${tenant}\n${confirmationId}\n${rawJsonBody}` |
+
+The word `handoff` is literal. The returned `url` or `handoff_url` must point to the configured origin's `/console` with only `handoff` and the matching `tenant` in its fragment.

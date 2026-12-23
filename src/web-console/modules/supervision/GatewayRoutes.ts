@@ -8,7 +8,7 @@ import { decideGatewayApproval, GATEWAY_PREFIX, mergedApprovals } from './Gatewa
 import type { GatewayLinks } from './SupervisionGatewayClient.js';
 
 const decision = z.strictObject({
-  session_id: gatewayId, decision: z.enum(['approve', 'deny']), reason: z.string().trim().normalize('NFC').max(500).optional(),
+  session_id: gatewayId, decision: z.enum(['approve', 'deny']), reason: z.string().optional(),
 });
 const invalid = { status: 400, body: { code: 'invalid_request' } };
 const unlinked = { status: 200, body: { linked: false } };
@@ -24,7 +24,7 @@ function route(method: 'GET' | 'POST', path: string, handler: ConsoleHandler): C
         const result = await handler(req);
         return { ...result, headers: { 'Cache-Control': 'no-store' } };
       } catch {
-        return { status: 502, body: { code: 'gateway_unavailable' } };
+        return { status: 502, body: { code: 'gateway_unavailable' }, headers: { 'Cache-Control': 'no-store' } };
       }
     },
   };

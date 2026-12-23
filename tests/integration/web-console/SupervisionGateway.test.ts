@@ -7,7 +7,7 @@ import {
   InMemoryAdminAuditWriter, InMemoryConsoleAuthPolicyStore, InMemoryConsoleIdentityResolver,
   InMemoryConsoleSessionStore, InMemoryIdempotencyStore, InMemoryRuntimeSessionControlStore, InMemorySessionApprovalStore,
 } from '../../../src/web-console/index.js';
-import { gatewayFixture, status } from '../../helpers/web-console/gatewayFixture.js';
+import { gatewayFixture, graceStatus, status, unconfiguredStatus } from '../../helpers/web-console/gatewayFixture.js';
 
 const userId = randomUUID();
 const otherId = randomUUID();
@@ -56,12 +56,54 @@ beforeAll(async () => {
 afterAll(() => { fixture.close(); });
 beforeEach(() => {
   fixture.calls.length = 0;
+  fixture.options.status = status;
   fixture.options.conflict = fixture.options.unavailable = false;
 });
 
 const read = (path: string) => request(app).get(base + path).set('Cookie', cookie);
 const write = (path: string) => request(app).post(path).set('Cookie', [cookie, 'dh_csrf=csrf'])
   .set('X-CSRF-Token', 'csrf').set('X-Console-Request', '1').set('Origin', 'https://console.example.test').set(key, randomUUID());
+const upstream = '/api/v1/console';
+const decisionPath = '/approvals/hold/decision';
+const credentials = () => ({ Authorization: 'Bearer ' + fixture.token, 'X-Tenant-ID': fixture.tenant });
+const signature = (message: string) => createHmac('sha256', fixture.hmacSecret).update(message).digest('hex');
+const decision = { decision: 'approve', actor: userId, reason: 'Reviewed', source: 'dollhouse_console' };
+
+describe('Gateway Console wire validation', () => {
+  it.each(['/handoff', decisionPath])('rejects wrong signatures and missing or malformed headers on %s', async path => {
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const nonce = randomUUID();
+    const raw = JSON.stringify(path === '/handoff' ? { session_id: 's' } : decision, null, 2);
+    const message = path === '/handoff' ? `${fixture.tenant}\nhandoff\n${timestamp}\n${nonce}\n${raw}` : `${fixture.tenant}\nhold\n${raw}`;
+    const headers = { 'X-Console-Timestamp': timestamp, 'X-Console-Nonce': nonce, 'X-Console-Signature': signature(message) };
+    const submit = () => request(fixture.origin).post(upstream + path).set(credentials()).type('json').set(headers);
+    await submit().send(raw).expect(200);
+    const rejected = { error: 'invalid_signature' };
+    await submit().send(raw + ' ').expect(403, rejected);
+    await submit().set('X-Console-Signature', signature(`${fixture.tenant}\n${timestamp}\n${nonce}\n${raw}`))
+      .send(raw).expect(403, rejected);
+    for (const header of Object.keys(headers)) await submit().unset(header).send(raw).expect(403, rejected);
+    await submit().set('X-Console-Timestamp', '123').send(raw).expect(403, rejected);
+    await submit().set('X-Console-Nonce', 'short').send(raw).expect(403, rejected);
+    await submit().set('X-Console-Signature', signature(message).toUpperCase()).send(raw).expect(403, rejected);
+  });
+
+  it.each([
+    { reason: undefined }, { reason: '   ' }, { reason: 'x'.repeat(513) }, { actor: ' ' },
+    { source: 'other' }, { decision: 'other' }, { extra: true },
+  ])('rejects a correctly signed decision with invalid fields %#', async invalid => {
+    const raw = JSON.stringify({ ...decision, ...invalid });
+    await request(fixture.origin).post(upstream + decisionPath).set(credentials()).type('json')
+      .set('X-Console-Timestamp', String(Math.floor(Date.now() / 1000))).set('X-Console-Nonce', randomUUID())
+      .set('X-Console-Signature', signature(`${fixture.tenant}\nhold\n${raw}`)).send(raw).expect(400, { error: 'invalid_request' });
+  });
+
+  it.each(['tool_name', 'timestamp'])('rejects unsupported sort %s before forwarding and at the gateway', async sort_by => {
+    await read('/ledger').query({ sort_by }).expect(400);
+    expect(fixture.calls).toHaveLength(0);
+    await request(fixture.origin).get(upstream + '/ledger').set(credentials()).query({ sort_by }).expect(400, { error: 'invalid_request' });
+  });
+});
 
 describe('AI Supervision Gateway through the secured console', () => {
   it('never contacts the gateway for anonymous, unlinked or CSRF-rejected requests', async () => {
@@ -76,26 +118,50 @@ describe('AI Supervision Gateway through the secured console', () => {
 
   it('projects only status fields and keeps session and account queues usable on outage', async () => {
     await read('/link').expect(200, { linked: true });
-    await read('/status').expect(200, { linked: true, ...status });
+    await read('/status').expect(200, { linked: true, ...status, entitlement: { ...status.entitlement,
+      issued_at: '2026-12-22T00:40:00.000Z', expires_at: '2027-01-21T02:53:20.000Z' } });
     for (const path of [sessionPath, base + '/approvals']) {
       const queue = await request(app).get(path).set('Cookie', cookie).expect(200);
       expect(queue.body.approvals.map((item: { source: string }) => item.source).sort()).toEqual(['mcp_aql', 'supervision_gateway']);
+      expect(queue.body.approvals).toContainEqual(expect.objectContaining({ tool_name: 'Inspect, Publish', tool_input_detail: null }));
     }
     fixture.options.unavailable = true;
-    await read('/status').expect(502, { code: 'gateway_unavailable' });
+    await read('/status').expect('Cache-Control', 'no-store').expect(502, { code: 'gateway_unavailable' });
     const local = await read('/approvals').expect(200);
     expect(local.body).toMatchObject({ gateway_unavailable: true, approvals: [{ source: 'mcp_aql' }] });
   });
 
+  it('projects grace dates in ISO format and preserves unavailable snapshots', async () => {
+    fixture.options.status = graceStatus;
+    const grace = await read('/status').expect(200);
+    expect(grace.body.entitlement).toMatchObject({ module_gateway: 'grace_read_only',
+      grace_started_at: '2027-01-21T02:53:20.000Z', grace_expires_at: '2027-02-20T02:53:20.000Z' });
+    fixture.options.status = unconfiguredStatus;
+    await read('/status').expect(200, { linked: true, ...unconfiguredStatus });
+  });
+
+  it.each([
+    { action: 'approve', reason: undefined, expected: 'Approved via Dollhouse Console' },
+    { action: 'deny', reason: '   ', expected: 'Denied via Dollhouse Console' },
+    { action: 'deny', reason: '  Manual review  ', expected: 'Manual review' },
+    { action: 'approve', reason: '  ' + 'x'.repeat(513), expected: 'x'.repeat(512) },
+    { action: 'approve', reason: 'x'.repeat(511) + '😀', expected: 'x'.repeat(511) },
+  ])('sends a bounded Web Console and Session Detail reason for $action (#$#)', async ({ action, reason, expected }) => {
+    await write(base + decisionPath).send({ session_id: 's', decision: action, reason }).expect(200);
+    await write(sessionPath + '/gateway-hold/' + action).send({ reason }).expect(200);
+    const bodies = fixture.calls.filter(req => req.method === 'POST').map(req => JSON.parse(req.body));
+    const expectedBody = { decision: action, actor: userId, reason: expected, source: 'dollhouse_console' };
+    expect(bodies).toEqual([expectedBody, expectedBody]);
+  });
+
   it('binds decisions to the actor, tenant, session and exact bytes, and handles conflicts', async () => {
-    const path = base + '/approvals/hold/decision';
+    const path = base + decisionPath;
     await write(path).send({ session_id: 'foreign', decision: 'approve' }).expect(409);
     expect(fixture.calls.some(call => call.method === 'POST')).toBe(false);
     await write(path).send({ session_id: 's', decision: 'approve', reason: 'Reviewed' }).expect(200);
     const req = fixture.calls.at(-1)!;
-    expect(JSON.parse(req.body)).toEqual({ decision: 'approve', actor: userId, reason: 'Reviewed', source: 'dollhouse_console' });
-    expect(req.headers['x-console-signature']).toBe(createHmac('sha256', fixture.hmacSecret)
-      .update(fixture.tenant + '\nhold\n' + req.body).digest('hex'));
+    expect(JSON.parse(req.body)).toEqual(decision);
+    expect(req.headers['x-console-signature']).toBe(signature(fixture.tenant + '\nhold\n' + req.body));
     fixture.options.conflict = true;
     await write(sessionPath + '/gateway-hold/deny').send({}).expect(409, { code: 'confirmation_not_pending' });
   });
@@ -128,8 +194,9 @@ describe('AI Supervision Gateway through the secured console', () => {
     const timestamp = first.headers['x-console-timestamp'];
     const nonce = first.headers['x-console-nonce'];
     expect(second.headers['x-console-nonce']).not.toBe(nonce);
-    expect(first.headers['x-console-signature']).toBe(createHmac('sha256', fixture.hmacSecret)
-      .update([fixture.tenant, timestamp, nonce, first.body].join('\n')).digest('hex'));
+    expect(timestamp).toMatch(/^[0-9]{10}$/u);
+    expect(nonce).toMatch(/^[A-Za-z0-9_-]{22,128}$/u);
+    expect(first.headers['x-console-signature']).toBe(signature([fixture.tenant, 'handoff', timestamp, nonce, first.body].join('\n')));
     fixture.options.handoff = 'https://other.example.test' + fixture.options.handoff;
     await write(base + '/handoff').send({ session_id: 's' }).expect(502);
   });

@@ -80,13 +80,26 @@ describe('Native Companion API', () => {
       const client = request(app);
       const path = '/api/v1/companion/sessions/s/approvals/gateway-hold';
       const queue = await client.get(listPath).set(mobile).expect(200);
-      expect(queue.body.approvals).toMatchObject([{ source: 'supervision_gateway', approval_id: 'gateway-hold' }]);
+      expect(queue.body.approvals).toMatchObject([{ source: 'supervision_gateway', approval_id: 'gateway-hold',
+        tool_name: 'Inspect, Publish' }]);
       await client.get(path).set(mobile).expect(200);
       const submit = (action: string) => client.post(path + '/' + action).set(mobile).set('Idempotency-Key', randomUUID());
       await submit('approve').send({ scope: 'session' }).expect(400);
       await submit('deny').send({}).expect(200);
-      expect(JSON.parse(gateway.calls.at(-1)!.body)).toEqual({ decision: 'deny', actor: account, source: 'companion' });
+      expect(JSON.parse(gateway.calls.at(-1)!.body)).toEqual({
+        decision: 'deny', actor: account, source: 'companion', reason: 'Denied via Companion',
+      });
       expect(gateway.calls.at(-1)!.headers['x-console-signature']).toMatch(/^[a-f0-9]{64}$/u);
+      await submit('approve').send({ scope: 'once', reason: '  ' }).expect(200);
+      expect(JSON.parse(gateway.calls.at(-1)!.body)).toEqual({
+        decision: 'approve', actor: account, source: 'companion', reason: 'Approved via Companion',
+      });
+      await submit('deny').send({ reason: '  Missing evidence  ' }).expect(200);
+      expect(JSON.parse(gateway.calls.at(-1)!.body)).toEqual({
+        decision: 'deny', actor: account, source: 'companion', reason: 'Missing evidence',
+      });
+      await submit('approve').send({ reason: '確'.repeat(513) }).expect(200);
+      expect(JSON.parse(gateway.calls.at(-1)!.body).reason).toBe('確'.repeat(512));
       gateway.options.conflict = true;
       await submit('approve').send({ scope: 'once' }).expect(409, { code: 'confirmation_not_pending' });
       switchUser(randomUUID());

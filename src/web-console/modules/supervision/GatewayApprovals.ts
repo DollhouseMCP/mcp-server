@@ -8,11 +8,13 @@ import type { SupervisionGatewayClient } from './SupervisionGatewayClient.js';
 export const GATEWAY_PREFIX = 'gateway-';
 
 export function gatewayApproval(item: GatewayConfirmation): SessionApprovalDto {
-  const { confirmation_id, effect_id, correlation_id, session_id, created_at, expires_at } = item;
+  const { confirmation_id, effect_id, correlation_id, session_id, created_at, expires_at, candidate_sha256 } = item;
+  const tools = item.actions?.map(action => action.tool).filter(Boolean).join(', ');
+  const actions = item.actions?.map(({ ordinal, input_sha256 }) => ({ ordinal, input_sha256 }));
   return {
     source: 'supervision_gateway', approval_id: GATEWAY_PREFIX + confirmation_id, session_id,
-    tool_name: item.tool_name || item.tool || item.action || 'Supervised action',
-    tool_input_digest: { effect_id, correlation_id }, tool_input_detail: null,
+    tool_name: tools || item.tool_name || item.tool || item.action || 'Supervised action',
+    tool_input_digest: { effect_id, correlation_id, candidate_sha256, actions }, tool_input_detail: null,
     risk_level: 'unknown', risk_score: 0, irreversible: false, status: 'pending',
     reason: item.action_summary || item.tool_summary || item.summary || item.action || 'Confirmation required',
     policy_source: 'supervision_gateway', scope: 'once', allowed_scopes: ['once'],

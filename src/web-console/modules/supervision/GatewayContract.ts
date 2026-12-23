@@ -19,23 +19,43 @@ const actionFields = {
   summary: summary.nullish(), action_summary: summary.nullish(), tool_summary: summary.nullish(),
 };
 
-export const statusSchema = z.object({
-  ready: z.boolean(), mode, active_sessions: count, active_exchanges: count, pending_approvals: count,
-  policy_sha256: label.nullish(),
-  entitlement: z.object({
+// Entitlement dates arrive in Unix seconds. Project them like other console timestamps.
+const unixTime = count.max(8640000000000).transform(seconds => new Date(seconds * 1000).toISOString());
+const entitlement = z.discriminatedUnion('module_gateway', [
+  z.object({
     module_gateway: z.enum(['active', 'grace_read_only', 'revoked', 'disabled']),
-    retention: z.enum(['30d', '90d']), grace_started_at: time.nullish(), expires_at: time.nullish(),
+    retention: z.enum(['30d', '90d']), seats: count.optional(),
+    issued_at: unixTime.optional(), expires_at: unixTime.nullish(),
+    grace_started_at: unixTime.nullish(), grace_expires_at: unixTime.nullish(),
+    credits_per_seat: count.optional(), over_limit_policy: label.optional(),
+    spend_cap_cents: count.nullish(), rate_cents: count.optional(),
   }),
-  metering: z.object({
-    period: label, allowance: count, used: count, remaining: count, deterministic_checks: count,
+  z.object({ module_gateway: z.enum(['invalid', 'not_configured']) }),
+]);
+const metering = z.discriminatedUnion('available', [
+  z.object({ available: z.literal(false) }),
+  z.object({
+    available: z.literal(true), period: label, bundled_allowance: count, credits_used: count,
+    remaining: count, deterministic_checks: count, rate_cents: count.optional(),
     overage_credits: count, overage_spend_cents: count, spend_cap_cents: count.nullable(),
     over_limit_policy: label, alerts: z.array(z.union([label, count, z.object({ threshold: count, message: label.optional() })])),
   }),
+]);
+export const statusSchema = z.object({
+  status: label, ready: z.boolean(), front: label, io: z.object({ ready: z.boolean() }), mode,
+  policy: z.object({
+    sha256: label.nullable(), failure_policy: label.nullish(), confirm_timeout_seconds: z.number().nullish(),
+    allow_sources: z.array(label).optional(),
+  }),
+  active_sessions: count.nullable(), active_exchanges: count.nullable(), pending_confirmations: count.nullable(),
+  entitlement, metering,
 });
 export type GatewayStatus = z.infer<typeof statusSchema>;
 
 const confirmations = z.array(z.object({
   confirmation_id: gatewayId, effect_id: gatewayId, session_id: gatewayId, correlation_id: gatewayId.nullish(),
+  candidate_sha256: label.optional(),
+  actions: z.array(z.object({ ordinal: count, tool: label, input_sha256: label })).max(100).optional(),
   ...actionFields, created_at: time, expires_at: time, remaining_seconds: z.number().nonnegative(),
 })).max(1000);
 export const pendingSchema = z.union([
@@ -45,7 +65,7 @@ export const pendingSchema = z.union([
 export type GatewayConfirmation = z.infer<typeof confirmations>[number];
 
 export const ledgerQuery = z.strictObject({
-  sort_by: z.enum(['created_at', 'timestamp', 'effect_id', 'session_id', 'correlation_id', 'mode', 'status', 'decision', 'tool_name']).optional(),
+  sort_by: z.enum(['created_at', 'effect_id', 'session_id', 'correlation_id', 'status', 'decision', 'mode']).optional(),
   sort_dir: z.enum(['asc', 'desc']).optional(),
   q: z.string().min(1).max(200).regex(/^[^\p{Cc}]+$/u).optional(),
   status: label.optional(), decision: label.optional(), mode: mode.optional(),
@@ -76,6 +96,10 @@ export const handoffSchema = z.union([
   z.object({ url: z.string() }).transform(value => value.url),
   z.object({ handoff_url: z.string() }).transform(value => value.handoff_url),
 ]);
+
+export const gatewaySessionDecision = z.strictObject({
+  scope: z.literal('once').optional(), reason: z.string().optional(),
+});
 
 export const decisionSchema = z.object({
   confirmation_id: gatewayId, status: label.optional(), state: label.optional(),

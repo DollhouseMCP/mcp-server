@@ -13,8 +13,39 @@ const source = item => item.source === 'supervision_gateway' ? 'Supervision Gate
 
 function metric(label, value) {
   const card = element('div', 'gateway-metric');
-  card.append(element('span', '', label), element('strong', '', String(value)));
+  card.append(element('span', '', label), element('strong', '', String(value ?? '—')));
   return card;
+}
+
+function entitlementNotice(entitlement) {
+  switch (entitlement.module_gateway) {
+    case 'grace_read_only': {
+      const since = entitlement.grace_started_at ? ' since ' + formatTimestamp(entitlement.grace_started_at) : '';
+      const end = entitlement.grace_expires_at ? ' Grace ends ' + formatTimestamp(entitlement.grace_expires_at) + '.' : '';
+      return 'Read-only grace period' + since + '.' + end + ' Renew the gateway subscription to resume supervision.';
+    }
+    case 'invalid': return 'The gateway entitlement is invalid. Check the entitlement configuration.';
+    case 'not_configured': return 'The gateway entitlement is not configured.';
+    case 'revoked': return 'The gateway entitlement has been revoked.';
+    case 'disabled': return 'The gateway entitlement is disabled.';
+    default: return '';
+  }
+}
+
+function creditAlerts({ alerts, bundled_allowance: allowance, credits_used: used }) {
+  const messages = new Map();
+  function addThreshold(threshold, message) {
+    messages.set(threshold, message || messages.get(threshold) || threshold + '% of bundled credits used.');
+  }
+  const percent = allowance ? used * 100 / allowance : 0;
+  if (percent >= 80) addThreshold(percent >= 100 ? 100 : 80);
+  for (const alert of alerts) {
+    if (typeof alert === 'object') addThreshold(alert.threshold, alert.message);
+    else if (typeof alert === 'number') addThreshold(alert);
+    else if (/^\d+%?$/u.test(alert)) addThreshold(Number.parseInt(alert, 10));
+    else messages.set(alert, alert);
+  }
+  return messages.values();
 }
 
 export function overview(data) {
@@ -22,17 +53,18 @@ export function overview(data) {
   const block = element('section', 'gateway-card');
   const stats = element('div', 'gateway-stats');
   stats.append(metric('Mode', data.mode), metric('Active sessions', data.active_sessions),
-    metric('Active exchanges', data.active_exchanges), metric('Pending approvals', data.pending_approvals),
+    metric('Active exchanges', data.active_exchanges), metric('Pending approvals', data.pending_confirmations),
     metric('Entitlement', entitlement.module_gateway.replaceAll('_', ' ')), metric('Retention', entitlement.retention));
   const badge = element('span', 'gateway-badge', data.ready ? 'Ready' : 'Not ready');
   badge.classList.toggle('gateway-warning', !data.ready);
   block.append(badge, stats);
-  if (entitlement.module_gateway === 'grace_read_only') {
-    const since = entitlement.grace_started_at ? ' since ' + formatTimestamp(entitlement.grace_started_at) : '';
-    block.append(element('p', 'gateway-warning', 'GraceReadOnly · 30-day read-only grace period' + since +
-      '. Renew the gateway subscription to resume supervision.'));
+  const notice = entitlementNotice(entitlement);
+  if (notice) block.append(element('p', 'gateway-warning', notice));
+  if (!metering.available) {
+    block.append(element('p', '', 'Supervision Credit metering is currently unavailable.'));
+    return block;
   }
-  const { allowance, used, remaining, deterministic_checks, period, over_limit_policy } = metering;
+  const { bundled_allowance: allowance, credits_used: used, remaining, deterministic_checks, period, over_limit_policy } = metering;
   const meter = element('progress');
   meter.setAttribute('aria-label', 'Bundled Supervision Credits used');
   meter.max = Math.max(1, allowance);
@@ -42,12 +74,7 @@ export function overview(data) {
     element('p', '', deterministic_checks + ' deterministic checks cost 0 credits · Over-limit policy · ' + over_limit_policy),
     element('p', '', metering.overage_credits + ' overage credits · ' + metering.overage_spend_cents + '¢ spent' +
       (metering.spend_cap_cents == null ? '' : ' of ' + metering.spend_cap_cents + '¢ cap')));
-  const percent = allowance ? used * 100 / allowance : 100;
-  if (percent >= 80) block.append(element('p', 'gateway-warning',
-    percent >= 100 ? '100% of bundled credits used.' : '80% of bundled credits used.'));
-  for (const alert of metering.alerts) {
-    block.append(element('p', 'gateway-warning', typeof alert === 'object' ? alert.message ?? alert.threshold + '%' : String(alert)));
-  }
+  for (const message of creditAlerts(metering)) block.append(element('p', 'gateway-warning', message));
   return block;
 }
 
@@ -61,7 +88,7 @@ function ledgerConfig(ctx) {
         item.tool_name ?? item.tool ?? item.action_summary ?? item.action ?? item.summary },
       mode, decision, status, session, correlation,
     ],
-    sortableFields: ['created_at', 'effect_id', 'tool_name', 'mode', 'decision', 'status', 'session_id', 'correlation_id'],
+    sortableFields: ['created_at', 'effect_id', 'mode', 'decision', 'status', 'session_id', 'correlation_id'],
     filterFacets: [status, decision, { ...mode, options: ['off', 'observe', 'enforce'] }, session, correlation,
       { key: 'since', label: 'From', type: 'datetime-local' }, { key: 'until', label: 'Through', type: 'datetime-local' }],
     async fetchPage({ page, limit, sortBy, sortDir, q, filters, signal }) {

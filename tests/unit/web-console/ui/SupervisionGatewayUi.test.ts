@@ -1,7 +1,9 @@
 /* global document */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { JSDOM } from 'jsdom';
-import { effect, status } from '../../../helpers/web-console/gatewayFixture.js';
+import { gatewayApproval } from '../../../../src/web-console/modules/supervision/GatewayApprovals.js';
+import { statusSchema } from '../../../../src/web-console/modules/supervision/GatewayContract.js';
+import { effect, graceStatus, pendingConfirmation, status, unconfiguredStatus } from '../../../helpers/web-console/gatewayFixture.js';
 
 const get = jest.fn<(path: string) => Promise<{ status: number; body: unknown }>>();
 const post = jest.fn<(...args: unknown[]) => Promise<{ status: number }>>();
@@ -52,10 +54,9 @@ beforeEach(() => {
   document.body.innerHTML = '<button class="console-tab" data-tab="gateway" hidden>Supervision Gateway</button><main></main>';
   get.mockImplementation(async url => {
     if (url === '/me/integrations') return { status: 200, body: { integrations: [] } };
-    if (url.endsWith('/status')) return { status: 200, body: { linked: true, ...status } };
+    if (url.endsWith('/status')) return { status: 200, body: { linked: true, ...statusSchema.parse(status) } };
     if (url.endsWith('/approvals')) return { status: 200, body: { approvals: [
-      { source: 'supervision_gateway', approval_id: 'gateway-hold', session_id: 's', tool_name: payload,
-        allowed_scopes: ['once'], expires_at: new Date(Date.now() + 60000).toISOString() },
+      gatewayApproval(pendingConfirmation()),
       { source: 'mcp_aql', approval_id: 'local', session_id: 's', tool_name: 'Read', allowed_scopes: ['once'] },
     ] } };
     if (url.endsWith('/effect')) return { status: 200, body: { ...effect, trace: [payload] } };
@@ -81,20 +82,52 @@ describe('conditional gateway console', () => {
     expect(find('[data-tab=gateway]').hidden).toBe(false);
   });
 
-  it('shows grace, both credit thresholds and single-use decisions with countdown and conflict handling', async () => {
+  it('shows grace dates from Unix seconds in the local time zone', () => {
+    const summary = gateway.overview(statusSchema.parse(graceStatus));
+    const banner = summary.querySelector('.gateway-warning').textContent;
+    expect(banner).toContain('Read-only grace period');
+    expect(banner).toContain(new Date('2027-01-21T02:53:20Z').toLocaleString());
+    expect(banner).toContain(new Date('2027-02-20T02:53:20Z').toLocaleString());
+    expect(banner).not.toContain('1970');
+  });
+
+  it.each(['invalid', 'not_configured', 'revoked', 'disabled'])('explains %s and unavailable snapshots', module_gateway => {
+    const entitlement = ['invalid', 'not_configured'].includes(module_gateway) ? { module_gateway } : { module_gateway, retention: '30d' };
+    const card = gateway.overview(statusSchema.parse({ ...unconfiguredStatus, entitlement }));
+    expect(card.querySelector('.gateway-warning').textContent).toContain(module_gateway.replaceAll('_', ' '));
+    expect(card.textContent).toContain('Supervision Credit metering is currently unavailable.');
+    expect(card.querySelector('progress')).toBeNull();
+    expect(card.textContent).not.toMatch(/undefined|null|NaN/u);
+    const values = Array.from(card.querySelectorAll('strong'), (field: Element) => field.textContent);
+    expect(values).toEqual(['enforce', '—', '—', '—', module_gateway.replaceAll('_', ' '), 'retention' in entitlement ? '30d' : '—']);
+  });
+
+  it('deduplicates credit thresholds and keeps custom alert messages', () => {
+    const metering = { ...status.metering, credits_used: 100, remaining: 0,
+      alerts: [80, '80%', 100, { threshold: 100 }, { threshold: 90, message: 'Check usage' }, 'Billing notice'] };
+    const card = gateway.overview(statusSchema.parse({ ...status, metering }));
+    const messages = Array.from(card.querySelectorAll('.gateway-warning'), (field: Element) => field.textContent);
+    expect(messages).toHaveLength(4);
+    expect(messages).toEqual(expect.arrayContaining(['80% of bundled credits used.', '100% of bundled credits used.',
+      'Check usage', 'Billing notice']));
+  });
+
+  it('shows activity, credit usage and single-use decisions with countdown and conflict handling', async () => {
     destroy = gateway.init(find('main'), ctx);
     await settle();
     const summary = find('.gateway-card');
-    expect(summary.textContent).toContain('GraceReadOnly');
-    expect(summary.textContent).toContain('80%');
+    expect(summary.textContent).toContain('Pending approvals1');
+    expect(summary.textContent).toContain('85 of 100 bundled credits used');
+    expect(summary.querySelectorAll('.gateway-warning')).toHaveLength(1);
+    expect(summary.textContent).toContain('80% of bundled credits used.');
     expect(summary.textContent).toContain('9 deterministic checks cost 0 credits');
-    expect(gateway.overview({ ...status, metering: { ...status.metering, used: 100 } }).textContent).toContain('100%');
+    const hold = [...document.querySelectorAll('.gateway-queue .data-list-row')].find(row => row.textContent?.includes('Inspect, Publish'));
+    expect(hold?.textContent).toContain('Supervision Gateway');
     expect(find('.gateway-queue').textContent).toContain('MCP-AQL');
-    expect(find('.gateway-queue').textContent).toContain('Supervision Gateway');
     await jest.advanceTimersByTimeAsync(1000);
-    expect(find('.gateway-queue').textContent).toContain('0:59 left');
+    expect(hold?.textContent).toContain('0:59 left');
     post.mockResolvedValue({ status: 409 });
-    click('Deny', '.gateway-queue');
+    hold!.querySelector<HTMLButtonElement>('[data-approval-action=deny]')!.click();
     await settle();
     expect(post).toHaveBeenCalledWith(path + '/approvals/hold/decision', { body: { session_id: 's', decision: 'deny' } });
     expect(toast).toHaveBeenCalledWith(expect.stringContaining('expired'), 'warn');
@@ -105,6 +138,7 @@ describe('conditional gateway console', () => {
     await settle();
     expect(document.querySelectorAll('.gateway-ledger .data-list-pager')).toHaveLength(2);
     const ledger = '.gateway-ledger';
+    expect(find(ledger + ' th[data-field=tool_name]').querySelector('button')).toBeNull();
     click('When', ledger);
     await settle();
     expect(query().get('sort_dir')).toBe('asc');

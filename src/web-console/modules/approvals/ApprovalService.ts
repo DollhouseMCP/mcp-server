@@ -1,4 +1,5 @@
 import { decideGatewayApproval, GATEWAY_PREFIX, mergedApprovals } from '../supervision/GatewayApprovals.js';
+import { gatewaySessionDecision } from '../supervision/GatewayContract.js';
 import type { GatewayLinks } from '../supervision/SupervisionGatewayClient.js';
 import { env } from '../../../config/env.js';
 import { effectiveCliApprovalScopes } from '../../../handlers/mcp-aql/CliApprovalScopes.js';
@@ -62,16 +63,16 @@ export class ApprovalService {
   ): Promise<ConsoleHandlerResult> {
     const actor = requireConsoleAuthentication(req);
     if (!await this.isOwnedActiveSession(actor.userId, sessionId)) return notFound();
-    const parsed = parseDecisionBody(req.body);
-    if (parsed.kind === 'invalid') return validationProblem(parsed.detail);
-    const gateway = approvalId.startsWith(GATEWAY_PREFIX);
-    if (gateway && parsed.scope !== 'once') return validationProblem('Gateway approvals are single-use.');
-    if (gateway) {
+    if (approvalId.startsWith(GATEWAY_PREFIX)) {
+      const body = gatewaySessionDecision.safeParse(req.body ?? {});
+      if (!body.success) return validationProblem('Gateway approvals accept only scope "once" and an optional reason.');
       return decideGatewayApproval(this.options.gatewayLinks?.get(actor.userId), {
         userId: actor.userId, sessionId, approvalId, source: 'dollhouse_console',
-        action: gatewayActions[decision],
+        action: gatewayActions[decision], reason: body.data.reason,
       });
     }
+    const parsed = parseDecisionBody(req.body);
+    if (parsed.kind === 'invalid') return validationProblem(parsed.detail);
     if (!isApprovalId(approvalId)) return validationProblem('approval_id path parameter is invalid.');
 
     const record = await this.options.approvalStore.find(actor.userId, sessionId, approvalId);

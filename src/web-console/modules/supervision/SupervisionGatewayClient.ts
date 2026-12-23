@@ -39,7 +39,12 @@ export class SupervisionGatewayClient {
   async decide(confirmationId: string, decision: 'approve' | 'deny', actor: string,
     source: 'dollhouse_console' | 'companion', reason?: string) {
     const path = '/approvals/' + encodeURIComponent(gatewayId.parse(confirmationId)) + '/decision';
-    const result = await this.call(path, decisionSchema, { decision, actor, reason, source }, confirmationId);
+    const action = decision === 'approve' ? 'Approved' : 'Denied';
+    const channel = source === 'companion' ? 'Companion' : 'Dollhouse Console';
+    const message = reason?.trim().normalize('NFC').slice(0, 512).replace(/[\uD800-\uDBFF]$/u, '').trimEnd();
+    const result = await this.call(path, decisionSchema, {
+      decision, actor, source, reason: message || `${action} via ${channel}`,
+    }, confirmationId);
     if (result.confirmation_id !== confirmationId) throw new GatewayError();
     return result;
   }
@@ -67,12 +72,13 @@ export class SupervisionGatewayClient {
     if (!hmacSecret) return {};
     const timestamp = String(Math.floor(Date.now() / 1000));
     const nonce = randomUUID();
-    const context = confirmationId ?? timestamp + '\n' + nonce;
+    const fields = confirmationId === undefined
+      ? [tenant, 'handoff', timestamp, nonce, body]
+      : [tenant, confirmationId, body];
     return {
       'X-Console-Timestamp': timestamp,
       'X-Console-Nonce': nonce,
-      'X-Console-Signature': createHmac('sha256', hmacSecret)
-        .update([tenant, context, body].join('\n')).digest('hex'),
+      'X-Console-Signature': createHmac('sha256', hmacSecret).update(fields.join('\n')).digest('hex'),
     };
   }
 
