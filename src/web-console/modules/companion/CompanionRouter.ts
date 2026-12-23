@@ -4,13 +4,14 @@ import { decideGatewayApproval, findGatewayApproval, GATEWAY_PREFIX, mergedAppro
 import { gatewaySessionDecision } from '../supervision/GatewayContract.js';
 import type { GatewayLinks } from '../supervision/SupervisionGatewayClient.js';
 import { signingKeyId, signingPublicKey } from './authChallengeCrypto.js';
+import { pushEncryptionKey } from './PushEncryption.js';
 import { mobileChallengeRouter } from './AuthChallengeRouter.js';
 import type { AuthChallenges } from './AuthChallenges.js';
 import type { CompanionDeviceStore } from './CompanionDeviceStore.js';
 import type { PostgresCompanionApprovalStore } from '../approvals/PostgresCompanionApprovalStore.js';
 import { COMPANION_MOBILE_SCOPE, COMPANION_OAUTH_CLIENT_ID } from '../../../auth/embedded-as/CompanionOAuthConstants.js';
 import { createCompanionAuthMiddleware, rejectRequest, type CompanionAuthOptions } from './CompanionAuthMiddleware.js';
-import { ingestHandlers, tokenRouter, type IngestOptions } from './CompanionIngestRouter.js';
+import { producerRouter, tokenRouter, type IngestOptions } from './CompanionIngestRouter.js';
 
 const deviceText = z.string().transform(value => value.normalize('NFC').trim())
   .pipe(z.string().min(1).regex(/^[^\p{Cc}\p{Cs}\p{Bidi_Control}]+$/u));
@@ -27,6 +28,7 @@ const deviceRegistration = z.strictObject({
   app_version: deviceText.pipe(z.string().max(64)).optional(),
   device_signing_key_id: signingKeyId.optional(),
   device_signing_public_key: signingPublicKey.optional(),
+  push_encryption_key: pushEncryptionKey.optional(),
 }).refine(input => !!input.device_signing_key_id === !!input.device_signing_public_key);
 
 type DeviceStore = Pick<CompanionDeviceStore, 'register' | 'list' | 'revoke'>;
@@ -133,8 +135,7 @@ export function createCompanionRouter(options: CompanionAuthOptions & {
 }): Router {
   const router = Router();
   const { ingest } = options;
-  if (ingest) router.post('/events/ingest', ...ingestHandlers(ingest, options.windows));
-  else router.post('/events/ingest', (_req, res) => rejectRequest(res, 503, 'companion_unavailable'));
+  router.use('/events', producerRouter(ingest, options.windows, options.devices));
   router.use(createCompanionAuthMiddleware(options));
   if (options.challenges) router.use('/auth-challenges', mobileChallengeRouter(options.challenges));
   else router.use('/auth-challenges', (_req, res) => rejectRequest(res, 503, 'companion_unavailable'));

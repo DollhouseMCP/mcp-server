@@ -6,6 +6,8 @@ import { companionAuthChallenges, companionIngestTokens, companionPushDevices } 
 const folder = new URL('../../../src/database/migrations/', import.meta.url);
 const tag = '0074_companion_push_devices';
 const challengeTag = '0076_companion_auth_challenges';
+const pushTag = '0079_companion_push_encryption';
+const pushMigration = readFileSync(new URL(pushTag + '.sql', folder), 'utf8');
 const extension = readFileSync(new URL(challengeTag + '.sql', folder), 'utf8').replaceAll('\r\n', '\n');
 const migration = readFileSync(new URL(tag + '.sql', folder), 'utf8').replaceAll('\r\n', '\n') + extension;
 
@@ -16,6 +18,8 @@ describe('Companion migration and Drizzle schemas', () => {
     expect(entries[74].when).toBeGreaterThan(entries[73].when);
     expect(entries[76]).toMatchObject({ idx: 76, tag: challengeTag, breakpoints: true, version: '7' });
     expect(entries[76].when).toBeGreaterThan(entries[75].when);
+    expect(entries[79]).toMatchObject({ idx: 79, tag: pushTag, breakpoints: true, version: '7' });
+    expect(entries[79].when).toBeGreaterThan(entries[78].when);
   });
 
   it.each([companionPushDevices, companionIngestTokens, companionAuthChallenges])('matches the SQL columns and owner policy', table => {
@@ -24,6 +28,7 @@ describe('Companion migration and Drizzle schemas', () => {
     const names = Array.from(ddl.matchAll(/^ {2}"([a-z_]+)"/gmu), match => match[1]);
     if (table === companionPushDevices) {
       names.push(...Array.from(extension.matchAll(/ADD COLUMN "([a-z_]+)"/gu), match => match[1]));
+      names.push(...Array.from(pushMigration.matchAll(/ADD COLUMN IF NOT EXISTS "([a-z_]+)" jsonb/gu), match => match[1]));
     }
     expect(names).toEqual(config.columns.map(column => column.name));
     expect(config.foreignKeys[0].onDelete).toBe('cascade');

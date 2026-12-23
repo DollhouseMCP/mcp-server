@@ -13,6 +13,7 @@ import { GatekeeperSession } from '../../../src/handlers/mcp-aql/GatekeeperSessi
 import { StaticAuditHmacKeyResolver } from '../../../src/security/auditHmacKey.js';
 import { DatabaseConfirmationStore } from '../../../src/state/DatabaseConfirmationStore.js';
 import { createApprovalNotifier } from '../../../src/web-console/modules/companion/ApprovalNotifier.js';
+import type { ApnsPushDispatcher } from '../../../src/web-console/modules/companion/ApnsPushDispatcher.js';
 import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
 import { PostgresCompanionApprovalStore } from '../../../src/web-console/modules/approvals/PostgresCompanionApprovalStore.js';
 import { createCompanionRouter } from '../../../src/web-console/modules/companion/CompanionRouter.js';
@@ -95,7 +96,7 @@ describePg('Companion Gatekeeper decisions under PostgreSQL', () => {
   it('delivers a durable deep link and restores a mobile session grant through Gatekeeper', async () => {
     const sessionId = await seed(owner, []);
     const resolver = new StaticAuditHmacKeyResolver('77'.repeat(32));
-    const dispatch = jest.fn(async () => 1);
+    const dispatch = jest.fn<ApnsPushDispatcher['dispatch']>(async () => 1);
     const create = () => new GatekeeperSession(undefined, 100, 100,
       new DatabaseConfirmationStore(getTestDb(), owner, sessionId, resolver), sessionId, resolver,
       createApprovalNotifier({ dispatch })(owner));
