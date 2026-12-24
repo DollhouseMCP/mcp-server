@@ -52,6 +52,25 @@ describe('Portfolio download storage identity', () => {
     await env?.dispose();
   });
 
+  it('keeps malformed YAML private during individual downloads', async () => {
+    const manager = env.container.resolve<ElementManagerLookup>('ElementManagerLookup').managerFor(type);
+    const write = jest.spyOn(manager, 'writeDefinitionContent');
+    const request = {operation: 'download' as const, element_name: 'Foo', element_type: type, force: true};
+    const remote = '---\nname: [PRIVATE_MARKER\ndescription: demo\n---\nbody';
+    jest.mocked(globalThis.fetch).mockResolvedValueOnce(new Response(remote));
+    const result = await sync.handleSyncOperation(request);
+    expect(write).toHaveBeenCalledWith(remote, {kind: 'create', path: 'foo.md'});
+    expect(result.success).toBe(false);
+    expect(result.message).toContain('Invalid definition metadata');
+    expect(JSON.stringify(result)).not.toMatch(/PRIVATE_MARKER|description: demo|\^/u);
+    await expect(readFile(path.join(directory, 'foo.md'))).rejects.toMatchObject({code: 'ENOENT'});
+    const valid = definition('Foo', 'remote body');
+    jest.mocked(globalThis.fetch).mockResolvedValueOnce(new Response(valid));
+    expect((await sync.handleSyncOperation(request)).success).toBe(true);
+    expect(write).toHaveBeenCalledWith(valid, {kind: 'create', path: 'foo.md'});
+    expect(await readFile(path.join(directory, 'foo.md'), 'utf8')).toBe(valid);
+  });
+
   it.each(['pull', 'sync'])('%s replicates source identity on create and replace', async operation => {
     const manager = env.container.resolve<ElementManagerLookup>('ElementManagerLookup').managerFor(type);
     let remote = definition('Foo', 'remote body').replace('version:', 'unique_id: first_source_id\nversion:');

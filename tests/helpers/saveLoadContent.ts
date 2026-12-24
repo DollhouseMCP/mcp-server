@@ -1,4 +1,7 @@
+import type { EnsembleManager } from '../../src/elements/ensembles/EnsembleManager.js';
+import { validationUnavailable } from '../../src/services/validation/ElementRequestValidationError.js';
 import { FileAgentStateStore } from '../../src/storage/FileAgentStateStore.js';
+import type { TemplateManager } from '../../src/elements/templates/TemplateManager.js';
 import { AgentManager } from '../../src/elements/agents/AgentManager.js';
 import { isWritableStorageLayer } from '../../src/storage/IStorageLayer.js';
 import { ElementInstaller } from '../../src/collection/ElementInstaller.js';
@@ -12,7 +15,7 @@ import { isReviewedImportRule, withReviewedImportRules } from '../../src/securit
 import { ElementCache } from '../../src/elements/base/ElementCache.js';
 import { ElementLoader } from '../../src/elements/base/ElementLoader.js';
 import { jest, afterEach, beforeEach, describe, expect, it } from '@jest/globals';
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { MCPAQLHandler, type HandlerRegistry } from '../../src/handlers/mcp-aql/MCPAQLHandler.js';
 import { Gatekeeper } from '../../src/handlers/mcp-aql/Gatekeeper.js';
@@ -43,7 +46,8 @@ function handlerFor(env: IntegrationContainer, lookup: ElementManagerLookup, tra
   gatekeeper.recordConfirmation('create_element', PermissionLevel.CONFIRM_SESSION);
   gatekeeper.recordConfirmation('addEntry', PermissionLevel.CONFIRM_SESSION);
   gatekeeper.recordConfirmation('edit_element', PermissionLevel.CONFIRM_SESSION);
-  return new MCPAQLHandler({ gatekeeper, memoryUpgradeLifecycle: tracked ? env.container.resolve('MemoryUpgradeLifecycle') : undefined, memoryManager: context.memoryManager, elementCRUD: {
+  gatekeeper.recordConfirmation('execute_agent', PermissionLevel.CONFIRM_SESSION);
+  return new MCPAQLHandler({ gatekeeper, agentManager: context.agentManager, memoryUpgradeLifecycle: tracked ? env.container.resolve('MemoryUpgradeLifecycle') : undefined, memoryManager: context.memoryManager, elementCRUD: {
     createElement: (args: Parameters<typeof createElement>[1]) => createElement(context, args),
     editElement: (args: Parameters<typeof editElement>[1]) => editElement(context, args),
     getActiveElementsForPolicy: () => Promise.resolve([]),
@@ -66,7 +70,8 @@ function failure(error: unknown): string {
   return error.message + (error.cause ? ' / ' + failure(error.cause) : '');
 }
 
-export function saveLoadCases(setup: (env: IntegrationContainer) => Promise<ReadStored> | ReadStored = fileReader) {
+export function saveLoadCases(setup: (env: IntegrationContainer) => Promise<ReadStored> | ReadStored = fileReader,
+  replaceStoredMemory?: (reference: string, raw: string) => Promise<void>) {
   let env: IntegrationContainer;
   let read: ReadStored;
   let lookup: ElementManagerLookup;
@@ -78,6 +83,469 @@ export function saveLoadCases(setup: (env: IntegrationContainer) => Promise<Read
     handler = handlerFor(env, lookup);
   });
   afterEach(async () => { jest.restoreAllMocks(); await env.dispose(); });
+  async function seedDefinition(type: ElementType, name: string, raw: string) {
+    const storage = lookup.managerFor(type)['storageLayer'];
+    if (isWritableStorageLayer(storage)) {
+      await storage.writeContent(type, name, raw, {author: 'tester', version: '1.0.0', description: 'Stored definition', tags: []});
+    } else {
+      const extension = type === ElementType.MEMORY ? '.yaml' : '.md';
+      await writeFile(path.join(env.portfolioManager.getElementDir(type), name + extension), raw);
+    }
+  }
+
+  it('loads a memory with directional marks around spaces in its description', async () => {
+    const name = 'directional-spacing';
+    const type = ElementType.MEMORY;
+    const raw = 'metadata:\n  name: directional-spacing\n  description: "\\u200e   \\u200e"\nentries: []\n';
+    // Seed the legacy bytes below current authoring and index validation.
+    await seedDefinition(type, name, raw.replaceAll(String.raw`\u200e`, 'x'));
+    const {reference} = (await read(type, name))!;
+    if (replaceStoredMemory) await replaceStoredMemory(reference, raw);
+    else await writeFile(path.join(env.portfolioManager.getElementDir(type), reference), raw);
+    expect((await read(type, name))?.raw).toBe(raw);
+    const manager = lookup.managerFor(type);
+    expect((await manager['loadElementDefinition'](reference)).metadata.name).toBe(name);
+  });
+
+  it('loads a memory with nonprinting characters around spaces via the ordinary index', async () => {
+    const type = ElementType.MEMORY;
+    const name = 'nonprinting-spacing';
+    await seedDefinition(type, name, 'metadata:\n  name: nonprinting-spacing\n  description: "\\u0081   \\u0081"\nentries: []\n');
+    const {reference} = (await read(type, name))!;
+    expect((await lookup.managerFor(type).load(reference)).metadata.name).toBe(name);
+  });
+
+  it('rolls back the new execution goal when a stored agent version fails save validation', async () => {
+    const type = ElementType.AGENT;
+    const name = 'legacy-version';
+    const manager = lookup.managerFor(type) as AgentManager;
+    // A quoted numeric version passes YAML validation but normalizes to exponent notation.
+    await seedDefinition(type, name, '---\nname: legacy-version\nversion: "1000000000000000000000.0"\ndescription: Run check\n' +
+      'goal:\n  template: Complete the task\n  parameters: []\ninstructions: Follow these detailed instructions.\n---\nBody\n');
+    const loaded = (await manager.findForUpdate(name))!.element;
+    expect(loaded.version).toBe('1e+21.0.0');
+    const before = await read(type, name);
+    expect(before).toBeDefined();
+    const goals = structuredClone(loaded.getState().goals);
+    const persist = manager.save.bind(manager);
+    let countAtSave = 0;
+    const save = jest.spyOn(manager, 'save').mockImplementation((agent, ...args) => {
+      countAtSave = agent.getState().goals.length;
+      return persist(agent, ...args);
+    });
+    const stateWrite = jest.spyOn(manager['stateStore'], 'save');
+    const result = await handler.handleExecute({operation: 'execute_agent', params: {element_name: name, parameters: {}}});
+    expect(result).toMatchObject({success: false, issues: [{path: 'version',
+      message: 'Version must start with numbers in a supported version format.'}]});
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(countAtSave).toBe(goals.length + 1);
+    const [[attempted]] = save.mock.calls;
+    expect(attempted.getState().goals).toEqual(goals);
+    expect(stateWrite).not.toHaveBeenCalled();
+    expect(await read(type, name)).toEqual(before);
+  });
+
+  it.each(['cycle', 'missing'])('repairs a stored %s through edit_element and refuses a new cycle before save', async defect => {
+    const type = ElementType.ENSEMBLE;
+    const manager = lookup.managerFor(type) as EnsembleManager;
+    const name = 'repair-' + defect;
+    const members = (dependency: string) => [
+      {element_name: 'alpha', element_type: 'skill', dependencies: dependency ? [dependency] : []},
+      {element_name: 'beta', element_type: 'skill', dependencies: ['alpha']},
+    ];
+    const broken = members(defect === 'cycle' ? 'beta' : 'missing');
+    const raw = '---\nname: ' + name + '\ndescription: Graph repair\nelements: ' + JSON.stringify(broken) + '\n---\nBody\n';
+    await seedDefinition(type, name, raw);
+    const edit = (dependency: string) => handler.handleUpdate({operation: 'edit_element',
+      params: {element_type: type, element_name: name, input: {elements: members(dependency)}}});
+    const save = jest.spyOn(manager, 'replaceEditedElement');
+    const prepared = jest.spyOn(manager, 'validatePreparedRequest');
+    expect((await manager.findForUpdate(name))!.element.validate().valid).toBe(false);
+    expect(await edit('')).toMatchObject({success: true});
+    expect(save).toHaveBeenCalled();
+    const repaired = await read(type, name);
+    expect(repaired?.raw).not.toBe(raw);
+    manager.clearCache();
+    const live = (await manager.findForUpdate(name))!;
+    expect(live.element.getElements().map(member => ({...member, dependencies: member.dependencies ?? []}))).toMatchObject(members(''));
+    const original = structuredClone(live.element.getElements());
+    jest.spyOn(manager, 'findForUpdate').mockResolvedValue(live);
+    save.mockClear();
+    prepared.mockClear();
+    const refusal = {success: false, code: 'element_request_invalid',
+      issues: [{path: 'elements[0].dependencies', message: 'Circular dependencies detected in ensemble members.'}]};
+    expect(await edit('beta')).toMatchObject(refusal);
+    expect(prepared).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(live.element.getElements()).toEqual(original);
+    // Isolate prepared validation from the earlier request validator, which also detects cycles.
+    jest.spyOn(manager, 'validateEditRequest').mockResolvedValueOnce({isValid: true, errors: [], warnings: []});
+    expect(await edit('beta')).toMatchObject(refusal);
+    expect(prepared).toHaveBeenCalledTimes(1);
+    const [[candidate]] = prepared.mock.calls;
+    expect(candidate.getElements()).toMatchObject(members('beta'));
+    expect(candidate.getElements()[0]).not.toBe(live.element.getElements()[0]);
+    expect(save).not.toHaveBeenCalled();
+    expect(live.element.getElements()).toEqual(original);
+    expect(await read(type, name)).toEqual(repaired);
+  });
+
+  it('checks internal and exact-source ensemble graphs without changing a stored definition on refusal', async () => {
+    const manager = lookup.managerFor(ElementType.ENSEMBLE);
+    const name = 'graph-probe';
+    const userId = '00000000-0000-4000-8000-000000000041';
+    const managers = Object.fromEntries(Object.values(ElementType).map(type => [type, lookup.managerFor(type)]));
+    const store = new ManagerBackedPortfolioElementStore({
+      managers: managers as unknown as ManagerBackedPortfolioManagers, getCurrentUserId: () => userId,
+    });
+    const members = (edges: string[][]) => edges.map((dependencies, index) => ({
+      element_name: ['alpha', 'beta', 'gamma'][index], element_type: 'skill', dependencies,
+    }));
+    const source = (edges: string[][]) => '---\nname: graph-probe\ndescription: Graph example\nelements: ' +
+      JSON.stringify(members(edges)) + '\n---\nReference material\n';
+    await manager.writeDefinitionContent(source([]), {kind: 'create', path: name + '.md'});
+    const empty = (await manager.findForUpdate(name))!;
+    expect(empty.element.validate().valid).toBe(true);
+    const dag = [[], ['alpha'], ['alpha', 'beta']];
+    await manager.writeDefinitionContent(source(dag), {kind: 'replace', target: empty});
+    const original = await read(ElementType.ENSEMBLE, name);
+    expect(original?.raw).toBe(source(dag));
+    await visitSequentially([
+      [['alpha']], [['beta'], ['alpha']], [['beta'], ['gamma'], ['alpha']], [[], ['missing']], [[], ['gamma'], ['beta']],
+    ].values(), async edges => {
+      const target = (await manager.findForUpdate(name))!;
+      const element = target.element;
+      expect(element.validate().valid).toBe(true);
+      const metadata = structuredClone(element.metadata.elements);
+      Object.assign(element, {elements: members(edges)});
+      expect(element.metadata.elements).toEqual(metadata);
+      expect(element.validate().valid).toBe(false);
+      const path = `metadata.elements[${edges.findIndex(deps => deps.length > 0)}].dependencies`;
+      const message = edges.flat().includes('missing') ? 'A member dependency was not found.' : 'Circular dependencies detected in ensemble members.';
+      const refusal = {code: 'element_request_invalid', issues: [expect.objectContaining({reason: 'definition_invalid', path, message})]};
+      const saveAttempt = {};
+      await expect(manager.save(element, target.path, {...target.options, saveAttempt})).rejects.toMatchObject(refusal);
+      expect(saveAttempt).toMatchObject({refusedBeforeWrite: true});
+      expect(await read(ElementType.ENSEMBLE, name)).toEqual(original);
+      manager.clearCache();
+      const clean = (await manager.findForUpdate(name))!;
+      const attempt = {};
+      await expect(manager.writeDefinitionContent(source(edges), {kind: 'replace', target: clean}, attempt)).rejects.toMatchObject(refusal);
+      expect(attempt).toMatchObject({refusedBeforeWrite: true});
+      await expect(manager.assertDefinitionReadable(source(edges), target.path)).rejects.toMatchObject(refusal);
+      const current = (await store.findImportTarget(userId, 'ensembles', name))!;
+      await expect(store.update({userId, type: 'ensembles', canonicalName: current.canonicalName,
+        expectedVersion: current.version, expectedContentHash: current.contentHash, displayName: null,
+        metadata: {description: 'Graph example', elements: members(edges)}, tags: [], content: 'Reference material',
+        now: new Date()})).rejects.toMatchObject(refusal);
+      expect(await read(ElementType.ENSEMBLE, name)).toEqual(original);
+    });
+  });
+
+  it('projects mixed ensemble member refusals without caller text', async () => {
+    const userId = '00000000-0000-4000-8000-000000000041';
+    const managers = Object.fromEntries(Object.values(ElementType).map(type => [type, lookup.managerFor(type)]));
+    const store = new ManagerBackedPortfolioElementStore({
+      managers: managers as unknown as ManagerBackedPortfolioManagers, getCurrentUserId: () => userId,
+    });
+    const input = {userId, type: 'ensembles' as const, name: 'member-check', displayName: null,
+      metadata: {description: 'Member example'}, tags: [], content: 'Example member content', now: new Date()};
+    const current = await store.create(input);
+    const elements = [{element_name: 'PrivateMember', element_type: 'skill', role: 'PrivateRole', dependencies: ['PrivateMember']}];
+    const failure = await store.update({...input, canonicalName: current.canonicalName, expectedVersion: current.version,
+      expectedContentHash: current.contentHash, metadata: {...input.metadata, elements}}).catch(error => error);
+    expect(failure).toMatchObject({code: 'element_request_invalid', issues: [
+      expect.objectContaining({path: 'metadata.elements[0].role'}),
+      expect.objectContaining({path: 'metadata.elements[0].dependencies'}),
+    ]});
+    expect(JSON.stringify(failure) + failure.message).not.toMatch(/PrivateMember|PrivateRole/u);
+  });
+
+  it('uses the same delimiters on authored template create, edit and save admission', async () => {
+    const userId = '00000000-0000-4000-8000-000000000041';
+    const manager = lookup.managerFor(ElementType.TEMPLATE);
+    const store = new ManagerBackedPortfolioElementStore({
+      managers: {templates: manager} as unknown as ManagerBackedPortfolioManagers, getCurrentUserId: () => userId,
+    });
+    const input = {userId, type: 'templates' as const, name: 'delimiter-check', displayName: null,
+      metadata: {description: 'Delimiter example'}, tags: [], content: '{"u":{"s":"}","name":"{{name}}"}}', now: new Date()};
+    const trial = (content: string) => manager.assertDefinitionReadable('---\nname: delimiter-check\n---\n' + content, 'delimiter-check.md');
+    await trial(input.content);
+    const authored = manager as TemplateManager;
+    const definition = {name: 'delimiter-manager', description: 'Delimiter example', content: input.content};
+    await expect(authored.create({...definition, content: '}}{{name'})).rejects.toMatchObject({code: 'element_request_invalid'});
+    await expect(authored.create(definition)).resolves.toMatchObject({content: input.content});
+    const created = await store.create(input);
+    const edit = {canonicalName: created.canonicalName, expectedVersion: created.version, expectedContentHash: created.contentHash};
+    await visitSequentially([
+      '}}{{name', '{{unfinished', '{{a {{b}}}}', '{{{{raw}}}}', '{"s":"{{"}',
+      '<template>{{name}}</template><template>{{unfinished</template>', '<style>{{unfinished</script>',
+    ].values(), async content => {
+      const invalid = {...input, content};
+      const refusal = {code: 'element_request_invalid', issues: [expect.objectContaining({path: 'content'})]};
+      await expect(store.create({...invalid, name: 'invalid-delimiters'})).rejects.toMatchObject(refusal);
+      await expect(store.update({...invalid, ...edit})).rejects.toMatchObject(refusal);
+      await expect(trial(content)).rejects.toMatchObject(refusal);
+    });
+    let previous = created;
+    let index = 0;
+    await visitSequentially([
+      '{{name}} }}', '}}{{name}}', '}}{{name}} {{other}}', input.content,
+      '<script>const example = "<template>{{unfinished</template>";</script><template>{{name}}</template>',
+      '<template>{{unfinished</template><template>{{name}}</template>', '<style>{{unfinished</style>',
+    ].values(), async content => {
+      await trial(content);
+      await store.create({...input, name: 'valid-delimiters-' + index++, content});
+      const updated = await store.update({...input, ...edit, content, expectedVersion: previous.version, expectedContentHash: previous.contentHash});
+      if (!updated) throw new Error('Missing template after edit');
+      expect(updated.name).toBe(input.name);
+      previous = updated;
+    });
+    const decomposed = 'Cafe\u0301 {{name}}';
+    await trial(decomposed);
+    await expect(authored.create({...definition, name: 'normalized-template', content: decomposed}))
+      .resolves.toMatchObject({content: 'Café {{name}}'});
+  });
+
+  it('rejects invalid source policy on create and portable import before any write', async () => {
+    const manager = lookup.managerFor(ElementType.TEMPLATE);
+    const raw = '---\nname: policy\ndescription: Policy example\ngatekeeper:\n  deny: 42\n---\nbody';
+    const write = {kind: 'create' as const, path: 'policy.md'};
+    const refusal = {code: 'element_request_invalid', issues: [{reason: 'security_content_rejected', path: 'metadata.gatekeeper.deny',
+      message: 'Invalid gatekeeper policy: deny must be an array'}]};
+    const attempt = {};
+    await expect(manager.writeDefinitionContent(raw, write, attempt)).rejects.toMatchObject(refusal);
+    expect(attempt).toMatchObject({refusedBeforeWrite: true});
+    await expect(manager.prepareDefinitionImport(raw, write, true)).rejects.toMatchObject(refusal);
+    expect(await read(ElementType.TEMPLATE, 'policy')).toBeUndefined();
+  });
+
+  it('keeps malformed YAML excerpts out of source refusal diagnostics', async () => {
+    const manager = lookup.managerFor(ElementType.TEMPLATE);
+    const raw = '---\nname: [PRIVATE_MARKER\ndescription: demo\n---\nbody';
+    const attempt = {};
+    const error = await manager.validatePortableDefinition(raw, {kind: 'create', path: 'private.md'}, attempt).catch(e => e);
+    expect(error).toMatchObject({code: 'element_request_invalid', issues: [{
+      reason: 'security_content_rejected', path: 'metadata', message: 'Invalid definition metadata. Check the YAML syntax and field values.',
+    }]});
+    expect(attempt).toMatchObject({refusedBeforeWrite: true});
+    expect(error.message).not.toMatch(/PRIVATE_MARKER|description: demo|\^/u);
+    expect(JSON.stringify(error)).not.toContain('PRIVATE_MARKER');
+  });
+
+  it.each(['defaultScope: PRIVATE_MARKER', 'requireApproval: [PRIVATE_MARKER]', 'ttlSeconds: 99999'])(
+    'reports only the violated approval policy rule (%#)', async setting => {
+      const manager = lookup.managerFor(ElementType.TEMPLATE);
+      const raw = '---\nname: policy\ndescription: Policy example\ngatekeeper:\n  externalRestrictions:\n' +
+        '    description: Local policy\n    approvalPolicy:\n      ' + setting + '\n---\nbody';
+      const error = await manager.writeDefinitionContent(raw, {kind: 'create', path: 'policy.md'}).catch(e => e);
+      expect(error).toMatchObject({code: 'element_request_invalid', issues: [{
+        path: expect.stringContaining('metadata.gatekeeper.externalRestrictions.approvalPolicy.' + setting.split(':')[0]),
+      }]});
+      expect(error.message + JSON.stringify(error)).not.toMatch(/PRIVATE_MARKER|99999/u);
+    });
+
+  it('classifies oversized frames but keeps unrelated failures operational', async () => {
+    const manager = lookup.managerFor(ElementType.TEMPLATE);
+    const write = {kind: 'create' as const, path: 'large.md'};
+    const attempt = {};
+    await expect(manager.writeDefinitionContent('x'.repeat(1024 * 1024 + 1), write, attempt)).rejects.toMatchObject({
+      code: 'element_request_invalid', issues: [{path: 'content', reason: 'content_too_large'}],
+    });
+    expect(attempt).toMatchObject({refusedBeforeWrite: true});
+    const failure = new Error('frame operation unavailable');
+    jest.spyOn(manager as unknown as {definitionSourceFrame(): unknown}, 'definitionSourceFrame')
+      .mockImplementationOnce(() => { throw failure; });
+    const preview = {};
+    await expect(manager.validatePortableDefinition('body', write, preview)).rejects.toBe(failure);
+    expect(preview).toEqual({});
+    expect(await read(ElementType.TEMPLATE, 'large')).toBeUndefined();
+  });
+
+  it.each(Object.values(ElementType))('refuses lost live fields before publishing %s', async type => {
+    const manager = lookup.managerFor(type);
+    const name = 'field-check';
+    const path = name + (type === ElementType.MEMORY ? '.yaml' : '.md');
+    const source = type === ElementType.MEMORY ? 'metadata:\n  name: field-check\n  description: Field check\nentries: []\n'
+      : '---\nname: field-check\ndescription: Field check\ninstructions: Follow these directions\n---\nReference text\n';
+    await manager.writeDefinitionContent(source, {kind: 'create', path});
+    const stored = await read(type, name);
+    expect(stored).toBeDefined();
+    const target = (await manager.findForUpdate(name))!;
+    const element = target.element;
+    await visitSequentially(([
+      ['id', '', 'id'], ['version', 'bad', 'version'], ['version', '', 'version'],
+      ['references', [{uri: ''}], 'references[0].uri'],
+      ['ratings', {aiRating: 6}, 'ratings.aiRating'],
+      ['ratings', {aiRating: 1, userRating: -1}, 'ratings.userRating'],
+    ] as const).values(), async ([key, value, field]) => {
+      const initial = element[key];
+      try {
+        Object.assign(element, {[key]: value});
+        const saveAttempt = {};
+        await expect(manager.save(element, target.path, {...target.options, saveAttempt})).rejects.toMatchObject({
+          code: 'element_request_invalid', issues: [expect.objectContaining({path: field})],
+        });
+        expect(saveAttempt).toMatchObject({refusedBeforeWrite: true});
+      } finally { Object.assign(element, {[key]: initial}); }
+    });
+    element.metadata.name = '';
+    const nameAttempt = {};
+    await expect(manager.save(element, target.path, {...target.options, saveAttempt: nameAttempt})).rejects.toMatchObject({
+      code: 'element_request_invalid', issues: [expect.objectContaining({path: 'name'})],
+    });
+    expect(nameAttempt).toMatchObject({refusedBeforeWrite: true});
+    element.metadata.name = name;
+
+    const invalid = {
+      [ElementType.PERSONA]: {instructions: '', content: ''},
+      [ElementType.SKILL]: {instructions: '', content: 'Reference only'},
+      [ElementType.TEMPLATE]: {content: ''},
+      [ElementType.AGENT]: {extensions: {decisionFramework: 'unknown', riskTolerance: 'unknown'}},
+      [ElementType.MEMORY]: {maxEntries: -1},
+      [ElementType.ENSEMBLE]: {elements: [{element_name: 'member', dependencies: ['absent']}]},
+    };
+    Object.assign(element, invalid[type]);
+    expect(element.validate().valid).toBe(false);
+    const attempt = {};
+    await expect(manager.save(element, target.path, {...target.options, saveAttempt: attempt})).rejects.toMatchObject({
+      code: 'element_request_invalid', issues: expect.arrayContaining([expect.objectContaining({reason: 'definition_invalid'})]),
+    });
+    expect(attempt).toMatchObject({refusedBeforeWrite: true});
+    manager.clearCache();
+    expect(await read(type, name)).toEqual(stored);
+  });
+
+  it.each([false, true])('blocks an unmatched opener before preview and publication (portable=%s)', async portable => {
+    const manager = lookup.managerFor(ElementType.TEMPLATE);
+    const content = '---\nname: broken\ndescription: Broken template\n---\nhello {{broken';
+    const write = {kind: 'create' as const, path: 'broken.md'};
+    const refusal = {code: 'element_request_invalid', issues: [{path: 'content', reason: 'definition_invalid'}]};
+    await expect(manager.prepareDefinitionImport(content, write, portable)).rejects.toMatchObject(refusal);
+    await expect(portable ? manager.writeDefinitionContent(content, write)
+      : manager.writeOrdinaryDefinitionContent(content, write)).rejects.toMatchObject(refusal);
+    expect(await read(ElementType.TEMPLATE, 'broken')).toBeUndefined();
+  });
+
+  it('marks a fault inside the trial without exposing its message', async () => {
+    const manager = lookup.managerFor(ElementType.TEMPLATE);
+    const reader = manager as unknown as {parseMetadata(data: unknown): Promise<unknown>};
+    jest.spyOn(reader, 'parseMetadata').mockRejectedValue(new TypeError('private reader detail'));
+    const attempt = {};
+    const result = await manager.assertDefinitionReadable('---\nname: sample\n---\nbody', 'sample.md', attempt).catch(error => error);
+    expect(result).toMatchObject({code: 'element_request_invalid', issues: [{reason: 'definition_unreadable', message: validationUnavailable}]});
+    expect(JSON.stringify(result)).not.toContain('private reader detail');
+    expect(attempt).toMatchObject({refusedBeforeWrite: true});
+    const preview = {};
+    await expect(manager.validatePortableDefinition('---\nname: sample\n---\nbody', {kind: 'create', path: 'sample.md'}, preview))
+      .rejects.toMatchObject({code: 'element_request_invalid', issues: [{reason: 'definition_unreadable', message: validationUnavailable}]});
+    expect(preview).toMatchObject({refusedBeforeWrite: true});
+    expect(await read(ElementType.TEMPLATE, 'sample')).toBeUndefined();
+  });
+
+  it.each(['timestamp','expiresAt'])('reports invalid entry %s at its wire index', async field => {
+    const manager = lookup.managerFor(ElementType.MEMORY);
+    const attempt = {};
+    const date = field === 'timestamp' ? '' : '    timestamp: 123\n';
+    const source = '---\nname: Bad\nentries:\n  - id: hi\n    content: hello\n' + date + '    ' + field + ': {toString: abc}\n---\n';
+    const refusal = {code: 'element_request_invalid', issues: [{path: 'entries[0].' + field, reason: 'definition_unreadable', message: 'The saved definition could not be loaded.'}]};
+    await expect(manager.assertDefinitionReadable(source, 'bad.yaml', attempt)).rejects.toMatchObject(refusal);
+    const preview = {};
+    await expect(manager.validatePortableDefinition(source, {kind: 'create', path: 'bad.yaml'}, preview)).rejects.toMatchObject(refusal);
+    expect(preview).toMatchObject({refusedBeforeWrite: true});
+    expect(attempt).toMatchObject({refusedBeforeWrite: true});
+  });
+
+
+  it.each(Object.values(ElementType))('keeps normalized %s lookup at the length boundary', async type => {
+    const manager = lookup.managerFor(type);
+    await visitSequentially([
+      ['C'.repeat(98) + 'e\u0301x', 'C'.repeat(98) + 'éx'],
+      ['𝐚'.repeat(51), 'a'.repeat(51)],
+      [' ' + 'a'.repeat(98) + '𝐚', 'a'.repeat(99)],
+      ['\t ' + 'b'.repeat(98) + '𝐚', 'b'.repeat(98) + 'a'],
+      ['  ' + 'c'.repeat(97) + '𝐚', 'c'.repeat(97) + 'a'],
+      ['𝐂'.repeat(51), '𝐂'.repeat(50)],
+      [' ' + 'd'.repeat(99) + '𠀀', 'd'.repeat(99)],
+      ['  ' + 'f'.repeat(98) + '\u0958', 'f'.repeat(98)],
+      [' \t' + 'g'.repeat(99) + '😀', 'g'.repeat(99)],
+      ['\n ' + 'h'.repeat(99) + '𠀀', 'h'.repeat(99)],
+    ].values(), async ([requested, stored]) => {
+      const result = await handler.handleCreate({operation: 'create_element', params: {
+        element_type: type, element_name: requested, metadata: {name: 'unrelated'},
+        description: 'Name normalization fixture', instructions: 'Follow the steps.', content: 'Some text.',
+      }});
+      if (type === ElementType.AGENT && (stored.includes('é') || stored.includes('𝐂'))) {
+        expect(result).toMatchObject({success: false, issues: [{path: 'name'}]});
+        return;
+      }
+      expect(result).toMatchObject({success: true});
+      manager.clearCache();
+      expect((await manager.findForUpdate(requested))?.element.metadata.name).toBe(stored);
+      expect(await manager.findForUpdate('unrelated')).toBeFalsy();
+    });
+  });
+
+  it.each([
+    ['𝐚'.repeat(51), '\u037e', ';'],
+    ['𝐚'.repeat(50), '\u1fef', '\x60'],
+    ['e\u0301'.repeat(50), '\u0387', '\t'],
+    ['e\u0301'.repeat(50), '\u037e', ';'],
+  ])('distinguishes generated punctuation from removable input after normalization (%#)', async (prefix, generated, literal) => {
+    const create = (separator: string) => handler.handleCreate({operation: 'create_element', params: {
+      element_type: ElementType.SKILL, element_name: prefix + separator + 'x',
+      description: 'Name example', instructions: 'Follow the steps.',
+    }});
+    await expect(create(generated)).resolves.toMatchObject({success: false, code: 'element_request_invalid'});
+    await expect(create(literal)).resolves.toMatchObject({success: true});
+    const manager = lookup.managerFor(ElementType.SKILL);
+    manager.clearCache();
+    const stored = prefix.normalize('NFKC') + 'x';
+    expect((await manager.findForUpdate(stored))?.element.metadata.name).toBe(stored);
+  });
+
+  it.each(['\u0958', '\u0f43', '\u09dc'])('rejects a disallowed mark expanded at the name boundary (%#)', async ending => {
+    const name = 'a'.repeat(99) + ending;
+    const result = await handler.handleCreate({operation: 'create_element', params: {
+      element_type: ElementType.SKILL, element_name: name, description: 'Name example', instructions: 'Follow the steps.',
+    }});
+    expect(result).toMatchObject({success: false, code: 'element_request_invalid'});
+    expect(await lookup.managerFor(ElementType.SKILL).findForUpdate(name)).toBeFalsy();
+  });
+
+  it.each([' ' + 'a'.repeat(98) + '\ufa6c', ' ' + 'a'.repeat(98) + '𠀀', 'a'.repeat(99) + '\ufa6c', 'a\u037e', 'a\u1fef', 'b'.repeat(99) + '𝐂'])('refuses invalid normalized names before claiming an alias (%#)', async name => {
+    const result = await handler.handleCreate({operation: 'create_element', params: {
+      element_type: ElementType.SKILL, element_name: name, description: 'Name fixture', instructions: 'Follow the steps.',
+    }});
+    expect(result).toMatchObject({success: false, code: 'element_request_invalid'});
+    expect(await read(ElementType.SKILL, 'a')).toBeUndefined();
+  });
+
+  it('refuses a backup suffix that erases the entire authored name', async () => {
+    const manager = lookup.managerFor(ElementType.MEMORY);
+    await expect(manager.create({name: '.backup-2025-11-14-22-40-57-303', description: 'An empty repaired name'}))
+      .rejects.toMatchObject({code: 'element_request_invalid', issues: [{path:'name'}]});
+    expect(await manager.findForUpdate('Unnamed Memory')).toBeFalsy();
+  });
+
+  it.each(['authoring', 'replication'] as const)('refuses invalid templates on console %s create and update', async intent => {
+    const userId = '00000000-0000-4000-8000-000000000041';
+    const manager = lookup.managerFor(ElementType.TEMPLATE);
+    const store = new ManagerBackedPortfolioElementStore({
+      managers: {templates: manager} as ManagerBackedPortfolioManagers, getCurrentUserId: () => userId,
+    });
+    const input = {userId, type: 'templates' as const, name: 'template-probe', displayName: null,
+      ...(intent === 'replication' ? {writeIntent: intent} : {}),
+      metadata: {description: 'Template example'}, tags: [], content: 'hello {{broken', now: new Date()};
+    const refusal = {code: 'element_request_invalid', issues: [{path: 'content'}]};
+    await expect(store.create(input)).rejects.toMatchObject(refusal);
+    expect(await read(ElementType.TEMPLATE, input.name)).toBeUndefined();
+    const good = await store.create({...input, content: 'hello there'});
+    const original = await read(ElementType.TEMPLATE, input.name);
+    await expect(store.update({...input, canonicalName: good.canonicalName, expectedVersion: good.version,
+      expectedContentHash: good.contentHash})).rejects.toMatchObject(refusal);
+    expect(await read(ElementType.TEMPLATE, input.name)).toEqual(original);
+  });
 
   function inspectReply(response: Awaited<ReturnType<MCPAQLHandler['handleCreate']>>, type: ElementType,
     operation: string, refuse: boolean, changes: Record<string, unknown>) {
@@ -330,14 +798,15 @@ export function saveLoadCases(setup: (env: IntegrationContainer) => Promise<Read
       const store = new ManagerBackedPortfolioElementStore({
         managers: { agents: manager } as ManagerBackedPortfolioManagers, getCurrentUserId: () => '00000000-0000-4000-8000-000000000041',
       });
-      const prepared = await store.prepareImport({userId: '00000000-0000-4000-8000-000000000041', type: 'agents', name: 'pocket', displayName: null,
+      const preparing = store.prepareImport({userId: '00000000-0000-4000-8000-000000000041', type: 'agents', name: 'pocket', displayName: null,
         metadata: {description: 'A compact agent', instructions: 'Follow these detailed instructions.'},
         tags: [], content, now: new Date()}, null, route === 'portable');
       if (route === 'ordinary') {
-        await expect(prepared.publish()).rejects.toMatchObject({code: 'element_request_invalid'});
+        await expect(preparing).rejects.toMatchObject({code: 'element_request_invalid'});
         expect(await read(ElementType.AGENT, 'pocket')).toBeUndefined();
         return;
       }
+      const prepared = await preparing;
       chosenBytes = prepared.storageBytes;
       if (refuse) await expect(prepared.publish()).rejects.toMatchObject({code: 'element_request_invalid'});
       else await prepared.publish();
@@ -416,6 +885,13 @@ export function saveLoadCases(setup: (env: IntegrationContainer) => Promise<Read
   it.each(['', '\nindented', '\r\n\nsecond', '  body'])('reproduces the loaded template body %j without growth', async body => {
     const manager = lookup.managerFor(ElementType.TEMPLATE);
     const raw = '---\nname: exact\ndescription: Exact template\n---\n' + body;
+    if (!body) {
+      await expect(manager.writeDefinitionContent(raw, {kind: 'create', path: 'exact.md'})).rejects.toMatchObject({
+        code: 'element_request_invalid', issues: [{path: 'content', reason: 'definition_invalid'}],
+      });
+      expect(await read(ElementType.TEMPLATE, 'exact')).toBeUndefined();
+      return;
+    }
     await manager.writeDefinitionContent(raw, {kind: 'create', path: 'exact.md'});
     const {reference} = (await read(ElementType.TEMPLATE, 'exact'))!;
     manager.clearCache();
@@ -424,8 +900,7 @@ export function saveLoadCases(setup: (env: IntegrationContainer) => Promise<Read
     await manager.save(template, reference);
     manager.clearCache();
     const content = (await manager.load(reference)).content;
-    if (body) expect(content).toBe(body);
-    else expect(content.startsWith('\n')).toBe(false);
+    expect(content).toBe(body);
   });
 
   it.each(['preview', 'publication'])('returns one prefixed request failure at append %s', async phase => {

@@ -162,11 +162,13 @@ describe('scalar validator output', () => {
     expect(result.warnings).toEqual([]);
   });
 
-  it('preserves ensemble duplicate diagnostics for valid names', async () => {
+  it('identifies a duplicate member by index without disclosing its name', async () => {
     const result = await new EnsembleElementValidator(...services).validateEdit({}, {
       elements: [{ name: 'member', type: 'skill', role: 'primary' }, { name: 'member', type: 'skill', role: 'primary' }]
     });
-    expect(result.errors).toEqual(["Duplicate element name 'member' at index 1"]);
+    expect(result.errors).toEqual(['elements[1].name: Duplicate element name']);
+    expect(result.issues).toEqual([{path: 'elements[1].name', message: result.errors[0], reason: 'definition_invalid'}]);
+    expect(JSON.stringify(result)).not.toContain('member');
     expect(result.warnings).toEqual([]);
   });
 });

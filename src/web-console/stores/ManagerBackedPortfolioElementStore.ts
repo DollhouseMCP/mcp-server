@@ -1,3 +1,4 @@
+import { authoredMemoryName, type MemoryPreview, type MemoryManager } from '../../elements/memories/MemoryManager.js';
 import { collectGatekeeperAuthoringIssues } from '../../services/validation/GenericElementValidator.js';
 import { normalizeAuthoredAgentGoals } from '../../elements/agents/agentGoalInput.js';
 import { indexMemoryEntries, memoryEntrySavedForm, memorySavedForm, prepareAuthoredMemoryEntry } from '../../elements/memories/memoryEntryAuthoring.js';
@@ -9,7 +10,6 @@ import { TenantMemoryOperationProvider } from '../../storage/TenantMemoryOperati
 import type { CollectionReport, CollectionFailure } from '../../elements/base/CollectionReport.js';
 import { visitSequentially } from '../../utils/visitSequentially.js';
 import type { ContextTracker } from '../../security/encryption/ContextTracker.js';
-import type { MemoryManager } from '../../elements/memories/MemoryManager.js';
 import type { Memory } from '../../elements/memories/Memory.js';
 import { matchesPortfolioName, portfolioFilenameStem } from '../../utils/portfolioName.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -52,8 +52,7 @@ type PortfolioElementManager = Pick<BaseElementManager<IElement>,
   | 'findForUpdate'
   | 'writeOrdinaryDefinitionContent'
   | 'writeDefinitionContent'
-  | 'validatePortableDefinition'
-  | 'estimateOrdinaryDefinitionBytes'
+  | 'prepareDefinitionImport'
   | 'getFileExtension'
   | 'importElement'
   | 'list'
@@ -240,6 +239,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     write: Extract<Parameters<PortfolioElementManager['validateDefinitionRequest']>[1], { kind: 'create' }>,
     raw: string,
   ): Promise<string> {
+    if (input.type === 'memories') authoredMemoryName(input.displayName ?? input.name);
     const request = consoleRequestFields(input, input.type);
     if (!input.content) delete request.content;
     await visitSequentially(consoleShadowedFields(input, input.type).entries(), async ([index, fields]) => {
@@ -307,18 +307,13 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     // Validate as authored content first. Portable writes preserve source data that
     // ordinary manager serialization projects away. Keep storage identity server-owned.
     const raw = portable ? portableImportSource(input, validated, existing) : validated;
-    if (portable) await manager.validatePortableDefinition(raw, write);
-    const storageBytes = portable ? Buffer.byteLength(raw, 'utf8') : await manager.estimateOrdinaryDefinitionBytes(raw, write);
+    const prepared = await manager.prepareDefinitionImport(raw, write, portable);
     return {
-      storageBytes,
+      storageBytes: prepared.storageBytes,
       publish: async () => {
         this.assertAmbientUser(input.userId);
-        if (portable) {
-          const element = await manager.writeDefinitionContent(raw, write);
-          return this.toRecord(input.userId, input.type, element, false, raw);
-        }
-        const { element, publication } = await manager.writeOrdinaryDefinitionContent(raw, write);
-        return this.toRecord(input.userId, input.type, element, false, publication.content);
+        const {element, content} = await prepared.publish();
+        return this.toRecord(input.userId, input.type, element, false, content);
       },
     };
   }
@@ -339,10 +334,13 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     };
     const baseline = await this.toRecord(input.userId, input.type, target.memory, false, target.content);
     this.assertExpectedHash(existing.contentHash, baseline);
-    const candidate = await this.prepareGuardedConsoleReplacement(manager, target, baseline, update);
-    const raw = await this.rawContentFor('memories', candidate);
+    let storageBytes: number | undefined;
+    await this.prepareGuardedConsoleReplacement(manager, target, baseline, update, {
+      attempt: {}, admitted: raw => { storageBytes = Buffer.byteLength(raw, 'utf8'); },
+    });
+    if (storageBytes === undefined) throw new Error('Missing guarded preview');
     return {
-      storageBytes: Buffer.byteLength(raw, 'utf8'),
+      storageBytes,
       publish: async () => {
         const record = await this.update(update);
         return record && this.completeUpdatePublication(record, () => Promise.resolve(record));
@@ -521,6 +519,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     target: NonNullable<Awaited<ReturnType<MemoryManager['findGuardedMemoryForUpdate']>>>,
     baseline: ConsolePortfolioElementDetailRecord,
     input: ConsolePortfolioElementUpdateInput,
+    preview?: MemoryPreview,
   ): Promise<Memory> {
     // Scan submitted text before the structural YAML parser can reject or normalize it.
     if (input.writeIntent !== 'replication' && input.content !== undefined) {
@@ -533,7 +532,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
       tags: input.tags ?? baseline.tags,
     }, 'memories', replacement);
     if (input.writeIntent !== 'replication') replacement = prepareAuthoredConsoleContent('memories', replacement, target.replacementBaseline);
-    const candidate = await manager.prepareGuardedMemoryReplacement(target.memory, replacement);
+    const candidate = await manager.prepareGuardedMemoryReplacement(target.memory, replacement, preview);
     if (input.writeIntent !== 'replication') await this.validateNormalizedConsoleUpdate(manager, target.memory, manager.definitionRequestFields(candidate));
     validateGuardedMemoryTags(candidate.metadata as unknown as Record<string, unknown>);
     return candidate;

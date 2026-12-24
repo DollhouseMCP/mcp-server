@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import type { ContentRejectionReason } from '../../security/contentRejection.js';
 
 export type ElementRequestFailureReason = ContentRejectionReason
   | 'definition_unreadable'
+  | 'definition_invalid'
   | 'name_changes_on_load'
   | 'system_owned_entry_field'
   | 'security_content_rejected';
@@ -10,6 +12,7 @@ export interface ElementRequestIssue {
   path: string;
   message: string;
   reason?: ElementRequestFailureReason;
+  validationCode?: string;
   loadedName?: string;
 }
 
@@ -38,6 +41,26 @@ export function refusedElementContent(issue: ElementRequestIssue): ElementReques
   return new ElementRequestValidationError([issue.message], [{...issue, reason: issue.reason ?? 'security_content_rejected'}]);
 }
 
-export function isUnreadableDefinition(error: unknown): error is ElementRequestValidationError {
-  return error instanceof ElementRequestValidationError && error.issues[0]?.reason === 'definition_unreadable';
+export function isDefinitionRefusal(error: unknown): error is ElementRequestValidationError {
+  return error instanceof ElementRequestValidationError && error.issues.some(issue => issue.reason === 'definition_unreadable' || issue.reason === 'definition_invalid');
+}
+
+const faults = new WeakMap<ElementRequestValidationError, string>();
+export const validationUnavailable = 'Validation could not be completed. Nothing was written for this definition. Try again or contact support.';
+
+export function validationFault(path: string, reason: ElementRequestFailureReason): ElementRequestValidationError {
+  const failure = refusedElementContent({path, reason, message: validationUnavailable});
+  faults.set(failure, randomUUID());
+  return failure;
+}
+
+export function validationReference(error: ElementRequestValidationError): string | undefined {
+  return faults.get(error);
+}
+
+export function withIssuePaths(error: ElementRequestValidationError, issues: readonly ElementRequestIssue[]): ElementRequestValidationError {
+  const copy = new ElementRequestValidationError(error.errors, issues);
+  const reference = validationReference(error);
+  if (reference) faults.set(copy, reference);
+  return copy;
 }

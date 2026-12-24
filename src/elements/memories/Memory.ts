@@ -1,3 +1,7 @@
+import type { DefinitionError } from '../../services/validation/definitionMessages.js';
+import type { SaveAttemptWitness } from '../../storage/IStorageLayer.js';
+import { checkMemory, refuseIssues } from '../base/definitionAdmission.js';
+import { memoryErrors } from '../base/definitionFields.js';
 import { initialMemoryEntryTrust } from './memoryEntryAuthoring.js';
 /**
  * Memory Element - Persistent context storage for continuity and learning
@@ -15,7 +19,7 @@ import { initialMemoryEntryTrust } from './memoryEntryAuthoring.js';
  */
 
 import { BaseElement, normalizeVersion } from '../BaseElement.js';
-import { IElement, ElementValidationResult, ValidationError } from '../../types/elements/index.js';
+import { IElement, ElementValidationResult } from '../../types/elements/index.js';
 import { ElementType } from '../../portfolio/types.js';
 import { IElementMetadata } from '../../types/elements/IElement.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
@@ -35,7 +39,7 @@ import DOMPurify from 'dompurify';
 import { JSDOM } from 'jsdom';
 import { LRUCache } from '../../cache/LRUCache.js';
 import { ContentValidator } from '../../security/contentValidator.js';
-import { markContentRejection } from '../../security/contentRejection.js';
+import { contentRejectionIssue, markContentRejection } from '../../security/contentRejection.js';
 
 /**
  * Maximum length for individual trigger words used in Enhanced Index
@@ -589,6 +593,8 @@ export class Memory extends BaseElement implements IElement {
     candidate.id = this.id;
     candidate.version = this.version;
     candidate.metadata = { ...this.metadata };
+    candidate.references = structuredClone(this.references);
+    candidate.ratings = structuredClone(this.ratings);
     candidate.extensions = { ...this.extensions };
     this.copyDefinitionExtensionsTo(candidate);
     candidate.instructions = this.instructions;
@@ -614,16 +620,17 @@ export class Memory extends BaseElement implements IElement {
   }
 
   /** Complete validated replacement on a quiet preview; constructor-derived config stays coherent. */
-  public applyPersistenceReplacement(metadata: MemoryMetadata, entries: unknown[], extensions: unknown, instructions: unknown): void {
+  public applyPersistenceReplacement(metadata: MemoryMetadata, entries: unknown[], extensions: unknown, instructions: unknown, attempt: SaveAttemptWitness = {}): void {
+    const refuse = (path: string, message: string) => refuseIssues(attempt, [{path, message, reason: 'definition_invalid'}]);
     if (!this.appendCandidate) throw new Error('Replacement requires a persistence preview');
     if (Object.hasOwn(metadata, 'version') && (typeof metadata.version !== 'string' || metadata.version.length === 0)) {
-      throw new Error('Version must be a non-empty string');
+      refuse('version', 'Version must be a non-empty string');
     }
     const configured = new Memory(structuredClone(metadata), this.metadataServiceRef,
       this._memoryManagerRef, this._retentionPolicyRef, true);
-    if (!Number.isFinite(configured.maxEntries)) throw new Error('Invalid memory: Max entries must be finite');
+    if (!Number.isFinite(configured.maxEntries)) refuse('metadata.maxEntries', 'Invalid memory: Max entries must be finite');
     // Finiteness only: retain legacy numeric-string representation and expiry behavior.
-    if (!Number.isFinite(Number(configured.retentionDays))) throw new Error('Invalid memory: Retention days must be finite');
+    if (!Number.isFinite(Number(configured.retentionDays))) refuse('metadata.retentionDays', 'Invalid memory: Retention days must be finite');
     // Persist the same canonical configuration the constructor uses at runtime,
     // while retaining raw aliases, unrelated metadata and absent fields.
     const canonical = configured.metadata as MemoryMetadata;
@@ -632,12 +639,17 @@ export class Memory extends BaseElement implements IElement {
       privacyLevel: canonical.privacyLevel, storageBackend: canonical.storageBackend, searchable: canonical.searchable};
     // Runtime uses the constructor discriminator; the loader strips this disk-only marker.
     delete (replacementMetadata as MemoryMetadata & {format_version?: unknown}).format_version;
-    configured.deserialize(JSON.stringify({id: this.id, type: this.type, version: configured.version,
-      metadata: replacementMetadata, entries, extensions: extensions ?? {}}), {suppressLoadPolicy: true});
-    if (configured.entriesSize !== entries.length) throw new Error('Replacement contains invalid or duplicate entries');
-    if (instructions !== undefined && typeof instructions !== 'string') throw new Error('Invalid memory instructions');
-    const validation = configured.validate();
-    if (!validation.valid) throw new Error(`Invalid memory: ${validation.errors?.map(error => error.message).join(', ')}`);
+    try {
+      configured.deserialize(JSON.stringify({id: this.id, type: this.type, version: configured.version,
+        metadata: replacementMetadata, entries, extensions: extensions ?? {}}), {suppressLoadPolicy: true});
+    } catch (cause) {
+      const issue = contentRejectionIssue(cause);
+      if (!issue) throw cause;
+      refuseIssues(attempt, [{path: issue.path, reason: 'definition_unreadable', message: 'The saved definition could not be loaded.'}]);
+    }
+    if (configured.entriesSize !== entries.length) refuse('entries', 'Replacement contains invalid or duplicate entries');
+    if (instructions !== undefined && typeof instructions !== 'string') refuse('instructions', 'Invalid memory instructions');
+    checkMemory(configured, attempt);
     this.version = configured.version;
     this.metadata = structuredClone(configured.metadata);
     this.extensions = structuredClone(configured.extensions);
@@ -657,6 +669,8 @@ export class Memory extends BaseElement implements IElement {
     copy.id = this.id;
     copy.version = this.version;
     copy.metadata = structuredClone(this.metadata);
+    copy.references = structuredClone(this.references);
+    copy.ratings = structuredClone(this.ratings);
     copy.extensions = structuredClone(this.extensions);
     this.copyDefinitionExtensionsTo(copy);
     copy.instructions = this.instructions;
@@ -1246,6 +1260,10 @@ export class Memory extends BaseElement implements IElement {
     };
   }
   
+  public override definitionErrors() {
+    return [...super.definitionErrors(), ...memoryErrors(this.getRetentionDays(), this.maxEntries, MEMORY_CONSTANTS)];
+  }
+
   /**
    * Validate the memory element
    */
@@ -1257,32 +1275,16 @@ export class Memory extends BaseElement implements IElement {
       result.errors = [];
     }
     
-    // Additional memory-specific validation
-    const retentionDays = this.getRetentionDays();
-    if (retentionDays < MEMORY_CONSTANTS.MIN_RETENTION_DAYS || retentionDays > MEMORY_CONSTANTS.MAX_RETENTION_DAYS) {
-      result.errors.push({
-        field: 'retentionDays',
-        message: `Retention days must be between ${MEMORY_CONSTANTS.MIN_RETENTION_DAYS} and ${MEMORY_CONSTANTS.MAX_RETENTION_DAYS}`,
-        severity: 'error'
-      } as ValidationError);
-    }
-    
-    if (this.maxEntries < 1 || this.maxEntries > MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT) {
-      result.errors.push({
-        field: 'maxEntries',
-        message: `Max entries must be between 1 and ${MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT}`,
-        severity: 'error'
-      } as ValidationError);
-    }
-    
+    result.errors.push(...memoryErrors(this.getRetentionDays(), this.maxEntries, MEMORY_CONSTANTS));
     // Check memory size
-    const stats = this.getStats();
+    const stats = {totalSize: Array.from(this.entries.values()).reduce((size, entry) => size + entry.content.length, 0)};
     if (stats.totalSize > MEMORY_CONSTANTS.MAX_MEMORY_SIZE) {
-      result.errors.push({
-        field: 'memory',
+      const sizeError: DefinitionError = {
+        field: 'memory', code: 'MEMORY_TOO_LARGE',
         message: `Total memory size (${stats.totalSize}) exceeds limit (${MEMORY_CONSTANTS.MAX_MEMORY_SIZE})`,
         severity: 'error'
-      } as ValidationError);
+      };
+      result.errors.push(sizeError);
     }
     
     // Update validity based on our checks
@@ -1332,7 +1334,7 @@ export class Memory extends BaseElement implements IElement {
    * FIX #1315: Reads trust level from metadata instead of re-validating
    * Returns true if entry was loaded, false if quarantined
    */
-  private processDeserializedEntry(entry: unknown): boolean {
+  private processDeserializedEntry(entry: unknown, index: number): boolean {
     if (!this.isValidEntry(entry)) {
       return false;
     }
@@ -1370,12 +1372,19 @@ export class Memory extends BaseElement implements IElement {
       : MEMORY_CONSTANTS.MAX_ENTRY_SIZE;
     entry.content = this.sanitizeWithCache(entry.content, loadedLimit);
     entry.tags = this.sanitizeTags(entry.tags || []);
-    entry.timestamp = new Date(entry.timestamp);
+    const readDate = (value: Date, field: string): Date => {
+      try {
+        return new Date(value);
+      } catch (cause) {
+        throw markContentRejection(new Error('Invalid entry date', {cause}), 'entries[' + index + '].' + field, {sourceReason: 'entry_date'});
+      }
+    };
+    entry.timestamp = readDate(entry.timestamp, 'timestamp');
     entry.trustLevel = trustLevel;  // Use trust level from file
     entry.source = entry.source || 'loaded';
 
     if (entry.expiresAt) {
-      entry.expiresAt = new Date(entry.expiresAt);
+      entry.expiresAt = readDate(entry.expiresAt, 'expiresAt');
     }
 
     this.entries.set(entry.id, entry);
@@ -1422,8 +1431,8 @@ export class Memory extends BaseElement implements IElement {
         // Serialized entries are newest-first, including insertion ties. Load
         // them oldest-first so Map order remains the eviction tie-breaker and
         // a subsequent save keeps the same persisted order.
-        for (const entry of [...parsed.entries].reverse()) {
-          const loaded = this.processDeserializedEntry(entry);
+        for (const [index, entry] of [...parsed.entries.entries()].reverse()) {
+          const loaded = this.processDeserializedEntry(entry, index);
           if (!loaded) {
             quarantinedCount++;
           }

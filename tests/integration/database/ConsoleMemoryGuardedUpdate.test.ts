@@ -265,7 +265,7 @@ requiredDescribe('actual guarded console memory UPDATE with owned PostgreSQL', (
       const observed = (await store.findByName(f.userId, 'memories', 'rd'))!;
       const before = await f.snapshot();
       const write = jest.spyOn(layer, 'writeHeadIfCurrent');
-      const check = rejectGuardedDefinition(manager, phase);
+      const check = rejectGuardedDefinition(manager, phase, route === 'import' ? 'definition_invalid' : 'definition_unreadable');
       const publish = async () => {
         if (route === 'update') return store.update({...input(context, observed.contentHash), canonicalName: 'rd', displayName: storedName});
         const prepared = await store.prepareImport({userId: f.userId, type: 'memories', name: 'RD', displayName: storedName,

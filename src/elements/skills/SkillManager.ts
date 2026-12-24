@@ -103,6 +103,7 @@ export class SkillManager extends BaseElementManager<Skill> {
     // Get sanitized values for file operations (validator already validated, we just need sanitized values)
     const nameInput = data.name || 'new-skill';
     const nameResult = this.validationService.validateAndSanitizeInput(nameInput, {
+      fieldType: 'name',
       maxLength: SECURITY_LIMITS.MAX_NAME_LENGTH,
       allowSpaces: true
     });

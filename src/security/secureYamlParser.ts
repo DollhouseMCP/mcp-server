@@ -238,7 +238,7 @@ export class SecureYamlParser {
       source: 'SecureYamlParser',
       details: 'Malicious YAML pattern detected during parsing'
     });
-    throw markContentRejection(new SecurityError('Malicious YAML content detected', 'critical'));
+    throw markContentRejection(new SecurityError('Malicious YAML content detected', 'critical'), 'metadata', {sourceReason: 'malicious_yaml'});
   }
 
   private static loadFrontmatterYaml(yamlContent: string): unknown {
@@ -300,7 +300,7 @@ export class SecureYamlParser {
   private static assertFieldValue(key: string, value: unknown): void {
     const fieldValidator = Object.hasOwn(this.FIELD_VALIDATORS, key) ? this.FIELD_VALIDATORS[key] : undefined;
     if (typeof fieldValidator === 'function' && !fieldValidator(value)) {
-      throw markContentRejection(new SecurityError(`Invalid value for field '${key}'`, 'medium'), key);
+      throw markContentRejection(new SecurityError(`Invalid value for field '${key}'`, 'medium'), key, {sourceReason: 'invalid_yaml_field'});
     }
   }
 
@@ -510,7 +510,7 @@ export class SecureYamlParser {
         source: 'SecureYamlParser.parseRawYaml',
         details: 'Malicious YAML pattern detected in raw YAML content'
       });
-      throw markContentRejection(new SecurityError('Malicious YAML content detected', 'critical'));
+      throw markContentRejection(new SecurityError('Malicious YAML content detected', 'critical'), 'metadata', {sourceReason: 'malicious_yaml'});
     }
 
     const numericPolicy = typeof maxSizeOrOptions === 'number' ? undefined : maxSizeOrOptions.numericPolicy;

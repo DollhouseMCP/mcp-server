@@ -758,11 +758,14 @@ describe.each(['file', 'database'])('%s edit request boundary', backend => {
       input: {description: null, triggers: null, gatekeeper: null}})).content[0].text).toContain('✅');
     expect((await manager.findForUpdate(numericName))!.element.metadata).toMatchObject({description: '', triggers: []});
   });
-  it('accepts an empty instructions field with a body through MCP create', async () => {
+  it('distinguishes omitted and empty skill instructions through MCP create', async () => {
     context.skillManager = lookup.managerFor(ElementType.SKILL) as ElementCrudContext['skillManager'];
-    const created = await createElement(context, {name: 'body-only-skill', type: ElementType.SKILL,
+    const created = createElement(context, {name: 'body-only-skill', type: ElementType.SKILL,
       description: 'Body-only skill', instructions: '', content: 'Reference without directives'});
-    expect(created.content[0].text).toContain('✅');
+    await expect(created).rejects.toMatchObject({code: 'element_request_invalid', issues: [{path:'instructions'}]});
+    const omitted = await createElement(context, {name: 'body-only-skill', type: ElementType.SKILL,
+      description: 'Body-only skill', content: 'Follow these steps carefully.'});
+    expect(omitted.content[0].text).toContain('✅');
   });
   it('console memory still refuses code evaluation without a write', async () => {
     const store = consoleStore();

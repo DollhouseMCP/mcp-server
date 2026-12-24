@@ -1,3 +1,6 @@
+import type { DefinitionCode, DefinitionError } from '../../services/validation/definitionMessages.js';
+import { markRefusedField } from '../base/refusedField.js';
+import { templateErrors } from '../base/definitionFields.js';
 /**
  * Template element class implementing IElement interface.
  * Represents reusable content structures with variable substitution and dynamic content.
@@ -21,7 +24,7 @@ import { ErrorHandler, ErrorCategory } from '../../utils/ErrorHandler.js';
 import { ValidationErrorCodes } from '../../utils/errorCodes.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
 import { sanitizeProseContent } from '../../security/proseContent.js';
-import { inspectTemplate } from './templateLints.js';
+import { inspectTemplate, splitTemplateSections } from './templateLints.js';
 import { safeSetProperty } from '../../utils/securityUtils.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
@@ -231,7 +234,7 @@ export class Template extends BaseElement implements IElement {
   private readonly MAX_INCLUDE_DEPTH = 5;          // Prevent infinite include loops
   private readonly MAX_STRING_LENGTH = 10000;      // Max length for string variables
 
-  constructor(metadata: Partial<TemplateMetadata>, givenContent: string | undefined, metadataService: MetadataService) {
+  constructor(metadata: Partial<TemplateMetadata>, givenContent: string | undefined, metadataService: MetadataService, private readonly quietValidation = false) {
     const content = givenContent ?? '';
     // SECURITY FIX #3 & #6: Validate and sanitize ALL metadata fields
     // Unicode normalization prevents homograph attacks
@@ -254,7 +257,7 @@ export class Template extends BaseElement implements IElement {
         source: 'Template.constructor',
         details: `Template size ${content.length} exceeds maximum ${this.MAX_TEMPLATE_SIZE}`
       });
-      throw ErrorHandler.createError(`Template content exceeds maximum size of ${this.MAX_TEMPLATE_SIZE} bytes`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.TEMPLATE_TOO_LARGE);
+      throw markRefusedField(ErrorHandler.createError(`Template content exceeds maximum size of ${this.MAX_TEMPLATE_SIZE} bytes`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.TEMPLATE_TOO_LARGE), 'content');
     }
     
     // SECURITY FIX #3: Sanitize template content
@@ -281,7 +284,7 @@ export class Template extends BaseElement implements IElement {
     // SECURITY FIX #3 & #4: Validate variables
     if (this.metadata.variables) {
       if (this.metadata.variables.length > Template.MAX_VARIABLE_COUNT) {
-        throw ErrorHandler.createError(`Variable count ${this.metadata.variables.length} exceeds maximum ${Template.MAX_VARIABLE_COUNT}`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.TOO_MANY_VARIABLES);
+        throw markRefusedField(ErrorHandler.createError(`Variable count ${this.metadata.variables.length} exceeds maximum ${Template.MAX_VARIABLE_COUNT}`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.TOO_MANY_VARIABLES), 'metadata.variables');
       }
       
       this.metadata.variables = this.metadata.variables.map(variable => ({
@@ -317,7 +320,7 @@ export class Template extends BaseElement implements IElement {
             source: 'Template.constructor',
             details: `Invalid include path: ${sanitizedPath}`
           });
-          throw ErrorHandler.createError(`Invalid include path: ${sanitizedPath}`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_INCLUDE_PATH);
+          throw markRefusedField(ErrorHandler.createError(`Invalid include path: ${sanitizedPath}`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_INCLUDE_PATH), 'metadata.includes');
         }
         return normalizedPath;
       });
@@ -373,25 +376,9 @@ export class Template extends BaseElement implements IElement {
    *
    * @see Issue #705 — structured section support for page templates
    */
-  static parseSections(content: string): TemplateSections {
-    // Matches bare section tags: <template>, <style>, <script> (no attributes).
-    // Tags with attributes (e.g. <template id="x">) are treated as plain HTML,
-    // not section markers — this is intentional for forward compatibility.
-    const pattern = /<(template|style|script)>([\s\S]*?)<\/\1>/gi;
-    const sections: Record<string, string> = {};
-    let found = false;
-    let match;
-
-    while ((match = pattern.exec(content)) !== null) {
-      found = true;
-      sections[match[1].toLowerCase()] = match[2];
-    }
-
-    // Issue #705 forward-compat: warn when a bare <template> tag appears inside
-    // the <template> section — nested section markers aren't supported yet and
-    // the lazy regex would silently produce incorrect results.
-    const templateSection = sections['template'] ?? '';
-    if (found && templateSection && /<template>/i.test(templateSection)) {
+  static parseSections(content: string, quiet = false): TemplateSections {
+    const sections = splitTemplateSections(content);
+    if (!quiet && /<template>/i.test(sections.templateSection)) {
       logger.warn(
         'Template section contains a nested bare <template> tag. ' +
         'Nested section markers are not supported — only the outermost ' +
@@ -400,12 +387,7 @@ export class Template extends BaseElement implements IElement {
       );
     }
 
-    return {
-      isSectionMode: found,
-      templateSection,
-      styleSection: sections['style'] ?? '',
-      scriptSection: sections['script'] ?? '',
-    };
+    return sections;
   }
 
   /**
@@ -414,7 +396,7 @@ export class Template extends BaseElement implements IElement {
    * Used by TemplateRenderer to serve section-specific render results.
    */
   getSections(): TemplateSections {
-    this.parsedSections ??= Template.parseSections(this.content);
+    this.parsedSections ??= Template.parseSections(this.content, this.quietValidation);
     return this.parsedSections;
   }
 
@@ -929,6 +911,10 @@ export class Template extends BaseElement implements IElement {
     return content;
   }
 
+  public override definitionErrors() {
+    return [...super.definitionErrors(), ...templateErrors(this.content, this.metadata)];
+  }
+
   /**
    * Template-specific validation
    */
@@ -940,15 +926,6 @@ export class Template extends BaseElement implements IElement {
     const errors = result.errors ??= [];
     const warnings = result.warnings ??= [];
 
-    // Content validation
-    if (!this.content || this.content.trim().length === 0) {
-      errors.push({
-        field: 'content',
-        message: 'Template content cannot be empty',
-        code: 'EMPTY_CONTENT'
-      });
-    }
-
     // Use the renderer's tokens and section boundaries. Style and script sections are raw passthrough.
     const checks = inspectTemplate(this.compile(), this.metadata);
     if (checks.unmatched) {
@@ -956,7 +933,7 @@ export class Template extends BaseElement implements IElement {
         field: 'content',
         message: 'Template has unmatched variable tokens',
         code: 'UNMATCHED_TOKENS'
-      });
+      } satisfies DefinitionError);
     }
 
     // Validate output format
@@ -969,36 +946,7 @@ export class Template extends BaseElement implements IElement {
       });
     }
 
-    // Validate variables
-    if (this.metadata.variables) {
-      const variableNames = new Set<string>();
-
-      this.metadata.variables.forEach((variable, index) => {
-        // Check for duplicate names
-        if (variableNames.has(variable.name)) {
-          errors.push({
-            field: `variables[${index}].name`,
-            message: `Duplicate variable name '${variable.name}'`,
-            code: 'DUPLICATE_VARIABLE'
-          });
-        }
-        variableNames.add(variable.name);
-
-        // Validate regex patterns
-        if (variable.validation) {
-          try {
-            new RegExp(variable.validation);
-          } catch (e) {
-            errors.push({
-              field: `variables[${index}].validation`,
-              message: `Invalid regex pattern: ${e}`,
-              code: 'INVALID_REGEX'
-            });
-          }
-        }
-      });
-    }
-
+    errors.push(...templateErrors(this.content, this.metadata));
     // Keep legacy templates editable. Explicit reviews enforce parity even in standard mode.
     if (review) {
       this.reviewPlaceholders(checks, errors, warnings);
@@ -1017,7 +965,7 @@ export class Template extends BaseElement implements IElement {
 
     if (!checks.hasExample) {
       const message = 'Provide at least one worked example with sample variables or output.';
-      if (review?.strict) errors.push({ field: 'examples', message, code: 'MISSING_EXAMPLE' });
+      if (review?.strict) errors.push({ field: 'examples', message, code: 'MISSING_EXAMPLE' } satisfies DefinitionError);
       else warnings.push({ field: 'examples', message, severity: 'medium' });
     }
 
@@ -1028,7 +976,7 @@ export class Template extends BaseElement implements IElement {
   }
 
   private validatePlaceholders(
-    checks: ReturnType<typeof inspectTemplate>, report: (field: string, message: string, code: string) => void
+    checks: ReturnType<typeof inspectTemplate>, report: (field: string, message: string, code: DefinitionCode) => void
   ): void {
     if (checks.unsupported) {
       report('content', 'Unsupported template expression. Use {{name}} or {{object.field}}. Handlebars blocks and helpers are not rendered.',
@@ -1044,7 +992,7 @@ export class Template extends BaseElement implements IElement {
   ): void {
     this.validatePlaceholders(checks, (field, message, code) => errors.push({ field, message, code }));
     for (const name of checks.unused) {
-      errors.push({ field: 'variables', message: `Required variable '${name}' is never referenced`, code: 'UNUSED_REQUIRED' });
+      errors.push({ field: 'variables', message: `Required variable '${name}' is never referenced`, code: 'UNUSED_REQUIRED' } satisfies DefinitionError);
     }
     for (const name of checks.fragile) {
       warnings.push({ field: 'variables', severity: 'medium',

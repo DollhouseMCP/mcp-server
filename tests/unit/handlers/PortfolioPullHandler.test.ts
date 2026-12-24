@@ -1,8 +1,10 @@
+import { visitSequentially } from '../../../src/utils/visitSequentially.js';
+import { refusedElementContent } from '../../../src/services/validation/ElementRequestValidationError.js';
 import { DefinitionCommittedReadbackError } from '../../../src/elements/base/DefinitionCommittedReadbackError.js';
 import { pullFailureDetail } from '../../../src/handlers/PortfolioPullError.js';
 import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
 import { SECURITY_LIMITS } from '../../../src/security/constants.js';
-import { ElementIndeterminateError } from '../../../src/elements/base/ElementReadError.js';
+import { ElementIndeterminateError, ElementMissingError } from '../../../src/elements/base/ElementReadError.js';
 import { DefinitionIdentityChangeError } from '../../../src/elements/base/DefinitionIdentityChangeError.js';
 import { PortfolioPullHandler, PullOptions, PortfolioPullHandlerDependencies } from '../../../src/handlers/PortfolioPullHandler.js';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
@@ -82,6 +84,71 @@ describe('PortfolioPullHandler', () => {
     jest.clearAllMocks();
   });
 
+  it.each(['bound', 'unbound'])('keeps private identities out of all %s pull details', async mode => {
+    const name = '../private\u202e';
+    const action = {name, type: ElementType.SKILL, path: 'remote.md', action: 'add'};
+    const errors = [new DefinitionIdentityChangeError(name, '[private](url)'),
+      Object.assign(new Error('private'), {code: 'EEXIST', occupantName: '../private'}),
+      new ElementIndeterminateError(name, {failures: [{reference: name, reason: 'private'}]}),
+      refusedElementContent({path: 'content', reason: 'definition_invalid', message: 'private'})];
+    const actions = {toAdd: [action], toUpdate: [], toDelete: [],
+      toSkip: [{...action, reason: 'local definition unreadable: ' + name}],
+      localFailures: [{type: action.type, reference: name, reason: name}]};
+    const messages: string[] = [];
+    const pull = handler as any;
+    pull.appendInventoryNotices(actions, 'additive', messages);
+    messages.push(pull.formatDryRunResults(actions, messages, '').content[0].text);
+    const save = jest.spyOn(pull, 'downloadAndSaveElement');
+    await visitSequentially(errors.values(), async error => {
+      save.mockRejectedValueOnce(error);
+      if (mode === 'bound') {
+        const failure = await pull.executeBoundSyncActions(actions, 'owner', 'repo', messages, 'token').catch((e: Error) => e);
+        expect(failure.message).toContain('its outcome is not confirmed');
+        messages.push(failure.message);
+      } else await pull.processDownloadActions([action], 'add', 'owner', 'repo', messages, 'token');
+    });
+    const output = messages.join(' ');
+    expect(output).toContain('EIDENTITYCHANGE');
+    expect(output).toContain('EEXIST');
+    expect(output).not.toMatch(/private|\u202e|\\u202e|was not saved/u);
+  });
+
+  it.each(['bound', 'unbound'].flatMap(mode => [
+    {mode, reason: 'definition_invalid' as const, expected: 'Enum parameter must have options defined'},
+    {mode, reason: 'security_content_rejected' as const, expected: 'The definition did not pass validation.'},
+  ]))('$mode shows only the matching remedy for $reason', async ({mode, reason, expected}) => {
+    const first = {type: ElementType.SKILL, name: 'First', path: 'first.md', action: 'add'};
+    const unsafe = {...first, name: '../private\u202E'};
+    const actions = [first, unsafe, first];
+    const refusal = refusedElementContent({path: 'metadata.parameters[0].options', reason, validationCode: 'MISSING_ENUM_OPTIONS', message: 'sensitive detail'});
+    const manager = mockDeps.managerLookup.managerFor();
+    mockDeps.managerLookup.managerFor.mockReturnValue(manager);
+    const save = manager.writeDefinitionContent.mockResolvedValueOnce(undefined)
+      .mockImplementationOnce((_content: string, _write: unknown, attempt: {refusedBeforeWrite?: true}) => {
+        attempt.refusedBeforeWrite = true;
+        throw refusal;
+      }).mockResolvedValueOnce(undefined);
+    const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+    const messages: string[] = [];
+    if (mode === 'bound') {
+      const failure = await (handler as any).executeBoundSyncActions({toAdd: actions, toUpdate: [], toDelete: [], toSkip: []},
+        'owner', 'repo', messages).catch((error: Error) => error);
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(failure.message).toContain('Earlier changes remain committed.');
+      expect(failure.message).not.toContain('may also have changed storage');
+      messages.push(failure.message);
+    } else {
+      await expect((handler as any).processDownloadActions(actions, 'add', 'owner', 'repo', messages, 'test-token')).resolves.toBe(2);
+    }
+    expect(save.mock.calls[1][2]).not.toBe(save.mock.calls[0][2]);
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({type: 'PORTFOLIO_FETCH_SUCCESS',
+      details: expect.stringContaining('../private\\u202e')}));
+    audit.mockRestore();
+    const output = messages.join(' ');
+    expect(output).toContain(`skills/unnamed element: metadata.parameters[0].options — ${expected} This definition was not saved.`);
+    expect(output).not.toMatch(/private|sensitive|\u202E/u);
+  });
+
   it.each(['bound', 'unbound'])('%s counts a write committed before readback failure', async mode => {
     const action = { type: ElementType.PERSONA, name: 'Example', path: 'example.md', action: 'add' };
     const save = jest.spyOn(handler as any, 'downloadAndSaveElement').mockRejectedValue(
@@ -158,10 +225,19 @@ describe('PortfolioPullHandler', () => {
     } finally { audit.mockRestore(); }
   });
 
+  it.each([
+    new ElementMissingError('secret', undefined),
+    {code: 'ENOENT', path: 'secret'},
+  ])('reports a missing definition without disclosing its reference (case %#)', error => {
+    const detail = pullFailureDetail(error);
+    expect(detail).toBe(': ENOENT (requested file or element was not found)');
+    expect(detail).not.toContain('secret');
+  });
+
   it('includes an indeterminate refusal reason in progress', () => {
     expect(pullFailureDetail(new ElementIndeterminateError('Identity unclear', {
       failures: [{reference: 'foo.md', reason: 'Unreadable'}],
-    }))).toContain('foo.md');
+    }))).toContain('Local definition unavailable');
   });
 
   it('reports an incomplete rebuild after committed writes', async () => {
@@ -173,7 +249,7 @@ describe('PortfolioPullHandler', () => {
     const result = await (handler as any).executeSyncActions({toAdd: [{type: ElementType.PERSONA, name: 'New'}],
       toUpdate: [], toDelete: [], toSkip: []}, 'user', 'repo', messages, 'test-token');
     expect(result.added).toBe(1);
-    expect(messages.join(' ')).toContain('broken.md');
+    expect(messages.join(' ')).toContain('Local definition unavailable');
     expect(result.incomplete).toBe(true);
   });
 
@@ -308,6 +384,29 @@ describe('PortfolioPullHandler', () => {
         });
       });
 
+      it.each([true, false])('reports only recognized skip reasons with dryRun=%s', async dryRun => {
+        const action = {type: ElementType.SKILL, path: 'skills/one.md', action: 'skip' as const};
+        mockDeps.syncComparer.compareElements.mockReturnValue({toAdd: [], toUpdate: [], toDelete: [], toSkip: [
+          {...action, name: 'Current', reason: 'up to date'},
+          {...action, name: 'AnotherCurrent', reason: 'up to date'},
+          {...action, name: 'Legacy', reason: 'up-to-date'},
+          {...action, name: 'Broken', reason: 'local definition unreadable: secret', unreadableReferences: ['one.md']},
+          {...action, name: 'Unknown', reason: 'secret'},
+        ]});
+        const output = (await handler.executePull({...defaultOptions, dryRun}, '', 'test-token')).content[0].text;
+        if (dryRun) {
+          expect(output).toContain('skills/Current (up to date)');
+          expect(output).toContain('skills/AnotherCurrent (up to date)');
+          expect(output).toContain('skills/Legacy (up-to-date)');
+        } else {
+          expect(output).toContain('Skipped: 5');
+          expect(output).not.toMatch(/Current|Legacy|up[ -]to[ -]date/u);
+        }
+        expect(output).toContain(dryRun ? 'Broken (local definition unreadable: skills/one.md)' : 'Broken: local definition unreadable: skills/one.md');
+        expect(output).toContain(dryRun ? 'Unknown (skipped)' : 'Unknown: skipped');
+        expect(output).not.toContain('secret');
+      });
+
       it('should return dry-run results without executing actions', async () => {
         const syncActions = {
           toAdd: [
@@ -366,6 +465,14 @@ describe('PortfolioPullHandler', () => {
           username: 'test-user',
           repository: 'dollhouse-portfolio',
         });
+      });
+
+      it('distinguishes redacted deletion targets by position', async () => {
+        mockDeps.syncComparer.compareElements.mockReturnValue({toAdd: [], toUpdate: [], toSkip: [],
+          toDelete: ['../secret', '[private](url)'].map(name => ({name, type: ElementType.SKILL, path: name, action: 'delete'}))});
+        const output = (await handler.executePull({...defaultOptions, mode: 'mirror'}, '', 'test-token')).content[0].text;
+        expect(output).toContain('1. unnamed element\n  2. unnamed element');
+        expect(output).not.toMatch(/secret|private/u);
       });
 
       it('should require confirmation for deletions in mirror mode', async () => {
@@ -602,11 +709,11 @@ describe('PortfolioPullHandler', () => {
       });
     });
   });
-  it('caps an over-long EEXIST occupant name without weakening the safety filters', () => {
+  it('redacts long and unsafe EEXIST occupant names', () => {
     const occupantName = 'a'.repeat(SECURITY_LIMITS.MAX_NAME_LENGTH + 200);
     const detail = pullFailureDetail({code: 'EEXIST', occupantName});
-    expect(detail).toBe(`: EEXIST (element '${occupantName.slice(0, SECURITY_LIMITS.MAX_NAME_LENGTH)}' already exists)`);
-    expect(pullFailureDetail({code: 'EEXIST', occupantName: `${occupantName}\nunsafe`})).toBe(': EEXIST');
+    expect(detail).toBe(`: EEXIST (element 'unnamed element' already exists)`);
+    expect(pullFailureDetail({code: 'EEXIST', occupantName: `${occupantName}\nunsafe`})).toBe(detail);
   });
 
 });

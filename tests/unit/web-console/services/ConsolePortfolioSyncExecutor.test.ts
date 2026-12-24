@@ -1,3 +1,5 @@
+import { refusalDisplays } from '../../../helpers/definitionRefusals.js';
+import { refusedElementContent } from '../../../../src/services/validation/ElementRequestValidationError.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -181,6 +183,41 @@ describe('ConsolePortfolioSyncExecutor', () => {
     });
     const body = JSON.parse(bodyString(put?.[1]?.body)) as { content: string };
     expect(Buffer.from(body.content, 'base64').toString('utf8')).toContain('You are helpful.');
+  });
+
+  const namedRefusals = ['bad\u202ename', '../private', 'safe-name'].flatMap(name =>
+    (['definition_invalid', 'security_content_rejected'] as const).map(reason => ({
+      name, reason, path: 'instructions', field: 'metadata.instructions', validationCode: 'EMPTY_PERSONA_INSTRUCTIONS',
+      message: 'Persona instructions cannot be empty',
+      expected: reason === 'definition_invalid' ? 'Persona instructions cannot be empty' : 'The definition did not pass validation.',
+    })));
+  const codedRefusals = refusalDisplays.map(({message, ...rule}) => ({
+    ...rule, name: 'safe-name', reason: 'definition_invalid' as const, message: 'private diagnostic', expected: message,
+  }));
+  it.each([...namedRefusals, ...codedRefusals])('keeps only a safe name and matching remedy for $reason ($validationCode, %#)', async row => {
+    const {name, reason, path: issuePath, field, validationCode, message, expected} = row;
+    const portfolioStore = new InMemoryPortfolioElementStore();
+    const create = jest.spyOn(portfolioStore, 'create').mockRejectedValueOnce(refusedElementContent({
+      reason, path: issuePath, message, validationCode,
+    }));
+    const root = '/repos/alice/dollhouse-portfolio/contents/personas';
+    const fetchMock = createFetchMock([
+      route('GET', root, 200, [{type: 'file', name: name + '.md', path: 'personas/remote.md'}]),
+      route('GET', root + '/remote.md', 200, {content: Buffer.from('Remote body.').toString('base64'), sha: 'remote'}),
+    ]);
+    const executor = new ConsolePortfolioSyncExecutor({
+      integrationStore: new InMemoryUserIntegrationStore([integrationRecord()]),
+      portfolioStore, secretEncryption, fetch: fetchMock, now: () => NOW,
+    });
+    const result = await executor.execute(syncJob({direction: 'bidirectional', conflictPolicy: 'prefer_remote'}));
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({name, writeIntent: 'replication'}));
+    expect(result).toMatchObject({
+      status: 'failed', operationalErrorCode: 'portfolio_sync_definition_invalid',
+      resultSummary: {pulled: 0, pushed: 0, updated: 0, conflicts: 0, skipped: 0,
+        blocking_element: {type: 'personas', name: name === 'safe-name' ? name : 'unnamed element', operation: 'create'},
+        field, message: expected, remedy: expect.stringContaining('remote definition')},
+    });
+    expect(JSON.stringify(result)).not.toMatch(/\u202e|private/u);
   });
 
   it('pulls remote portfolio files into the owner portfolio store', async () => {

@@ -6,7 +6,7 @@ import { validateRawRequestTextFields } from '../../services/validation/GenericE
 import { indexMemoryEntries, type MemoryEntryIndex, prepareAuthoredMemoryEntry, storedMemoryEntries } from '../../elements/memories/memoryEntryAuthoring.js';
 import { isElementVersion } from '../../utils/elementVersion.js';
 import { normalizeAgentAliases } from '../../elements/agents/agentFields.js';
-import { ElementRequestValidationError, refuseElementRequest as refuseEdit, refuseElementRequestIssues as refuseEditIssues } from '../../services/validation/ElementRequestValidationError.js';
+import { ElementRequestValidationError, withIssuePaths, refuseElementRequest as refuseEdit, refuseElementRequestIssues as refuseEditIssues } from '../../services/validation/ElementRequestValidationError.js';
 import { requestRepresentations, suppliedRequestFieldValue } from '../../services/validation/requestTypeFields.js';
 import { elementUpdateErrorMessage, findElementUpdateTarget } from './elementUpdateErrors.js';
 import type { BaseElementManager, ElementUpdateTarget } from '../../elements/base/BaseElementManager.js';
@@ -909,18 +909,14 @@ async function prepareEditPlan(candidate: any, input: Record<string, unknown>, n
   if (plan.error) return { error: plan.error };
   const planError = validateEditPlan(candidate, plan, input, normalizedType);
   if (planError) return { error: planError };
-  await preflightEnsembleEdit(candidate, plan, input, context);
-  await preflightPreparedFields(candidate, plan, input, normalizedType, manager, reference);
+  const prepared = await prepareEditCandidate(candidate, plan, input, normalizedType, context);
+  await preflightPreparedFields(candidate, prepared, plan, input, manager, reference);
   return {plan};
 }
 
 /** Match final name/version and metadata normalization on a detached authoring object. */
-async function preflightPreparedFields(element: any, plan: EditUpdatePlan, input: Record<string, unknown>,
-  type: ElementType, manager: ElementManagerWithPersistence<any>, reference: string): Promise<void> {
-  const candidate = Object.assign(Object.create(Object.getPrototypeOf(element)), element, {
-    metadata: structuredClone(element.metadata), extensions: structuredClone(element.extensions),
-  });
-  applyMergedElementUpdate(candidate, plan.updateObject, type);
+async function preflightPreparedFields(element: any, candidate: any, plan: EditUpdatePlan, input: Record<string, unknown>,
+  manager: ElementManagerWithPersistence<any>, reference: string): Promise<void> {
   normalizeEditedMetadata(candidate);
   const versionError = applyEditVersion(candidate, input.version);
   if (versionError) refuseEdit('version', versionError);
@@ -940,32 +936,44 @@ async function preflightPreparedFields(element: any, plan: EditUpdatePlan, input
     const changes = {...input, ...nested};
     const issues = error.issues.flatMap(issue => {
       if (issue.path === 'metadata') return [issue];
-      const trial = issue.reason === 'definition_unreadable';
+      const trial = issue.reason === 'definition_unreadable' || issue.reason === 'definition_invalid';
       const field = trial ? issue.path.replace(/^metadata\./, '') : issue.path;
       const derived = suppliedRequestFieldValue(changes, field) === undefined;
       if (trial && derived) return [issue];
       return suppliedEditIssuePaths(field, changes, input, nested)
         .map(path => ({...issue, path: derived ? `metadata.${path}` : path}));
     });
-    throw new ElementRequestValidationError(error.errors, issues);
+    throw withIssuePaths(error, issues);
   }
 }
 
-/** Exercise the ensemble's member parser on a detached candidate before a fork can write. */
-async function preflightEnsembleEdit(element: any, plan: EditUpdatePlan, input: Record<string, unknown>, context: ElementCrudContext): Promise<void> {
-  if (!(element instanceof Ensemble) || !hasEnsembleElementsUpdate(input)) return;
-  // Preflight needs definition state, not active instance caches or method overrides.
-  const state = Object.fromEntries(Object.entries(element).filter(([key, value]) =>
-    typeof value !== 'function' && !['sharedContext', 'lastActivationResult'].includes(key)));
-  const candidate = Object.assign(Object.create(Object.getPrototypeOf(element)), structuredClone(state));
-  applyMergedElementUpdate(candidate, plan.updateObject, ElementType.ENSEMBLE);
+function detachedEditCandidate(element: any) {
+  const prototype = Object.getPrototypeOf(element);
+  if (element instanceof Ensemble) {
+    // Keep member records independent and leave active context and method overrides behind.
+    const state = Object.fromEntries(Object.entries(element).filter(([key, value]) =>
+      typeof value !== 'function' && !['sharedContext', 'lastActivationResult'].includes(key)));
+    return Object.assign(Object.create(prototype), structuredClone(state));
+  }
+  return Object.assign(Object.create(prototype), element, {
+    metadata: structuredClone(element.metadata), extensions: structuredClone(element.extensions),
+  });
+}
+
+/** Use the same detached state for member resolution and definition validation. */
+async function prepareEditCandidate(element: any, plan: EditUpdatePlan, input: Record<string, unknown>,
+  type: ElementType, context: ElementCrudContext) {
+  const candidate = detachedEditCandidate(element);
+  applyMergedElementUpdate(candidate, plan.updateObject, type);
+  if (!(element instanceof Ensemble) || !hasEnsembleElementsUpdate(input)) return candidate;
   // Resolve storage-backed references separately from the pure member parser.
   if (Array.isArray(candidate.metadata.elements)) {
     plan.resolution = await resolveRequestElementTypes(candidate.metadata.elements, context, suppliedEditIssuePaths('elements', {...input, ...input.metadata as Record<string, unknown>}, input, input.metadata as Record<string, unknown> ?? {}));
     candidate.metadata.elements = plan.resolution.resolved;
   }
   await syncEnsembleElementsIfNeeded(candidate, input);
-  ensureUpdateMetadata(plan.updateObject).elements = candidate.metadata.elements;
+  ensureUpdateMetadata(plan.updateObject).elements = structuredClone(candidate.metadata.elements);
+  return candidate;
 }
 
 /** Map a manager-relative path back to the representation the caller supplied. */
@@ -1049,17 +1057,20 @@ function applyMergedElementUpdate(
       element.metadata,
       mergedData.metadata as Record<string, unknown>
     );
-    if (element instanceof Ensemble && (updateObject.metadata as Record<string, unknown>)?.resourceLimits) {
-      element.invalidateLimitsCache();
-    }
+  }
+  syncEditedDefinitionState(element, updateObject, type);
+  return undefined;
+}
+
+function syncEditedDefinitionState(element: any, updateObject: Record<string, unknown>, type: ElementType): void {
+  if (element instanceof Ensemble && (updateObject.metadata as Record<string, unknown>)?.resourceLimits) {
+    element.invalidateLimitsCache();
   }
   // Agent instructions have a runtime extension mirror, not authored extension data.
   if (type === ElementType.AGENT && typeof updateObject.instructions === 'string') {
     element.extensions ??= {};
     element.extensions.instructions = updateObject.instructions;
   }
-
-  return undefined;
 }
 
 function normalizeEditedMetadata(element: any): void {

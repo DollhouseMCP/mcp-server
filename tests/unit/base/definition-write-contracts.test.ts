@@ -1,3 +1,12 @@
+import { refusedField } from '../../../src/elements/base/refusedField.js';
+import { sanitizeInput } from '../../../src/security/InputValidator.js';
+import { UnicodeValidator } from '../../../src/security/validators/unicodeValidator.js';
+import { VALIDATION_PATTERNS } from '../../../src/security/constants.js';
+import type { PersonaManager } from '../../../src/persona/PersonaManager.js';
+import { validationService } from '../../../src/services/validation/ValidationService.js';
+import { markContentRejection } from '../../../src/security/contentRejection.js';
+import { Template } from '../../../src/elements/templates/Template.js';
+import { ElementRequestValidationError, validationUnavailable } from '../../../src/services/validation/ElementRequestValidationError.js';
 import { afterEach, beforeEach, expect, it, jest } from '@jest/globals';
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -17,6 +26,128 @@ beforeEach(async () => {
 });
 afterEach(async () => { jest.restoreAllMocks(); await owners.dispose(); await rm(directory, { recursive: true, force: true }); });
 const definition = (name: string) => `---\nname: ${name}\ndescription: Contract fixture\nformat_version: v2\ninstructions: Follow the contract\n---\n# ${name}\n\nReference body\n`;
+
+it('round-trips an imported Persona with only top-level instructions', async () => {
+  const manager = owners.lookup.managerFor(ElementType.PERSONA) as PersonaManager;
+  const instructions = 'Retain these imported instructions.';
+  const persona = {metadata: {name: 'Imported', description: 'Persona example', author: 'tester'},
+    instructions, content: '', filename: 'imported.md', unique_id: 'imported-123', version: '1.0.0'};
+  Object.assign(manager, {personaImporter: {importPersona: () => Promise.resolve({success: true, persona})}});
+  await expect(manager.importPersona('source')).resolves.toMatchObject({success: true, persona: {instructions}});
+  manager.clearCache();
+  expect((await manager.load('imported.md')).instructions).toBe(instructions);
+});
+
+const boundaryTails = ['𝐚', '😀', '𠀀', '\u0958', '\ufa6c', 'e\u0301', '\u0301', 'b', '\u{1d15e}', '\u0344'];
+const boundaryInputs = Array.from({length: 12}, (_, index) => index + 90)
+  .flatMap(count => boundaryTails.map(tail => ({count, tail})));
+
+it.each(['', ' ', '  ', '\t', ' \t', '\u200b', ' \u200b', '\n ', '\u2028', '\u00a0', '\u3000'])(
+  'keeps legacy name eligibility except for incomplete Unicode scalars (prefix %#)', prefix => {
+    // The input sanitizer removes these three characters before cutting, then trims.
+    const prefixUnits = prefix.replaceAll(/[\t\n\u200b]/gu, '').length;
+    const changes: string[] = [];
+    for (const {count, tail} of boundaryInputs) {
+      const raw = prefix + 'a'.repeat(count) + tail;
+      const legacy = UnicodeValidator.normalize(sanitizeInput(raw, 100)).normalizedContent.trim();
+      const accepted = VALIDATION_PATTERNS.SAFE_NAME.test(legacy);
+      const result = validationService.validateAndSanitizeInput(raw, {fieldType: 'name', maxLength: 100});
+      if (accepted !== result.isValid) changes.push([prefixUnits + count, tail, result.isValid].join('/'));
+    }
+    // Normalization removes the line separator itself, moving the storage cut by one unit.
+    const expected = prefix === '\u2028' ? [
+      '99/𝐚/true', '99/𠀀/true', '100/😀/false', '100/𠀀/false',
+      '100/\ufa6c/false', '100/\u{1d15e}/false', '100/\u0344/false',
+    ] : ['99/𝐚/true', '99/\ufa6c/false'];
+    expect(changes).toEqual(expected);
+  });
+
+it.each(['𝐚'.repeat(51), '𝐚'.repeat(50), 'e\u0301'.repeat(50)])(
+  'checks punctuation exposed by a shrinking prefix before sanitizing again (%#)', prefix => {
+    const options = {fieldType: 'name' as const, maxLength: 100};
+    for (const generated of ['\u037e', '\u1fef', '\u0387', '\u2329']) {
+      expect(validationService.validateAndSanitizeInput(prefix + generated + 'x', options).isValid).toBe(false);
+    }
+    const stored = UnicodeValidator.normalize(prefix).normalizedContent + 'x';
+    for (const literal of [';', '\x60', '\t', '\n', '\u0001']) {
+      expect(validationService.validateAndSanitizeInput(prefix + literal + 'x', options))
+        .toMatchObject({isValid: true, sanitizedValue: stored});
+    }
+  });
+
+it('counts leading spaces before deciding whether generated punctuation is inside the window', () => {
+  const prefix = '𝐚'.repeat(99) + '\u037ex';
+  const options = {fieldType: 'name' as const, maxLength: 100};
+  expect(validationService.validateAndSanitizeInput(prefix, options).isValid).toBe(false);
+  expect(validationService.validateAndSanitizeInput(' ' + prefix, options))
+    .toMatchObject({isValid: true, sanitizedValue: 'a'.repeat(99)});
+});
+
+it.each([
+  [' ' + 'a'.repeat(98) + '𝐚', 'a'.repeat(99)],
+  ['\t ' + 'b'.repeat(98) + '𝐚', 'b'.repeat(98) + 'a'],
+  ['  ' + 'c'.repeat(97) + '𝐚', 'c'.repeat(97) + 'a'],
+  ['\t' + 'd'.repeat(99) + '𝐚', 'd'.repeat(99) + 'a'],
+  ...Array.from('\ufa6c\ufacf\ufad0\ufad1\ufad5\ufad6\ufad7', c => ['a'.repeat(99) + c, undefined] as const),
+  ['a'.repeat(99) + '\u0958', undefined], ['a'.repeat(99) + '\u0f43', undefined], ['a'.repeat(99) + '\u09dc', undefined],
+  ['C'.repeat(98) + 'e\u0301x', 'C'.repeat(98) + 'éx'], ['𝐚'.repeat(51), 'a'.repeat(51)],
+] as const)('preserves name eligibility across normalization (%#)', (raw, expected) => {
+  const result = validationService.validateAndSanitizeInput(raw, {fieldType: 'name', maxLength: 100});
+  expect(result.isValid).toBe(expected !== undefined);
+  expect(result.sanitizedValue).toBe(expected);
+});
+
+it.each(['C:\\outside\\example.md', '\\\\host\\share\\example.md', 'CON.md', 'aux.txt'])(
+  'refuses invalid live fields before resolving a platform-specific destination %s', async reference => {
+    const manager = owners.lookup.managerFor(ElementType.TEMPLATE);
+    const element = await manager.importElement(definition('Blocked'));
+    element.version = '';
+    const saveAttempt = {};
+    await expect(manager.save(element, reference, {saveAttempt})).rejects.toMatchObject({
+      code: 'element_request_invalid', issues: [{path: 'version'}],
+    });
+    expect(saveAttempt).toMatchObject({refusedBeforeWrite: true});
+    expect(await readdir(path.join(directory, 'templates'))).toEqual([]);
+  });
+
+it('resolves a decomposed directory entry by logical name and preserves the exact source', async () => {
+  const manager = owners.lookup.managerFor(ElementType.TEMPLATE);
+  const reference = 'cafe\u0301.md';
+  const raw = definition('Café').replaceAll('\n', '\r\n');
+  await manager.writeDefinitionContent(raw, {kind: 'create', path: reference});
+  manager.clearCache();
+  const target = await manager.findForUpdate('Cafe\u0301');
+  expect(target?.element.metadata.name).toBe('Café');
+  expect(await readFile(path.join(directory, 'templates', target!.path))).toEqual(Buffer.from(raw));
+});
+
+it.each([true, false])('retains the original serialized check error and marks only content refusals (marked=%s)', async marked => {
+  const manager = owners.lookup.managerFor(ElementType.TEMPLATE);
+  const element = await manager.importElement(definition('Inspect'));
+  const inspect = manager as unknown as {validateSerializedContent(content: string): void};
+  const failure = new Error('validation unavailable');
+  if (marked) markContentRejection(failure);
+  jest.spyOn(inspect, 'validateSerializedContent').mockImplementation(() => { throw failure; });
+  const saveAttempt = {};
+  await expect(manager.save(element, 'inspect.md', {saveAttempt})).rejects.toBe(failure);
+  expect(saveAttempt).toEqual(marked ? {refusedBeforeWrite: true} : {});
+  expect(await readdir(path.join(directory, 'templates'))).toEqual([]);
+});
+
+it.each(['throw', 'inconsistent', 'async'])('refuses a %s validator failure on the reconstructed object', async mode => {
+  const manager = owners.lookup.managerFor(ElementType.TEMPLATE);
+  const validate = jest.spyOn(Template.prototype, 'validate').mockImplementation(() => {
+    if (mode === 'throw') throw new Error('internal diagnostic');
+    if (mode === 'async') return Promise.resolve({valid: false}) as unknown as ReturnType<Template['validate']>;
+    return {valid: false};
+  });
+  const attempt = {};
+  const failure = await manager.assertDefinitionReadable(definition('Fault'), 'fault.md', attempt).catch(error => error);
+  expect(failure).toMatchObject({code: 'element_request_invalid', issues: [{reason: 'definition_invalid', message: validationUnavailable}]});
+  expect(validate.mock.calls).toEqual([[]]);
+  expect(attempt).toMatchObject({refusedBeforeWrite: true});
+  expect(JSON.stringify(failure)).not.toContain('internal diagnostic');
+});
 
 it.each(Object.values(ElementType))('%s preserves source bytes and loaded v2 runtime', async type => {
   const manager = owners.lookup.managerFor(type);
@@ -228,7 +359,15 @@ it.each([
   }
 });
 
-it.each([ElementType.SKILL, ElementType.TEMPLATE])(
+it('refuses explicit empty skill instructions without promoting the reference body', async () => {
+  const manager = owners.lookup.managerFor(ElementType.SKILL);
+  const source = definition('Empty').replace('instructions: Follow the contract', 'instructions: ""');
+  await expect(manager.writeDefinitionContent(source, {kind: 'create', path: 'empty.md'}))
+    .rejects.toMatchObject({code: 'element_request_invalid', issues: [{path: 'instructions'}]});
+  await expect(readFile(path.join(directory, ElementType.SKILL, 'empty.md'))).rejects.toMatchObject({code: 'ENOENT'});
+});
+
+it.each([ElementType.TEMPLATE])(
   '%s definition writes retain empty instructions and reference content', async type => {
     const manager = owners.lookup.managerFor(type);
     const source = definition('Empty').replace('instructions: Follow the contract', 'instructions: ""');
@@ -298,4 +437,31 @@ it.each([ElementType.PERSONA, ElementType.AGENT])('%s empty-instruction runtime 
     expect(reloaded.content).toBe(original.content);
     expect(original.instructions.trim()).toBe('# Empty runtime\n\nReference body');
   } finally { await diskOwners.dispose(); }
+});
+
+it.each([
+  {type: ElementType.AGENT, field: 'maxConcurrentGoals', value: -1},
+  {type: ElementType.TEMPLATE, field: 'includes', value: ['example~draft']},
+])('does not offer repair for a $field constructor failure', async ({type, field, value}) => {
+  const file = path.join(directory, type, 'broken.md');
+  const source = '---\n' + yaml.dump({name: 'broken', description: 'Example', [field]: value}) + '---\nBody';
+  await writeFile(file, source);
+  const resolution = owners.lookup.managerFor(type).resolveDeletionTarget('broken.md');
+  await expect(resolution).rejects.toBeInstanceOf(Error);
+  expect(refusedField(await resolution.catch(error => error))?.path).toBe('metadata.' + field);
+  expect(await readFile(file, 'utf8')).toBe(source);
+});
+
+it.each([
+  ['description: "\\u200e   \\u200e"', 'metadata', 'Invalid memory source control fields'],
+  ['description: "\u200e   \u200e"', 'metadata', 'Malicious YAML content detected'],
+  ['version: legacy', 'version', "Invalid value for field 'version'"],
+])('preserves the fixed source diagnostic for %s', async (source, field, message) => {
+  const manager = owners.lookup.managerFor(ElementType.MEMORY);
+  const raw = 'name: diagnostic\n' + source + '\nentries: []\n';
+  const failure: unknown = await manager.writeDefinitionContent(raw, {kind: 'create', path: 'diagnostic.yaml'})
+    .catch(error => error);
+  expect(failure).toBeInstanceOf(ElementRequestValidationError);
+  if (!(failure instanceof ElementRequestValidationError)) throw failure;
+  expect(failure.issues).toStrictEqual([{path: field, message, reason: 'security_content_rejected'}]);
 });

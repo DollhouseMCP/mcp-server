@@ -235,17 +235,9 @@ describe('autoIncrementVersion in editElement', () => {
   });
 
   it('bumps the hydrated default version when the stored version is missing', async () => {
-    const skill = new Skill({
-      name: 'No Version Skill',
-      description: 'Test skill'
-    }, 'Test instructions', metadataService);
-    // Manually remove version
-    delete (skill as any).version;
-    delete skill.metadata.version;
-
     const filename = 'no-version-skill.md';
-    await skillManager.save(skill, filename);
-
+    await fs.writeFile(path.join(skillsDir, filename),
+      '---\nname: No Version Skill\ndescription: Test skill\n---\nTest instructions\n');
     // Issue #290: Use input object format
     await editElement(context, {
       name: 'No Version Skill',

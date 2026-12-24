@@ -27,7 +27,6 @@ import { ELEMENT_FILE_EXTENSIONS, resolveNamedCandidate } from '../../storage/El
 import { BoundedDiagnosticMap } from '../../utils/BoundedDiagnosticMap.js';
 import type { ActivationMetricsTracker } from '../../metrics/ActivationMetricsTracker.js';
 import { visitSequentially } from '../../utils/visitSequentially.js';
-import type { ElementSaveOptions } from '../../storage/IStorageLayer.js';
 import type { EnsembleMetadata, EnsembleElement } from './Ensemble.js';
 import { Ensemble } from './Ensemble.js';
 import { isValidCondition } from './conditionEvaluator.js';
@@ -923,26 +922,6 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
    */
   override validate(element: Ensemble): ElementValidationResult {
     return element.validate();
-  }
-
-  /**
-   * Override save to validate before persisting
-   */
-  protected override beforeSourceSave(element: Ensemble): Promise<void> {
-    // Validate ensemble before saving
-    const validationResult = this.validate(element);
-    if (!validationResult.valid) {
-      const errors = validationResult.errors?.map(e => e.message).join(', ') || 'Unknown validation error';
-      throw new Error(`Cannot save invalid ensemble: ${errors}`);
-    }
-    return Promise.resolve();
-  }
-
-  override async save(element: Ensemble, filePath: string, options?: ElementSaveOptions): Promise<void> {
-    await this.beforeSourceSave(element);
-
-    // Call base implementation
-    await super.save(element, filePath, options);
   }
 
   /** Emit the completed deletion once for every deletion entry point. */

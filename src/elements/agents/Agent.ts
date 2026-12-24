@@ -1,3 +1,6 @@
+import type { DefinitionError } from '../../services/validation/definitionMessages.js';
+import { markRefusedField } from '../base/refusedField.js';
+import { agentErrors } from '../base/definitionFields.js';
 /**
  * Agent element implementation.
  * Autonomous goal-oriented actors with decision-making capabilities.
@@ -108,22 +111,22 @@ export class Agent extends BaseElement implements IElement {
     // Ensures only supported frameworks are used
     if (sanitizedMetadata.decisionFramework &&
         !DECISION_FRAMEWORKS.includes(sanitizedMetadata.decisionFramework)) {
-      throw ErrorHandler.createError(`Invalid decision framework: ${sanitizedMetadata.decisionFramework}. ` +
-        `Supported frameworks: ${DECISION_FRAMEWORKS.join(', ')}`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_FRAMEWORK);
+      throw markRefusedField(ErrorHandler.createError(`Invalid decision framework: ${sanitizedMetadata.decisionFramework}. ` +
+        `Supported frameworks: ${DECISION_FRAMEWORKS.join(', ')}`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_FRAMEWORK), 'metadata.decisionFramework');
     }
 
     // Validate risk tolerance level
     if (sanitizedMetadata.riskTolerance &&
         !RISK_TOLERANCE_LEVELS.includes(sanitizedMetadata.riskTolerance)) {
-      throw ErrorHandler.createError(`Invalid risk tolerance: ${sanitizedMetadata.riskTolerance}. ` +
-        `Supported levels: ${RISK_TOLERANCE_LEVELS.join(', ')}`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_RISK_TOLERANCE);
+      throw markRefusedField(ErrorHandler.createError(`Invalid risk tolerance: ${sanitizedMetadata.riskTolerance}. ` +
+        `Supported levels: ${RISK_TOLERANCE_LEVELS.join(', ')}`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_RISK_TOLERANCE), 'metadata.riskTolerance');
     }
 
     // Validate max concurrent goals
     if (sanitizedMetadata.maxConcurrentGoals !== undefined) {
       const maxGoals = sanitizedMetadata.maxConcurrentGoals;
       if (!Number.isInteger(maxGoals) || maxGoals < 1 || maxGoals > AGENT_LIMITS.MAX_GOALS) {
-        throw ErrorHandler.createError(`maxConcurrentGoals must be between 1 and ${AGENT_LIMITS.MAX_GOALS}`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_RANGE);
+        throw markRefusedField(ErrorHandler.createError(`maxConcurrentGoals must be between 1 and ${AGENT_LIMITS.MAX_GOALS}`, ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_RANGE), 'metadata.maxConcurrentGoals', 'INVALID_MAX_CONCURRENT_GOALS');
       }
     }
 
@@ -934,6 +937,10 @@ export class Agent extends BaseElement implements IElement {
     };
   }
 
+  public override definitionErrors() {
+    return [...super.definitionErrors(), ...agentErrors(this.extensions, DECISION_FRAMEWORKS, RISK_TOLERANCE_LEVELS)];
+  }
+
   /**
    * Validate the agent
    */
@@ -943,29 +950,14 @@ export class Agent extends BaseElement implements IElement {
     const warnings: ValidationWarning[] = result.warnings || [];
     const suggestions: string[] = result.suggestions || [];
 
-    // Validate decision framework
-    if (this.extensions?.decisionFramework && !DECISION_FRAMEWORKS.includes(this.extensions.decisionFramework as any)) {
-      errors.push({
-        field: 'extensions.decisionFramework',
-        message: `Invalid decision framework. Must be one of: ${DECISION_FRAMEWORKS.join(', ')}`
-      });
-    }
-
-    // Validate risk tolerance
-    if (this.extensions?.riskTolerance && !RISK_TOLERANCE_LEVELS.includes(this.extensions.riskTolerance as any)) {
-      errors.push({
-        field: 'extensions.riskTolerance',
-        message: `Invalid risk tolerance. Must be one of: ${RISK_TOLERANCE_LEVELS.join(', ')}`
-      });
-    }
-
+    errors.push(...agentErrors(this.extensions, DECISION_FRAMEWORKS, RISK_TOLERANCE_LEVELS));
     // Validate state size
     const stateSize = JSON.stringify(this.state).length;
     if (stateSize > AGENT_LIMITS.MAX_STATE_SIZE) {
       errors.push({
-        field: 'state',
+        field: 'state', code: 'AGENT_STATE_TOO_LARGE',
         message: `State size (${stateSize} bytes) exceeds maximum of ${AGENT_LIMITS.MAX_STATE_SIZE} bytes`
-      });
+      } satisfies DefinitionError);
     }
 
     // Check for orphaned dependencies

@@ -1,3 +1,4 @@
+import { displayName, displayRefusal } from '../../../services/validation/definitionDisplay.js';
 import { visitSequentially } from '../../../utils/visitSequentially.js';
 import { requireCompleteCollection } from '../../../elements/base/CollectionReport.js';
 import * as yaml from 'js-yaml';
@@ -134,6 +135,9 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
         await this.pushToGitHub(job, client, counters);
       }
     } catch (error) {
+      if (error instanceof SyncDefinitionRefusal) {
+        return failed('portfolio_sync_definition_invalid', {...summary(job, counters), ...error.detail});
+      }
       if (error instanceof PortfolioSyncConflictError) {
         return failed('portfolio_sync_conflict', summary(job, counters));
       }
@@ -185,7 +189,7 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
           content: parsed.content,
           tags: parsed.tags,
           now: this.now(),
-        });
+        }).catch(error => refuseSyncWrite(error, type, parsed.name, 'create'));
         counters.pulled += 1;
       });
     });
@@ -221,7 +225,7 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
       content: parsed.content,
       tags: parsed.tags,
       now: this.now(),
-    });
+    }).catch(error => refuseSyncWrite(error, type, parsed.name, 'update'));
     counters.updated += 1;
   }
 
@@ -374,6 +378,18 @@ class GitHubPortfolioContentsClient {
     if (response.status === 204) return null;
     return response.json();
   }
+}
+
+class SyncDefinitionRefusal extends Error {
+  constructor(readonly detail: Record<string, unknown>) {
+    super('Sync stopped before saving the definition');
+  }
+}
+
+function refuseSyncWrite(error: unknown, type: ConsolePortfolioElementType, name: string, operation: 'create' | 'update'): never {
+  const refusal = displayRefusal(error);
+  if (!refusal) throw error;
+  throw new SyncDefinitionRefusal({...refusal, blocking_element: {type, name: displayName(name), operation}});
 }
 
 class PortfolioSyncConflictError extends Error {}

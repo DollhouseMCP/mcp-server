@@ -1,3 +1,4 @@
+import { admitRead, checkSerialized, checkDefinition, checkMemory } from '../base/definitionAdmission.js';
 import { MemoryDefinitionReader } from './MemoryDefinitionReader.js';
 import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
 import { notifyElementPublished } from '../base/notifyElementPublished.js';
@@ -31,7 +32,7 @@ import {
   STORAGE_LAYER_CONFIG
 } from '../../config/performance-constants.js';
 import { isWritableStorageLayer, type ElementSaveOptions, type SaveAttemptWitness, type UnindexedEntry } from '../../storage/IStorageLayer.js';
-import { ELEMENT_FILE_EXTENSIONS, acceptedExtensions, canonicalElementName, storedElementName } from '../../storage/ElementNameKeys.js';
+import { ELEMENT_FILE_EXTENSIONS, acceptedExtensions, canonicalElementName } from '../../storage/ElementNameKeys.js';
 import { markContentRejection } from '../../security/contentRejection.js';
 import { callerNamesOf, certifyNamedCandidate } from '../base/ElementNameEvidence.js';
 import { PackageResourceLocator } from '../../paths/PackageResourceLocator.js';
@@ -105,6 +106,23 @@ function extractOriginalName(corruptedName: string): string {
 
 function legacySaveName(name: string): string | undefined {
   return isCorruptedBackupName(name) ? extractOriginalName(name) : undefined;
+}
+
+export function authoredMemoryName(raw: string): string {
+  let name = canonicalElementName(raw);
+  for (let repaired = legacySaveName(name); repaired !== undefined && repaired !== name; repaired = legacySaveName(name)) {
+    name = canonicalElementName(repaired);
+  }
+  if (!name) {
+    const message = 'Memory name cannot be empty after normalization.';
+    throw new ElementRequestValidationError([message], [{path: 'name', message}]);
+  }
+  return name;
+}
+
+export interface MemoryPreview {
+  attempt?: SaveAttemptWitness;
+  admitted?: (content: string) => void;
 }
 
 // Internal interface for parsed YAML structure
@@ -399,7 +417,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
   }
 
   protected override validateSourceMetadata(raw: Record<string, unknown>): void {
-    if (!validateMemoryControlFields(raw)) throw new Error('Invalid memory source control fields');
+    if (!validateMemoryControlFields(raw)) throw markContentRejection(new Error('Invalid memory source control fields'), 'metadata', {sourceReason: 'memory_controls'});
   }
 
   protected override definitionSourceFrame(content: string): DefinitionSourceFrame {
@@ -719,23 +737,30 @@ export class MemoryManager extends BaseElementManager<Memory> {
     source?: { readonly content: string; readonly publish: (resolvedPath: string, options?: ElementSaveOptions) => Promise<void> }): Promise<void> {
     const attempt: MemoryWriteAttempt = { phase: 'not-started' };
     // A fresh witness belongs to this write attempt, never to caller-supplied evidence.
-    if (!this.guardedUpdateAdapter) {
-      attempt.saveAttempt = {};
-      options = { ...options, saveAttempt: attempt.saveAttempt };
+    const caller = options?.saveAttempt;
+    const witness: SaveAttemptWitness = {};
+    attempt.saveAttempt = witness;
+    options = { ...options, saveAttempt: witness };
+    if (caller) {
+      let refused: true | undefined;
+      Object.defineProperty(witness, 'refusedBeforeWrite', {
+        get: () => refused,
+        set: () => { refused = true; caller.refusedBeforeWrite = true; },
+      });
     }
     const write = () => this.saveMemoryKnown(element, filePath, options, attempt, verifyUnacknowledgedSource, source);
     if (!this.memoryUpgrade) return write();
     // Quiet candidates still normalize; the repair audit waits for live publication.
     if (!this.guardedUpdateAdapter && !source) this.repairLegacySaveName(element, !unacknowledgedAppend);
     // A definite pure validation refusal is not a started/unknown write.
-    this.validateSaveValues(element);
+    this.validateSaveValues(element, options?.saveAttempt);
     // Capture owner/root before the preflight await.
     const owner = this.captureUpgradeOwner();
     const root = this.memoriesDir;
     // Preview the locator without moving path errors outside the tracked write.
     // A second repair or an intervening persisted path can change the final destination.
     const reference = filePath || element.getFilePath() || await this.resolveMemorySavePath(element);
-    await this.assertPersistable(element, reference, {source: source?.content});
+    await this.assertPersistable(element, reference, {source: source?.content, attempt: witness});
     if (this.captureUpgradeOwner() !== owner || this.memoriesDir !== root) throw new MemoryDrainRefusedError('Memory preflight ownership changed');
     const target = JSON.stringify([isWritableStorageLayer(this.storageLayer) ? 'database' : 'file', owner, root,
       filePath ?? element.getFilePath() ?? element.metadata.name]);
@@ -919,9 +944,8 @@ export class MemoryManager extends BaseElementManager<Memory> {
     });
   }
 
-  private validateSaveValues(element: Memory): void {
-    const validation = element.validate();
-    if (!validation.valid) throw new Error(`Invalid memory: ${validation.errors?.map(error => error.message).join(', ')}`);
+  private validateSaveValues(element: Memory, attempt: SaveAttemptWitness = {}): void {
+    checkMemory(element, attempt);
   }
 
   private async saveMemoryKnown(element: Memory, filePath?: string, options?: ElementSaveOptions,
@@ -934,7 +958,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     }
     if (!source) this.repairLegacySaveName(element);
 
-    this.validateSaveValues(element);
+    this.validateSaveValues(element, options?.saveAttempt);
 
     // Deduplication telemetry: emit MEMORY_DUPLICATE_DETECTED if this element's
     // content hash matches a previously saved memory (informational — does not block).
@@ -1142,7 +1166,8 @@ export class MemoryManager extends BaseElementManager<Memory> {
   }
 
   /** Derive before parsing/validation awaits; never bind an imported replacement. */
-  async prepareGuardedMemoryReplacement(source: Memory, content: string): Promise<Memory> {
+  async prepareGuardedMemoryReplacement(source: Memory, content: string, preview?: MemoryPreview): Promise<Memory> {
+    const attempt = preview?.attempt ?? {};
     const candidate = this.deriveGuardedMutation(source);
     const parsed = SecureYamlParser.parseRawYaml(content, {
       maxSize: MEMORY_CONSTANTS.MAX_YAML_SIZE, schema: 'json', contentPolicy: 'structure-only',
@@ -1154,7 +1179,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
       metadata.unique_id !== (source.metadata as MemoryMetadata & {unique_id?: unknown}).unique_id ||
       !Array.isArray(parsed.entries)) throw new Error('Replacement must preserve memory identity and complete entries');
     // Validate the authored policy before load-time sanitization can discard it.
-    this.validateSerializedContent(content);
+    checkSerialized(attempt, () => this.validateSerializedContent(content));
     // Use established loader values only for present normalized fields, keeping
     // absent fields, raw aliases and unrelated metadata unchanged.
     const configured = await this.parseMetadata({metadata});
@@ -1164,8 +1189,8 @@ export class MemoryManager extends BaseElementManager<Memory> {
       ...(Object.hasOwn(metadata, 'tags') ? {tags: configured.tags} : {}),
       ...(Object.hasOwn(metadata, 'triggers') ? {triggers: configured.triggers} : {}),
       ...(Object.hasOwn(metadata, 'gatekeeper') ? {gatekeeper: configured.gatekeeper} : {})};
-    candidate.applyPersistenceReplacement(replacementMetadata, parsed.entries, parsed.extensions, parsed.instructions);
-    await this.assertPersistable(candidate, source.getFilePath(), {rawName: this.consoleRawNames.has(source) ? rawName : undefined});
+    candidate.applyPersistenceReplacement(replacementMetadata, parsed.entries, parsed.extensions, parsed.instructions, attempt);
+    await this.assertPersistable(candidate, source.getFilePath(), {attempt, admitted: preview?.admitted, rawName: this.consoleRawNames.has(source) ? rawName : undefined});
     if (this.consoleRawNames.has(source)) this.consoleSerializationNames.set(candidate, rawName);
     return candidate;
   }
@@ -1215,6 +1240,8 @@ export class MemoryManager extends BaseElementManager<Memory> {
     if (options?.exclusive || isCorruptedBackupName(element.metadata.name)) throw new Error('Dormant memory adapter supports unchanged-name UPDATE only');
     const contextRoot = this.memoriesDir;
     const locator = filePath ?? element.getFilePath();
+    const witness = options?.saveAttempt ?? {};
+    checkDefinition(element, witness);
     const original = adapter.beginUpdate(element, tenant, locator, element.metadata.name, contextRoot);
     let candidate: MemoryUpdateCandidate | undefined;
     let committed = false;
@@ -1223,16 +1250,15 @@ export class MemoryManager extends BaseElementManager<Memory> {
       const detached = element.createPersistenceCandidate();
       const rawName = this.consoleSerializationNames.get(element);
       if (rawName !== undefined) this.consoleSerializationNames.set(detached, rawName);
-      const validation = detached.validate();
-      if (!validation.valid) throw new Error(`Invalid memory: ${validation.errors?.map(error => error.message).join(', ')}`);
+      checkMemory(detached, witness);
       const content = await this.serializeElement(detached);
       candidate = { content, name: detached.metadata.name, metadata: {
         author: detached.metadata.author ?? '', version: detached.metadata.version ?? '1.0.0',
         description: detached.metadata.description ?? '', tags: [...(detached.metadata.tags ?? [])],
         visibility: (detached.metadata as MemoryMetadata & { visibility?: string }).visibility,
       } };
-      this.validateSerializedContent(content);
-      await this.assertDefinitionReadable(content, locator ?? original.locator);
+      checkSerialized(witness, () => this.validateSerializedContent(content));
+      await admitRead(this, content, locator ?? original.locator, witness);
       this.requireGuardedContext(tenant, contextRoot);
       this.assertPublicationLease(lease);
       if (attempt) attempt.phase = 'started';
@@ -1350,16 +1376,19 @@ export class MemoryManager extends BaseElementManager<Memory> {
    * where it cannot be reported back to the caller.
    */
   async assertPersistable(element: Memory, reference?: string,
-    options?: {source?: string; rawName?: string; previewRepair?: boolean}): Promise<void> {
+    options?: MemoryPreview & {source?: string; rawName?: string; previewRepair?: boolean}): Promise<void> {
+    const attempt = options?.attempt ?? {};
+    checkDefinition(element, attempt);
     const repaired = options?.previewRepair ? legacySaveName(element.metadata.name) : undefined;
     if (repaired !== undefined) {
       element = element.createPersistenceCandidate();
       element.assignName(repaired);
     }
     const yamlContent = await this.serializeElement(element);
-    this.validateSerializedContent(yamlContent);
+    checkSerialized(attempt, () => this.validateSerializedContent(yamlContent));
     const prospective = options?.rawName === undefined ? options?.source ?? yamlContent : this.serializeMemoryDefinition(element, options.rawName);
-    await this.assertDefinitionReadable(prospective, reference ?? await this.resolveMemorySavePath(element));
+    await admitRead(this, prospective, reference ?? await this.resolveMemorySavePath(element), attempt);
+    options?.admitted?.(prospective);
   }
 
   /**
@@ -2205,10 +2234,11 @@ export class MemoryManager extends BaseElementManager<Memory> {
   private async checkSeedForm(memory: Memory): Promise<void> {
     const repaired = legacySaveName(memory.metadata.name);
     if (repaired !== undefined) memory.assignName(repaired);
-    this.validateSaveValues(memory);
+    const attempt = {};
+    this.validateSaveValues(memory, attempt);
     this.calculateContentHash(memory);
     const { relativePath } = await this.normalizeAndValidatePath(await this.resolveMemorySavePath(memory));
-    await this.assertPersistable(memory, relativePath);
+    await this.assertPersistable(memory, relativePath, {attempt});
   }
 
   private seedEntriesHaveContent(entries: ReturnType<Memory['getAllEntries']>): boolean {
@@ -2385,12 +2415,8 @@ export class MemoryManager extends BaseElementManager<Memory> {
       logger.warn(`Memory creation warnings: ${validationResult.warnings.join(', ')}`);
     }
 
-    const requested = storedElementName(metadata.name, ElementType.MEMORY);
-    // Resolve stacked backup suffixes before either save path can repair the name again.
-    let name = requested;
-    for (let repaired = legacySaveName(name); repaired !== undefined && repaired !== name; repaired = legacySaveName(name)) {
-      name = storedElementName(repaired, ElementType.MEMORY);
-    }
+    const requested = canonicalElementName(metadata.name ?? "");
+    const name = authoredMemoryName(requested);
     const memory = await this.saveNewElement(name, async options => {
       // Separate content and instructions from metadata fields
       // Creation always assigns a fresh identity; only loading restores one.
