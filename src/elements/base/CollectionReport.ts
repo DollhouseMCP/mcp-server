@@ -53,7 +53,13 @@ export function collectionSurvivors<T>(report: CollectionReport<T>, nameOf: (ite
 export function requireCompleteCollection<T>(report: CollectionReport<T>): T[] {
   if (!report.complete) {
     throw new ElementIndeterminateError('Element collection could not be read completely', {
-      failures: report.failures.map(failure => ({ reference: failure.reference, reason: failure.error.message })),
+      failures: report.failures.flatMap(({reference, error}) => {
+        if (error.failures.length > 1 || error.failures.some(item => item.loadIssue)) {
+          return error.failures.map(item => ({ ...item, reference: error.failures.length === 1
+            ? reference ?? item.reference : item.reference ?? reference }));
+        }
+        return [{reference: reference ?? error.failures[0]?.reference, reason: error.message}];
+      }),
       cause: new AggregateError(report.failures.map(failure => failure.error), 'Element collection failures'),
     });
   }

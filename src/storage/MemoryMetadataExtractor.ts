@@ -8,12 +8,12 @@
  * a full Memory object.
  */
 
-import { SecureYamlParser, matchFrontmatterFrame, hasFrontmatterFraming } from '../security/secureYamlParser.js';
+import { SecureYamlParser, hasFrontmatterFraming } from '../security/secureYamlParser.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { MEMORY_CONSTANTS, DEFAULT_MEMORY_NAME } from '../elements/memories/constants.js';
 import { validateMemoryControlFields } from '../elements/memories/memoryYamlValidation.js';
 import type { ElementIndexEntry } from './types.js';
-import { isContentRejection, markContentRejection } from '../security/contentRejection.js';
+import { isContentRejection, loadIssue, markContentRejection } from '../security/contentRejection.js';
 import { SecurityError } from '../errors/SecurityError.js';
 
 /** Metadata rejected by parsing or validation must not be indexed with defaults. */
@@ -42,13 +42,13 @@ export class MemoryMetadataExtractor {
    * @param missingName Filename stem for CLI imports. Index readers keep the memory default.
    * @returns Partial ElementIndexEntry with extracted fields
    */
-  static extractMetadata(rawContent: string, relativePath: string, missingName = DEFAULT_MEMORY_NAME): Partial<ElementIndexEntry> {
+  static extractMetadata(rawContent: string, relativePath: string, missingName = DEFAULT_MEMORY_NAME, stored = false): Partial<ElementIndexEntry> {
     // Empty documents have no metadata yet; parser rejections are never defaults.
     if (!rawContent || typeof rawContent !== 'string' || rawContent.trim().length === 0) {
       return MemoryMetadataExtractor.defaultEntry(relativePath, missingName);
     }
 
-    const yamlData = MemoryMetadataExtractor.parseMetadataYaml(rawContent, relativePath);
+    const yamlData = MemoryMetadataExtractor.parseMetadataYaml(rawContent, relativePath, stored);
 
     // Memory files store metadata under a top-level `metadata` key or directly as top-level keys
     const metadataSource = MemoryMetadataExtractor.getMetadataSource(yamlData);
@@ -59,7 +59,7 @@ export class MemoryMetadataExtractor {
     const entry: Partial<ElementIndexEntry> = {
       filePath: relativePath,
       name: name.trim() ? name : missingName,
-      description: MemoryMetadataExtractor.normalizedString(metadataSource.description),
+      description: typeof metadataSource.description === 'string' ? UnicodeValidator.normalizeProse(metadataSource.description) : '',
       version: MemoryMetadataExtractor.normalizedString(metadataSource.version) || '1.0.0',
       author: MemoryMetadataExtractor.normalizedString(metadataSource.author),
       tags: MemoryMetadataExtractor.normalizedTags(metadataSource.tags),
@@ -76,26 +76,17 @@ export class MemoryMetadataExtractor {
     return entry;
   }
 
-  private static parseMetadataYaml(rawContent: string, relativePath: string): Record<string, unknown> {
+  private static parseMetadataYaml(rawContent: string, relativePath: string, stored: boolean): Record<string, unknown> {
     try {
-      // After empty input, bound the whole file before selecting its framing.
-      // No frame means default metadata; only parsed metadata gets Unicode validation.
-      // Framed prose is not metadata, matching the loader content policy.
-      if (rawContent.length > MemoryMetadataExtractor.MAX_YAML_SIZE) {
-        throw markContentRejection(SecurityError.contentValidation('Memory document exceeds size limits'));
-      }
-      let yamlContent = rawContent;
-      if (hasFrontmatterFraming(rawContent)) {
-        const frame = matchFrontmatterFrame(rawContent);
-        if (!frame) return {};
-        yamlContent = frame.frontmatter;
-      }
-      const data = SecureYamlParser.parseRawYaml(yamlContent, {
-        maxSize: MemoryMetadataExtractor.MAX_YAML_SIZE,
-        contentPolicy: 'structure-only',
-      });
-      if (!validateMemoryControlFields(data)) {
-        throw markContentRejection(SecurityError.contentValidation('Malicious memory control content detected'));
+      const maxSize = this.MAX_YAML_SIZE;
+      const data = hasFrontmatterFraming(rawContent)
+        ? SecureYamlParser.parse(rawContent, {storedMemory: stored, maxContentSize: maxSize, maxYamlSize: maxSize,
+          contentContext: 'memory', validateContent: false, validateFields: stored}).data
+        : SecureYamlParser.parseRawYaml(rawContent, {maxSize, schema: stored ? 'json' : 'core',
+          contentPolicy: stored ? 'stored-memory' : 'structure-only'});
+      let issue = loadIssue('metadata failed memory control validation');
+      if (!validateMemoryControlFields(data, reason => { issue = reason; })) {
+        throw markContentRejection(SecurityError.contentValidation('Malicious memory control content detected'), 'metadata', undefined, issue);
       }
       return data;
     } catch (error) {

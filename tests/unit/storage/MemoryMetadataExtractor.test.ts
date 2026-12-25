@@ -3,11 +3,12 @@ import * as path from 'node:path';
  * Unit tests for MemoryMetadataExtractor
  */
 
+import { contentLoadIssue } from '../../../src/security/contentRejection.js';
 import { Memory } from '../../../src/elements/memories/Memory.js';
 import { createRealMemoryManager, createTestMetadataService } from '../../helpers/di-mocks.js';
 import { SerializationService } from '../../../src/services/SerializationService.js';
 import { jest, afterAll } from '@jest/globals';
-import { SecureYamlParser, hasFrontmatterFraming, matchFrontmatterFrame } from '../../../src/security/secureYamlParser.js';
+import { SecureYamlParser, hasFrontmatterFraming } from '../../../src/security/secureYamlParser.js';
 import { MemoryMetadataExtractor, MemoryMetadataExtractionError } from '../../../src/storage/MemoryMetadataExtractor.js';
 import { MEMORY_CONSTANTS, DEFAULT_MEMORY_NAME } from '../../../src/elements/memories/constants.js';
 
@@ -27,22 +28,38 @@ describe('MemoryMetadataExtractor', () => {
 
     const metadata = 'name: Framed\nautoLoad: true\npriority: 7\nmemoryType: system';
     const legacy = `---\n${metadata}\n---\nBenign body`;
+    it('refuses a directional override in the body during indexing and loading', () => {
+      const raw = legacy + '\nunsafe \u202E text';
+      expect(() => manager['parseContent'](raw)).toThrow(/Malicious YAML/u);
+      expect(() => MemoryMetadataExtractor.extractMetadata(raw, 'sample.yaml')).toThrow(MemoryMetadataExtractionError);
+    });
+    it('refuses a leading BOM on new definitions before fallback body cleanup', () => {
+      const raw = '\uFEFF' + legacy;
+      expect(() => manager['parseContent'](raw)).toThrow('Unsafe memory body');
+      expect(() => MemoryMetadataExtractor.extractMetadata(raw, 'sample.yaml')).toThrow(MemoryMetadataExtractionError);
+    });
+    it('cleans direction marks in stored source annotations but still checks tags', () => {
+      const raw = 'metadata: {name: Probe}\nentries: [{metadata: {source: "a\\u200eb"}}]';
+      expect(MemoryMetadataExtractor.extractMetadata(raw, 'sample.yaml', undefined, true).name).toBe('Probe');
+      expect(() => MemoryMetadataExtractor.extractMetadata(raw, 'sample.yaml')).toThrow();
+      expect(() => MemoryMetadataExtractor.extractMetadata(raw.replace('metadata: {source: "a\\u200eb"}',
+        'tags: ["a\\u200eb"]'), 'sample.yaml', undefined, true)).toThrow();
+    });
     const framingCases = [
       ['leading blank line', `\n${legacy}`],
       ['opening fence trailing spaces', legacy.replace('---\n', '---  \n')],
       ['CRLF', legacy.replaceAll('\n', '\r\n')],
       ['BOM (default entry on both sides)', `\uFEFF${legacy}`],
       ['no closing fence', `---\n${metadata}`],
-      ['unsafe Unicode only in body', `${legacy}\nunsafe \u202E text`],
       ['fence inside body', `${legacy}\n---\nname: Body`],
       ['empty', ''],
       ['pure YAML', metadata],
       ['legacy benign', legacy],
     ];
     it.each(framingCases)('matches loader metadata for %s', (_label, raw) => {
-      const loaded = manager['parseContent'](raw).data;
+      const loaded = manager['parseStoredContent'](raw).data;
       manager['migrateMetadataDefaults'](loaded, 'sample.yaml');
-      const entry = MemoryMetadataExtractor.extractMetadata(raw, 'sample.yaml');
+      const entry = MemoryMetadataExtractor.extractMetadata(raw, 'sample.yaml', undefined, true);
       expect({ name: entry.name, autoLoad: entry.autoLoad, priority: entry.priority, memoryType: entry.memoryType }).toEqual({
         name: loaded.name,
         autoLoad: loaded.autoLoad,
@@ -58,15 +75,17 @@ describe('MemoryMetadataExtractor', () => {
       const frontmatterRoute = new SerializationService().hasFrontmatter(raw);
       expect(hasFrontmatterFraming(raw)).toBe(frontmatterRoute);
       const parser = jest.spyOn(SecureYamlParser, 'parseRawYaml');
+      const framed = jest.spyOn(SecureYamlParser, 'parse');
       try {
-        MemoryMetadataExtractor.extractMetadata(raw, 'sample.yaml');
-        const frame = frontmatterRoute ? matchFrontmatterFrame(raw) : null;
-        if (!raw.trim() || (frontmatterRoute && !frame)) {
+        MemoryMetadataExtractor.extractMetadata(raw, 'sample.yaml', undefined, true);
+        if (frontmatterRoute) {
+          expect(framed).toHaveBeenCalledWith(raw, expect.objectContaining({validateContent: false}));
           expect(parser).not.toHaveBeenCalled();
-        } else {
-          expect(parser).toHaveBeenCalledWith(frame?.frontmatter ?? raw, expect.objectContaining({ contentPolicy: 'structure-only' }));
-        }
+        } else if (raw.trim()) {
+          expect(parser).toHaveBeenCalledWith(raw, expect.objectContaining({contentPolicy: 'stored-memory'}));
+        } else expect(parser).not.toHaveBeenCalled();
       } finally {
+        framed.mockRestore();
         parser.mockRestore();
       }
     });
@@ -199,19 +218,19 @@ This is body content that should be ignored for metadata extraction.
     it('decides legacy framing before parsing and treats tag-like body text as content', () => {
       const frontmatter = 'name: Accepted\nautoLoad: true';
       const body = 'payload: !!js/function "function() {}"';
-      const parse = jest.spyOn(SecureYamlParser, 'parseRawYaml');
+      const parse = jest.spyOn(SecureYamlParser, 'parse');
       try {
         const metadata = MemoryMetadataExtractor.extractMetadata(`---\n${frontmatter}\n---\n${body}`, 'legacy.yml');
         expect(metadata).toMatchObject({ name: 'Accepted', autoLoad: true });
         expect(parse).toHaveBeenCalledTimes(1);
-        expect(parse).toHaveBeenCalledWith(frontmatter, expect.objectContaining({ contentPolicy: 'structure-only' }));
+        expect(parse).toHaveBeenCalledWith(expect.stringContaining(frontmatter), expect.objectContaining({validateContent: false}));
       } finally {
         parse.mockRestore();
       }
     });
 
     it('does not retry rejected frontmatter as another YAML fragment', () => {
-      const parse = jest.spyOn(SecureYamlParser, 'parseRawYaml');
+      const parse = jest.spyOn(SecureYamlParser, 'parse');
       try {
         expect(() => MemoryMetadataExtractor.extractMetadata('---\nname: !!js/function "function() {}"\n---\nBenign body', 'rejected.yml'))
           .toThrow(MemoryMetadataExtractionError);
@@ -328,6 +347,13 @@ entries:
       const extract = () => MemoryMetadataExtractor.extractMetadata(raw, 'unsafe-metadata.yml');
       expect(extract).toThrow(MemoryMetadataExtractionError);
       expect(extract).toThrow('unsafe-metadata.yml');
+      try {
+        MemoryMetadataExtractor.extractMetadata(raw, 'unsafe-metadata.yml', undefined, true);
+        throw new Error('Expected a stored control refusal');
+      } catch (error) {
+        expect(contentLoadIssue(error)?.description).toBe('metadata.description contains a blocked YAML pattern');
+        expect(String(error)).not.toContain('child_process');
+      }
       expect(extract).toThrow(/Cannot extract memory metadata.*: .+/);
     });
 

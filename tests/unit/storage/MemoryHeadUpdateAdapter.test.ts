@@ -1,3 +1,4 @@
+import { storedProse, storedScalar, storedSourceEdits, withEntrySource } from '../../helpers/storedMemoryProse.js';
 import { isolatedServerEnv } from '../../helpers/isolated-server-env.cjs';
 import { homedir as testHomeDirectory } from 'node:os';
 import { ElementMissingError } from '../../../src/elements/base/ElementReadError.js';
@@ -1670,8 +1671,11 @@ posix('guarded console unrelated malformed summary', () => {
     const f = await withMalformed();
     try {
       const snapshot = await f.owners.readHeadSnapshot('malformed.yaml'); const save = jest.spyOn(f.manager, 'save'); const write = jest.spyOn(f.owners, 'updateOwnedHead');
-      await expect(f.service.getElement(request(), 'memories', '!!!')).rejects.toMatchObject({ kind: 'unreadable', cause: expect.objectContaining({ message: expect.stringContaining('Invalid memory name') }) });
-      await expect(f.service.updateElement(request({metadata: {description: 'Must not admit'}}, '"v1-old"'), 'memories', '!!!')).rejects.toMatchObject({ kind: 'unreadable', cause: expect.objectContaining({ message: expect.stringContaining('Invalid memory name') }) });
+      const refusal = {status: 503, body: {failures: [{reference: 'malformed.yaml', reason: 'name has an invalid field value'}]}};
+      await expect(f.service.getElement(request(), 'memories', '!!!')).resolves.toMatchObject(refusal);
+      await expect(f.service.updateElement(request({metadata: {description: 'Must not admit'}}, '"v1-old"'), 'memories', '!!!'))
+        .rejects.toMatchObject({kind: 'unreadable', message: expect.stringContaining('name has an invalid field value'),
+          cause: expect.objectContaining({message: expect.stringContaining('Invalid memory name')})});
       expect(save).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled(); expect(await f.owners.readHeadSnapshot('malformed.yaml')).toEqual(snapshot);
     } finally {await f.cleanup();}
   });
@@ -1794,6 +1798,42 @@ posix('guarded console legacy raw-name identity', () => {
 });
 
 posix('guarded console existing-owner UPDATE', () => {
+  it.each(storedSourceEdits)('guarded $edit edit of a stored marked source', async ({edit, expected}) => {
+    const f = await fixture({}, undefined, false, raw => withEntrySource(raw, 'a\u061cb', 'x\u2028y'));
+    try {
+      const store = consoleStore(f.makeManager().manager);
+      const before = (await store.findByName(USER, 'memories', 'owned-memory'))!;
+      expect(yaml.load(before.content)).toMatchObject({entries: [{content: 'xy', metadata: {source: 'ab'}}]});
+      const input = {userId: USER, type: 'memories' as const, canonicalName: 'owned-memory', expectedVersion: 1,
+        expectedContentHash: before.contentHash, now: new Date(), metadata: {description: 'Changed description'}};
+      await expect(store.update({...input, content: withEntrySource(before.content, 'a\u200eb')}))
+        .rejects.toMatchObject({issues: [expect.objectContaining({path: 'content.entries[0].metadata'})]});
+      await store.update({...input, ...(edit === 'correcting' ? {content: withEntrySource(before.content, expected)} : {})});
+      const after = await f.makeManager().manager.findGuardedMemoryForUpdate('owned-memory', USER);
+      expect(after!.memory.metadata.description).toBe('Changed description');
+      expect([...after!.memory.getEntries().values()]).toMatchObject([{content: 'xy', metadata: {source: expected}}]);
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+  it.each(storedProse)('keeps cleaned $label entry during a guarded description edit', async ({text, expected}) => {
+    const f = await fixture({}, undefined, false, raw => raw.replace('content: Original entry', 'content: ' + storedScalar(text)));
+    try {
+      const {manager} = f.makeManager();
+      const store = consoleStore(manager);
+      const before = await store.findByName(USER, 'memories', 'owned-memory');
+      expect(yaml.load(before!.content)).toMatchObject({entries: [{content: expected}]});
+      await store.update({userId: USER, type: 'memories', canonicalName: 'owned-memory', expectedVersion: 1,
+        expectedContentHash: before!.contentHash, now: new Date(), metadata: {description: 'Changed description'}});
+      const after = await f.makeManager().manager.findGuardedMemoryForUpdate('owned-memory', USER);
+      expect(after!.memory.metadata.description).toBe('Changed description');
+      expect([...after!.memory.getEntries().values()].map(entry => entry.content)).toEqual([expected]);
+    } finally {
+      await f.cleanup();
+    }
+  });
+
   it.each(['delete', 'rename'].flatMap(transition => ['GET', 'initial PATCH', 'store PATCH'].map(operation => ({transition, operation}))))('returns service404 when $transition wins discovery/read race during $operation', async ({transition, operation}) => {
       const f = await fixture();
       try {

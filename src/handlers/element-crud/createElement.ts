@@ -1,4 +1,5 @@
 import { skillProcedureIssues } from '../../services/validation/SkillElementValidator.js';
+import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import { prepareCreationName } from '../../storage/ElementNameKeys.js';
 /**
  * FIX: DMCP-SEC-006 - Security audit suppression
@@ -457,7 +458,10 @@ function createDisplayName(name: string): string {
   if (!validatedName || !VALIDATION_PATTERNS.SAFE_NAME.test(eligible)) {
     refuseElementRequest('name', 'Invalid element name: empty or contains invalid characters');
   }
-  return validatedName;
+  // Managers run authored script checks before folding. A folded Cyrillic
+  // spelling can contain Latin letters absent from the original request.
+  return name !== validatedName && !UnicodeValidator.hasMixedScripts(name) && UnicodeValidator.hasMixedScripts(validatedName)
+    ? name : validatedName;
 }
 
 export async function createElement(context: ElementCrudContext, args: CreateElementArgs) {

@@ -440,8 +440,7 @@ export class TemplateManager extends BaseElementManager<Template> {
   }
 
   private sanitizeMetadataText(value: unknown, maxLength: number): string {
-    const normalized = UnicodeValidator.normalize(value).normalizedContent;
-    return sanitizeInput(typeof normalized === 'string' ? normalized : '', maxLength);
+    return typeof value === 'string' ? sanitizeInput(UnicodeValidator.normalizeProse(value), maxLength) : '';
   }
 
   private sanitizeMetadata(data: any): Partial<TemplateMetadata> {

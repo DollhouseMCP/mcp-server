@@ -9,7 +9,7 @@ import { DatabaseStorageLayer } from '../../../src/storage/DatabaseStorageLayer.
 import { canonicalElementName } from '../../../src/storage/ElementNameKeys.js';
 import { cleanupAllTestData, closeTestDb, ensureTestUser, getTestDb } from './test-db-helpers.js';
 
-const names = ['  Beta Persona  ', 'Cafe\u0301 Persona', 'Control\u0001 Persona'];
+const names = ['  Beta Persona  ', 'Cafe\u0301 Persona'];
 afterAll(closeTestDb);
 describe.each(['file', 'database'])('%s source persona identity gate', backend => {
   let env: Awaited<ReturnType<typeof createIntegrationContainer>>;
@@ -34,20 +34,19 @@ describe.each(['file', 'database'])('%s source persona identity gate', backend =
     expect(await manager.list()).toEqual([]);
   });
 
-  it('characterizes HEAD ordinary preparation for an escaped zero-width name', async () => {
+  it.each(['Zero\\u200bWidth Persona', 'Control\\u0001 Persona'])('refuses escaped marks in %s before ordinary preparation', async name => {
     const manager = env.container.resolve<ElementManagerLookup>('ElementManagerLookup').managerFor(ElementType.PERSONA);
-    const name = 'Zero\u200bWidth Persona';
-    const source = `---\nname: ${JSON.stringify(name).replaceAll('\u200b', '\\u200b')}\ndescription: Identity gate\ninstructions: Follow the contract\n---\nReference body\n`;
-    const { element: written } = await manager.writeOrdinaryDefinitionContent(source, { kind: 'create', path: 'ordinary.md' });
-    expect(written.metadata.name).toBe(canonicalElementName(name));
-    expect((await manager.findByName(canonicalElementName(name)))?.metadata.name).toBe(canonicalElementName(name));
+    const source = '---\nname: "' + name + '"\ndescription: Identity gate\ninstructions: Follow the contract\n---\nReference body\n';
+    await expect(manager.writeOrdinaryDefinitionContent(source, { kind: 'create', path: 'ordinary.md' })).rejects.toThrow('Malicious YAML');
+    await expect(manager.writeDefinitionContent(source, { kind: 'create', path: 'identity.md' })).rejects.toThrow('Malicious YAML');
+    expect(await manager.list()).toEqual([]);
   });
 
   it('refuses an escaped zero-width runtime name before publication', async () => {
     const manager = env.container.resolve<ElementManagerLookup>('ElementManagerLookup').managerFor(ElementType.PERSONA);
     const source = '---\nname: "Zero\\u200bWidth Persona"\ndescription: Identity gate\n---\nBody';
-    expect((manager as any).parseContent(source).data.name).toBe('Zero\u200bWidth Persona');
-    await expect(manager.writeDefinitionContent(source, { kind: 'create', path: 'refused.md' })).rejects.toThrow('malicious YAML');
+    expect(() => (manager as any).parseContent(source)).toThrow('Malicious YAML');
+    await expect(manager.writeDefinitionContent(source, { kind: 'create', path: 'refused.md' })).rejects.toThrow('Malicious YAML');
     expect(await manager.list()).toEqual([]);
     if (layer) expect(await layer.listSummaries()).toEqual([]);
     else await expect(readFile(path.join(env.portfolioDir, ElementType.PERSONA, 'refused.md'))).rejects.toMatchObject({ code: 'ENOENT' });

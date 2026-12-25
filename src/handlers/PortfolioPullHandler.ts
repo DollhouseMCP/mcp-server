@@ -10,7 +10,7 @@ import { PortfolioPullAbortedError, pullFailureDetail, safePullFailureReason, ca
  * Supports multiple sync modes (additive, mirror, backup) and dry-run.
  */
 
-import { ElementIndeterminateError, READ_FAILURE_REASONS } from '../elements/base/ElementReadError.js';
+import { ElementIndeterminateError, ElementReadError, formatReadFailures } from '../elements/base/ElementReadError.js';
 import type { CollectionReport } from '../elements/base/CollectionReport.js';
 import { PortfolioRepoManager } from '../portfolio/PortfolioRepoManager.js';
 import { GitHubPortfolioIndexer } from '../portfolio/GitHubPortfolioIndexer.js';
@@ -18,7 +18,7 @@ import { PortfolioManager } from '../portfolio/PortfolioManager.js';
 import { PortfolioIndexManager } from '../portfolio/PortfolioIndexManager.js';
 import { ElementType } from '../portfolio/types.js';
 import { logger } from '../utils/logger.js';
-import { PortfolioSyncComparer, SyncMode, SyncAction, type SyncActions } from '../sync/PortfolioSyncComparer.js';
+import { inventoryFailureReason, PortfolioSyncComparer, SyncMode, SyncAction, type SyncActions } from '../sync/PortfolioSyncComparer.js';
 import { PortfolioDownloader } from '../sync/PortfolioDownloader.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
@@ -56,11 +56,13 @@ export interface PortfolioPullHandlerDependencies {
   managerLookup: ElementManagerLookup;
 }
 
+function pullLogError(error: unknown): unknown {
+  return error instanceof ElementReadError ? formatReadFailures(error) : error;
+}
+
 function logIdentity(name: string): string {
   return JSON.stringify(name).replaceAll(/[\p{Cf}\p{Zl}\p{Zp}]/gu, c => String.raw`\u` + (c.codePointAt(0) ?? 0).toString(16).padStart(4, '0'));
 }
-
-const safeInventoryReasons = new Set<string>(Object.values(READ_FAILURE_REASONS));
 
 function isCurrent(reason?: string): reason is 'up to date' | 'up-to-date' {
   return reason === 'up to date' || reason === 'up-to-date';
@@ -95,7 +97,7 @@ export class PortfolioPullHandler {
   private preparedPull?: Readonly<{ mode: SyncMode; username: string; repository: string;
     totalElements: number; localCount: number; actions: SyncActions }>;
 
-  /** Guard BOTH before either direction mutates; retain only copied primitive decisions. */
+  /** Guard BOTH before either direction mutates; retain copied decisions and immutable verified issues. */
   async preflightCombinedPull(options: PullOptions, token: string): Promise<void> {
     this.assertMemoryOperation();
     if (!this.memoryOperation) throw new Error('Authentic selected portfolio pull operation required');
@@ -299,7 +301,7 @@ export class PortfolioPullHandler {
       
     } catch (error) {
       if (this.memoryOperation) throw pullFinalizationFailure(error, completed);
-      logger.error('Portfolio pull failed', { error });
+      logger.error('Portfolio pull failed', { error: pullLogError(error) });
       const detail = pullFailureDetail(error, false) || (error instanceof Error ? error.message : String(error));
       return {
         content: [{
@@ -361,7 +363,7 @@ export class PortfolioPullHandler {
     const notice = `${records} local records not compared` + (scopes ? `; ${scopes} type inventories unavailable` : '');
     messages.push(`⚠️ ${notice}.`);
     for (const failure of failures) {
-      const reason = safeInventoryReasons.has(failure.reason) ? failure.reason : READ_FAILURE_REASONS.recordFailed;
+      const reason = inventoryFailureReason(failure);
       messages.push(`Skipped local definition unreadable: ${failure.type}/${displayName(failure.reference || 'collection')} — ${reason}`);
     }
     if (mode === 'mirror' || mode === 'backup') messages.push(`Mirroring incomplete: ${notice}.`);
@@ -462,7 +464,7 @@ export class PortfolioPullHandler {
         this.assertMemoryOperation();
         results.deleted++;
       } catch (error) {
-        logger.error(`Failed to delete ${action.type}/${logIdentity(action.name)}`, { error });
+        logger.error(`Failed to delete ${action.type}/${logIdentity(action.name)}`, { error: pullLogError(error) });
         progressMessages.push(`❌ Failed to delete: ${action.type}/${displayName(action.name)}${pullFailureDetail(error)}`);
       }
     });
@@ -553,7 +555,7 @@ export class PortfolioPullHandler {
         }
         else {
           const action = batch[index];
-          logger.error(`Failed to ${operation} ${action.type}/${logIdentity(action.name)}`, { error: result.reason });
+          logger.error(`Failed to ${operation} ${action.type}/${logIdentity(action.name)}`, { error: pullLogError(result.reason) });
           messages.push(`❌ Failed to ${operation}: ${action.type}/${displayName(action.name)}${pullFailureDetail(result.reason, !!attempts[index].refusedBeforeWrite)}`);
         }
       });

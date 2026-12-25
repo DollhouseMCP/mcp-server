@@ -2,7 +2,26 @@ export type ContentRejectionReason = 'content_too_large' | 'metadata_too_large';
 
 type SourceReason = 'entry_date' | 'memory_controls' | 'malicious_yaml' | 'invalid_yaml_field';
 
+/** Only parser-created evidence survives the file index. Never trust a stored error message. */
+export interface LoadIssue { readonly description: string }
+const verified = new WeakSet<LoadIssue>();
+
+export function loadIssue(description: string): LoadIssue {
+  const issue = Object.freeze({ description });
+  verified.add(issue);
+  return issue;
+}
+
+export function safeDescription(issue?: LoadIssue): string | undefined {
+  return issue && verified.has(issue) ? issue.description : undefined;
+}
+
+export function contentLoadIssue(error: unknown): LoadIssue | undefined {
+  return findRejection(error)?.rejection.issue;
+}
+
 interface ContentRejection {
+  issue?: LoadIssue;
   sourceReason?: SourceReason;
   path: string;
   reason?: ContentRejectionReason;
@@ -12,8 +31,8 @@ interface ContentRejection {
 const contentRejections = new WeakMap<Error, ContentRejection>();
 
 /** Mark only at a byte-derived refusal site, never at a generic catch boundary. */
-export function markContentRejection<T extends Error>(error: T, path = 'metadata', reason?: ContentRejectionReason | {sourceReason: SourceReason}): T {
-  const rejection: ContentRejection = {path};
+export function markContentRejection<T extends Error>(error: T, path = 'metadata', reason?: ContentRejectionReason | {sourceReason: SourceReason}, issue?: LoadIssue): T {
+  const rejection: ContentRejection = {path, issue};
   if (typeof reason === 'string') rejection.reason = reason;
   else if (reason) rejection.sourceReason = reason.sourceReason;
   contentRejections.set(error, rejection);

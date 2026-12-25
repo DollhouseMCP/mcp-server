@@ -179,7 +179,9 @@ export class Ensemble extends BaseElement implements IElement {
     const sanitizedMetadata: Partial<EnsembleMetadata> = {
       ...metadata,
       name: Ensemble.sanitizeMetadataText(metadata.name, 100),
-      description: Ensemble.sanitizeMetadataText(metadata.description, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH)
+      description: metadata.description
+        ? sanitizeInput(UnicodeValidator.normalizeProse(metadata.description), SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH)
+        : metadata.description
     };
 
     // Validate activation strategy

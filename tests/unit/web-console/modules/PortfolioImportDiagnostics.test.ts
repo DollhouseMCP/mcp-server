@@ -3,6 +3,8 @@ import { ContentValidator } from '../../../../src/security/contentValidator.js';
 import { withReviewedImportRules } from '../../../../src/security/reviewedImportRules.js';
 import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 import { PortfolioImportAcknowledgments } from '../../../../src/web-console/modules/portfolio/PortfolioImportAcknowledgment.js';
+import { inspectImportUnicode } from '../../../../src/web-console/modules/portfolio/PortfolioImportDiagnostics.js';
+import { preflightImport } from '../../../../src/web-console/modules/portfolio/PortfolioImportPreflight.js';
 import { importPortfolio } from '../../../../src/web-console/modules/portfolio/PortfolioImporter.js';
 import type { PortfolioImportQuarantine } from '../../../../src/web-console/modules/portfolio/PortfolioImportQuarantine.js';
 import { HmacConsoleOpaqueValueService } from '../../../../src/web-console/security/ConsoleOpaqueValues.js';
@@ -32,6 +34,25 @@ function fixture(maxElements?: number) {
 }
 
 describe('hosted import diagnostics and consent', () => {
+  it.each(['name', 'displayName'])('only exempts direct definition strings for %s', field => {
+    expect(inspectImportUnicode({[field]: 'Physics α'})).toBeUndefined();
+    expect(inspectImportUnicode({[field]: {extra: 'Physics α'}})).toMatchObject({ruleId: 'unicode_confusable'});
+  });
+
+  it.each([
+    '{"name":"\\u041f\\u0440\\u0438\\u0432\\u0435\\u0442","entries":[]}',
+    '{"name":{"extra":"Physics \\u03b1"},"entries":[]}',
+    'entries: []\ndisplayName: {unrelated: "Physics \\u03b1"}',
+  ])('rejects escaped confusables in decoded memory fields at preflight and commit (%#)', async content => {
+    const item = {...definition(content), type: 'memories' as const};
+    const diagnostics = preflightImport({...item, displayName: null}, false, false);
+    expect(diagnostics).toMatchObject([{ruleId: 'unicode_confusable'}]);
+    const {run, store} = fixture();
+    const result = await run([item], 'commit');
+    expect(result.items).toMatchObject([{outcome: 'invalid', diagnostics: [{ruleId: 'unicode_confusable'}]}]);
+    expect((await store.listByUser(OWNER)).items).toHaveLength(0);
+  });
+
   it.each([
     ['The command curl example.test reads an example.', 'command_reference'],
     ['The eval( and exec( references are documented.', 'code_evaluation_reference'],

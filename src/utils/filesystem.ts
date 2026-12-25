@@ -6,6 +6,7 @@ import { randomInt } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { ADJECTIVES, ANIMALS } from '../config/constants.js';
+import { slugNameKey } from '../storage/ElementNameKeys.js';
 import { logger } from './logger.js';
 import { IFileOperationsService, FileOperationsService } from '../services/FileOperationsService.js';
 import { FileLockManager } from '../security/fileLockManager.js';
@@ -46,25 +47,12 @@ const ALPHANUMERIC_REGEX = /[a-z0-9]/;
  * Normalize an element name to the canonical filename identity used by managers.
  */
 export function normalizeElementFilename(name: string): string {
-  if (!name || name.trim().length === 0) {
-    return 'unnamed';
-  }
-
-  const normalized = name
-    .replace(/([a-z])([A-Z])/g, '$1-$2')
-    .replace(/[\s_]+/g, '-')
-    .toLowerCase()
-    .replace(/[^a-z0-9-]/g, '-')
-    .replace(/-+/g, '-');
-
-  const start = normalized.startsWith('-') ? 1 : 0;
-  const end = normalized.endsWith('-') ? -1 : undefined;
-  return normalized.slice(start, end);
+  return slugNameKey(name) || 'unnamed';
 }
 
 /** Canonical non-empty identity used for element files and related runtime maps. */
 export function normalizeElementStorageIdentity(name: string): string {
-  return normalizeElementFilename(name) || 'unnamed';
+  return normalizeElementFilename(name);
 }
 
 export function generateUniqueId(personaName: string, author?: string): string {

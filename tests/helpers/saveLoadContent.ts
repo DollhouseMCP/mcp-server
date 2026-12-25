@@ -475,10 +475,6 @@ export function saveLoadCases(setup: (env: IntegrationContainer) => Promise<Read
         element_type: type, element_name: requested, metadata: {name: 'unrelated'},
         description: 'Name normalization fixture', instructions: 'Follow the steps.', content: 'Some text.',
       }});
-      if (type === ElementType.AGENT && (stored.includes('é') || stored.includes('𝐂'))) {
-        expect(result).toMatchObject({success: false, issues: [{path: 'name'}]});
-        return;
-      }
       expect(result).toMatchObject({success: true});
       manager.clearCache();
       expect((await manager.findForUpdate(requested))?.element.metadata.name).toBe(stored);

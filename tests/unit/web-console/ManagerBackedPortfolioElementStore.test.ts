@@ -1,3 +1,4 @@
+import { slugNameKey } from '../../../src/storage/ElementNameKeys.js';
 import { PortfolioElementRequestValidationError } from '../../../src/web-console/stores/IPortfolioElementStore.js';
 import { SECURITY_LIMITS } from '../../../src/security/constants.js';
 import { SecureYamlParser } from '../../../src/security/secureYamlParser.js';
@@ -43,6 +44,16 @@ describe('ManagerBackedPortfolioElementStore', () => {
     }
   });
 
+
+  it('writes distinct multilingual filenames from the display spelling', async () => {
+    const store = createRealStore(cleanupDirs);
+    await expect(store.create(elementInput('skills', 'Аdmin', 'Follow these instructions', { description: 'Mixed script' })))
+      .rejects.toThrow(/Mixed script/u);
+    for (const name of ['東京 Notes', '大阪 Notes', 'café', 'Привет мир', 'λόγος']) {
+      await store.create(elementInput('skills', name, 'Follow these instructions', { description: 'Multilingual example' }));
+      expect(fs.existsSync(path.join(cleanupDirs[0], 'skills', slugNameKey(name) + '.md'))).toBe(true);
+    }
+  });
 
   it('preserves console validation errors and HTTP detail from a real manager-backed read', async () => {
     const store = createRealStore(cleanupDirs);

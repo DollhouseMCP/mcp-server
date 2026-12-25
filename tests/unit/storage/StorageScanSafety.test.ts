@@ -59,7 +59,13 @@ it.each(['element', 'memory'] as const)('preserves the parse reason for an unind
   await fs.writeFile(path.join(f.root, file), kind === 'memory' ? 'metadata: [unfinished' : '---\nname: [unfinished\n---\nBody');
   await f.layer.scan();
   const reason = f.layer['getState']().table.unindexed().get(file)?.reason;
-  expect(reason).toMatch(/unexpected end|flow collection/);
+  if (kind === 'memory') {
+    expect(reason).toContain('content is not valid memory YAML');
+    expect(reason).not.toContain('unfinished');
+  } else {
+    expect(reason).toContain('content is not valid YAML');
+    expect(reason).not.toContain('unfinished');
+  }
   expect(reason).not.toContain(f.root);
 });
 afterEach(async () => {

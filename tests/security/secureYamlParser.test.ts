@@ -15,6 +15,16 @@ describe('SecureYamlParser', () => {
   });
 
   describe('parse', () => {
+    it('keeps quoted anchor labels out of all security events and the refusal', () => {
+      const events = jest.spyOn(SecurityMonitor, 'logSecurityEvent');
+      try {
+        const input = '---\ndescription: "&PrivateFixture *PrivateFixture"\n---\nBody';
+        expect(() => SecureYamlParser.parse(input)).toThrow('Malicious YAML content detected');
+        expect(events).toHaveBeenCalledWith(expect.objectContaining({metadata: {patternType: 'CIRCULAR_REFERENCE'}}));
+        expect(JSON.stringify(events.mock.calls)).not.toContain('PrivateFixture');
+      } finally { events.mockRestore(); }
+    });
+
     it.each([new Error('listener failed'), new RangeError('listener exhausted'), Object.assign(new Error('sink unavailable'), { code: 'EIO' })])(
       'propagates non-YAML warning operation errors unchanged: %s', failure => {
         const original = SecurityMonitor.logSecurityEvent;
@@ -80,22 +90,22 @@ Content`;
     });
 
     it('passes the merged default YAML bound to structure validation', () => {
-      const validateStructure = jest.spyOn(ContentValidator, 'validateYamlStructure');
+      const validateStructure = jest.spyOn(ContentValidator, 'yamlPreflight');
 
       SecureYamlParser.parse('---\nname: Test\n---', { contentContext: 'skill' });
 
-      expect(validateStructure).toHaveBeenCalledWith('name: Test', 64 * 1024);
+      expect(validateStructure).toHaveBeenCalledWith('name: Test', 64 * 1024, 'structure-only');
     });
 
     it('passes a caller YAML bound to structure validation', () => {
-      const validateStructure = jest.spyOn(ContentValidator, 'validateYamlStructure');
+      const validateStructure = jest.spyOn(ContentValidator, 'yamlPreflight');
 
       SecureYamlParser.parse('---\nname: Test\n---', {
         contentContext: 'skill',
         maxYamlSize: 1024,
       });
 
-      expect(validateStructure).toHaveBeenCalledWith('name: Test', 1024);
+      expect(validateStructure).toHaveBeenCalledWith('name: Test', 1024, 'structure-only');
     });
 
     describe('malicious YAML detection', () => {

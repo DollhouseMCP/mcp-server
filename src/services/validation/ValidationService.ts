@@ -189,7 +189,8 @@ export class ValidationService {
     let cleaned = name?.eligible ?? sanitizeInput(input, maxLength);
 
     if (!options.skipUnicode) {
-      const unicodeResult = name?.unicode ?? this.normalizeUnicode(cleaned);
+      const checked = options.fieldType === 'description' ? UnicodeValidator.withoutDirectionMarks(cleaned) : cleaned;
+      const unicodeResult = name?.unicode ?? this.normalizeUnicode(checked);
       cleaned = name?.eligible ?? unicodeResult.normalizedContent;
       this.collectUnicodeWarnings(unicodeResult, warnings);
     }
@@ -205,6 +206,8 @@ export class ValidationService {
       errors.push(this.invalidInputMessage(cleaned, options));
       return { isValid: false, errors, warnings };
     }
+
+    if (options.fieldType === 'description') cleaned = UnicodeValidator.restoreProseMarks(sanitizeInput(input, maxLength), cleaned);
 
     // Validation success is the normal path — only failures need logging.
     // Failures throw errors with full context upstream.
@@ -345,8 +348,9 @@ export class ValidationService {
     // VALIDATE the sanitized result
     // Use provided pattern or default to SAFE_NAME which allows Unicode letters
     const pattern = options.pattern ?? VALIDATION_PATTERNS.SAFE_NAME;
-    if (!pattern.test(sanitized)) {
-      errors.push(this.invalidMetadataMessage(pattern, sanitized, fieldName));
+    const checked = fieldName === 'description' ? UnicodeValidator.withoutDirectionMarks(sanitized) : sanitized;
+    if (!pattern.test(checked)) {
+      errors.push(this.invalidMetadataMessage(pattern, checked, fieldName));
       return { isValid: false, errors, warnings, fieldName };
     }
 

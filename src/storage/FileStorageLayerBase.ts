@@ -1,7 +1,7 @@
 /** Shared file I/O lifecycle; FileStateTable owns every record and publication rule. */
 import { sanitizeStorageError } from './StorageScanError.js';
 import { acceptedExtensions, couldHoldElementName } from './ElementNameKeys.js';
-import { isContentRejection } from '../security/contentRejection.js';
+import { contentLoadIssue, isContentRejection } from '../security/contentRejection.js';
 import { PathValidator, type PathRefusalDetail, pathRefusalDetail } from '../security/pathValidator.js';
 import { ValidationError } from '../security/errors.js';
 import { assertUnsanitizedReference } from '../security/InputValidator.js';
@@ -36,7 +36,7 @@ function failureOf(error: unknown, root: string, relativePath: string): FailureE
   const safe = sanitizeStorageError(error, root, path.join(root, relativePath));
   return { reason: safe instanceof Error ? safe.message : String(safe),
     name: error instanceof Error ? error.name : typeof error,
-    ...(isContentRejection(error) ? { contentRejected: true as const } : {}),
+    ...(isContentRejection(error) ? { contentRejected: true as const, loadIssue: contentLoadIssue(error) } : {}),
     ...(code === undefined ? {} : { code }) };
 }
 export abstract class FileStorageLayerBase<S extends DirScanState = DirScanState> implements IStorageLayer {

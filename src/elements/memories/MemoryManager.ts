@@ -425,6 +425,10 @@ export class MemoryManager extends BaseElementManager<Memory> {
       maxSourceLength: MEMORY_CONSTANTS.MAX_YAML_SIZE, maxMetadataLength: MEMORY_CONSTANTS.MAX_YAML_SIZE };
   }
 
+  protected override parseStoredContent(source: string): ParsedMemoryData {
+    return this.reader.parseStoredContent(source);
+  }
+
   protected override parseContent(content: string): ParsedMemoryData {
     return this.reader.parseContent(content);
   }
@@ -868,7 +872,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
       if (!selected) throw new Error(`Memory '${name}' not found. Use list_elements to see available memories.`);
       const path = selected.reference;
       const content = await this.readUpgradeContent(path);
-      const memory = await this.hydrateDefinitionFromContent(content, path, { suppressLoadPolicy: true });
+      const memory = await this.hydrateDefinitionFromContent(content, path, { stored: true, suppressLoadPolicy: true });
       memory.setFilePath(path);
       if (this.upgradeTargetKey() !== target) throw new MemoryDrainRefusedError('Memory owner changed during hydration');
       // The index keeps a memory's stored (raw) name; hydration carries its canonical form.
@@ -1023,9 +1027,12 @@ export class MemoryManager extends BaseElementManager<Memory> {
     }
     const snapshot = await this.readGuardedSnapshot(locator, tenant, contextRoot, tenantRoot, mode === 'lookup');
     if (!snapshot) return undefined;
-    const memory = await this.hydrateDefinitionFromContent(snapshot.content, locator, { suppressLoadPolicy: true });
+    let definition: ParsedMemoryData | undefined;
+    const memory = await this.hydrateDefinitionFromContent(snapshot.content, locator, {
+      stored: true, suppressLoadPolicy: true,
+      captureDefinition: mode === 'lookup' ? parsed => { definition = structuredClone(parsed); } : undefined,
+    });
     memory.setFilePath(locator);
-    const definition = mode === 'lookup' ? this.parseContent(snapshot.content) : undefined;
     if (definition) {
       const metadata = (definition.data.metadata ?? definition.data) as Record<string, unknown>;
       const rawName = metadata?.name;

@@ -860,17 +860,20 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
     // SECURITY: Phase 4.7 - CRITICAL FIX: Validate BEFORE sanitization
     // If we sanitize first, malicious patterns get removed before detection!
     // Detection order: Unicode normalize → Threat detect → Sanitize → Accept
-    const nameValidation = ContentValidator.validateAndSanitize(nameUnicode.normalizedContent);
+    const folded = nameUnicode.normalizedContent;
+    const nameValidation = name !== folded && !UnicodeValidator.hasMixedScripts(name) && UnicodeValidator.hasMixedScripts(folded)
+      ? ContentValidator.validateFoldedName(folded)
+      : ContentValidator.validateAndSanitize(folded);
     if (!nameValidation.isValid) {
       throw new Error(`Name contains prohibited content: ${nameValidation.detectedPatterns?.join(', ')}`);
     }
 
-    const descValidation = ContentValidator.validateAndSanitize(descUnicode.normalizedContent);
+    const descValidation = ContentValidator.validateProse(UnicodeValidator.normalizeProse(description));
     if (!descValidation.isValid) {
       throw new Error(`Description contains prohibited content: ${descValidation.detectedPatterns?.join(', ')}`);
     }
 
-    const instructionsValidation = ContentValidator.validateAndSanitize(instructionsUnicode.normalizedContent);
+    const instructionsValidation = ContentValidator.validateProse(UnicodeValidator.normalizeProse(instructions));
     if (!instructionsValidation.isValid) {
       // SECURITY: Phase 4.4 - Log validation failures
       SecurityMonitor.logSecurityEvent({

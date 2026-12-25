@@ -45,7 +45,7 @@ export class FrontmatterParser {
     const sourceName = importName !== undefined && blank ? importName : data.name;
     const normalizedName = storedElementName(sourceName, elementType, stem);
     const normalizedDescription = typeof data.description === 'string'
-      ? FrontmatterParser.normalizeText(data.description)
+      ? UnicodeValidator.normalizeProse(data.description)
       : '';
     const normalizedVersion = typeof data.version === 'string'
       ? FrontmatterParser.normalizeText(data.version)

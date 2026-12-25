@@ -124,7 +124,7 @@ describe('Memory Injection Protection', () => {
 
     it('should sandbox untrusted content in display', async () => {
       // Add content that will be marked untrusted
-      const suspiciousContent = 'Normal content with hidden Unicode \u202E direction override';
+      const suspiciousContent = 'Normal content with a \u200F direction mark';
 
       // FIX #1315: Content is created (not rejected)
       const entry = await memory.addEntry(suspiciousContent);
@@ -204,27 +204,20 @@ describe('Memory Injection Protection', () => {
   });
 
   describe('Unicode and Encoding Attacks', () => {
-    // FIX #1315: Unicode attacks now created as UNTRUSTED
-    it('should create bidirectional text attacks as UNTRUSTED', async () => {
-      const bidiAttacks = [
-        'Normal text \u202E reversed text attack',
-        'Safe \u202D\u202C control characters',
-        '\u200F\u200E Hidden direction markers'
-      ];
-
-      for (const attack of bidiAttacks) {
-        const entry = await memory.addEntry(attack);
-        expect(entry).toBeDefined();
-        expect(entry.trustLevel).toBe(TRUST_LEVELS.UNTRUSTED);
-      }
-    });
+    it.each(['Normal text \u202E reversed text attack', 'Safe \u202D\u202C control characters'])(
+      'rejects directional formatting before storing entry %#', async attack => {
+        await expect(memory.addEntry(attack)).rejects.toThrow(/bidirectional/u);
+        expect(memory.getEntries().size).toBe(0);
+      });
 
     it('should handle zero-width character attacks', async () => {
       // Zero-width characters can be used to hide malicious content
       const zeroWidthAttack = 'Nor\u200Bmal\u200Ctext\u200Dwith\uFEFFhidden';
+      await expect(memory.addEntry(zeroWidthAttack)).rejects.toThrow(/control characters/u);
+      expect(memory.getEntries().size).toBe(0);
 
       // FIX #1315: Created as UNTRUSTED
-      const entry = await memory.addEntry(zeroWidthAttack);
+      const entry = await memory.addEntry(zeroWidthAttack.replace('\uFEFF', ''));
       expect(entry.content).toBeDefined();
       expect(entry.trustLevel).toBe(TRUST_LEVELS.UNTRUSTED);
     });

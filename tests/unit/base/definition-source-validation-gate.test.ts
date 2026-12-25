@@ -65,6 +65,32 @@ it('agent source gate validates the supported pure-YAML metadata frame', async (
   await expect(sourceGate(ElementType.AGENT, frame(name))).rejects.toThrow();
 });
 
+it.each(['\0', '\u0081', '\u0085', '\u2028', '\u2029', '\uFEFF', '\u202E'])(
+  'rejects raw memory body controls before hydration and publication %j', async control => {
+    const manager = owners.lookup.managerFor(ElementType.MEMORY);
+    const reader = manager as unknown as {parseContent(source: string): unknown; parseStoredContent(source: string): {content: string}};
+    const check = jest.spyOn(SecureYamlParser, 'checkBody');
+    for (const fence of ['---\n', '']) {
+      const source = '---\nname: Probe\ndescription: Safe\n' + fence + 'a' + control + 'b';
+      expect(() => reader.parseContent(source)).toThrow();
+      expect(reader.parseStoredContent(source).content).toContain('ab');
+      check.mockClear();
+      const attempt = {};
+      await expect(manager.writeDefinitionContent(source, {kind: 'create', path: 'probe.yaml'}, attempt)).rejects.toThrow();
+      expect(attempt).toMatchObject({refusedBeforeWrite: true});
+      expect(check).toHaveBeenCalledWith(expect.stringContaining(control), 'memory');
+    }
+  });
+
+it.each(['می‌خواهم', '👨‍👩', 'a\u200eb', '✈️', 'a\tb\r\nc'])('accepts memory body text %j before cleanup', async body => {
+  const manager = owners.lookup.managerFor(ElementType.MEMORY);
+  const source = '---\nname: Probe\ndescription: Safe\n---\n' + body;
+  expect((await sourceGate(ElementType.MEMORY, source)).content).toBe(body);
+  expect(manager['parseContent']('---\n' + body).content).toContain(body);
+  await manager.writeDefinitionContent(source, {kind: 'create', path: 'probe.yaml'});
+  expect(await readFile(path.join(directory, ElementType.MEMORY, 'probe.yaml'), 'utf8')).toBe(source);
+});
+
 it.each(['pure', 'legacy'])('memory %s loader exposes the control fields the source gate must validate', async form => {
   const manager = owners.lookup.managerFor(ElementType.MEMORY) as unknown as {
     parseContent(content: string): { data: Record<string, unknown>; content: string };

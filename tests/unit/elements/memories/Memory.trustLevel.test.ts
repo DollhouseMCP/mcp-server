@@ -57,8 +57,8 @@ describe('Memory Trust Levels', () => {
       expect(entry.trustLevel).toBe(TRUST_LEVELS.UNTRUSTED);
     });
 
-    it('should assign UNTRUSTED to entries with Unicode attacks', async () => {
-      const unicodeAttack = '\u202E\u202D\u202Ctest'; // Direction override
+    it('should assign UNTRUSTED to entries with direction marks', async () => {
+      const unicodeAttack = '\u200F\u200Etest';
       const entry = await memory.addEntry(unicodeAttack);
 
       expect(entry.trustLevel).toBe(TRUST_LEVELS.UNTRUSTED);

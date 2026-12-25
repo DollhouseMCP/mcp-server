@@ -1,4 +1,4 @@
-import { ElementReadError } from '../../../elements/base/ElementReadError.js';
+import { ElementReadError, elementReadFailure, formatReadFailures } from '../../../elements/base/ElementReadError.js';
 import type { CollectionFailure } from '../../../elements/base/CollectionReport.js';
 import { logger } from '../../../utils/logger.js';
 import {
@@ -64,26 +64,19 @@ export function classifyPortfolioExportFailure(error: unknown): PortfolioExportF
   return 'read_failed';
 }
 
-function logExportFailure(reference: string | undefined, reason: PortfolioExportFailureReason, error: unknown): void {
-  logger.warn('[PortfolioExport] element could not be exported', {
-    reference,
-    reason,
-    errorName: error instanceof Error ? error.name : typeof error,
-    errorDetail: error instanceof Error ? error.message : String(error),
-  });
-}
-
 function exportFailure(
   reference: string | undefined,
   name: string | undefined,
   reason: PortfolioExportFailureReason,
   error: unknown,
 ): PortfolioExportFailureDto {
-  logExportFailure(reference, reason, error);
-  return { reference, name, reason };
+  const read = error instanceof PortfolioElementUnreadableError ? elementReadFailure(error.cause, reference) : error;
+  const details = read instanceof ElementReadError ? formatReadFailures(read, reference) : undefined;
+  logger.warn('[PortfolioExport] element could not be exported', {reference, reason, details});
+  return { reference, name, reason, ...(details ? {details} : {}) };
 }
 
-/** Converts incomplete-listing failures into safe DTOs (raw messages are logged, never returned). */
+/** Converts incomplete-listing failures into safe DTOs without logging parser or storage messages. */
 export function toListingFailureDtos(failures: readonly CollectionFailure[]): PortfolioExportFailureDto[] {
   return failures.map(failure => exportFailure(
     failure.reference,

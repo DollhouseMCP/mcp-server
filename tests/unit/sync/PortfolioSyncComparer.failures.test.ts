@@ -1,5 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 import { PortfolioSyncComparer } from '../../../src/sync/PortfolioSyncComparer.js';
+import { loadIssue } from '../../../src/security/contentRejection.js';
 import { ElementType } from '../../../src/portfolio/types.js';
 import { ElementUnreadableError } from '../../../src/elements/base/ElementReadError.js';
 
@@ -40,4 +41,20 @@ it('reports the classified first failure reason, without a raw parser cause', ()
   const result = run('backup', {items: [], complete: false, authoritative: true, failures: [{reference: 'x.md', error}]});
   expect(result.localFailures[0].reason).toBe('Definition content could not be read or validated');
   expect(JSON.stringify(result)).not.toContain('secret raw YAML');
+});
+
+it('keeps only verified field reasons in the sync plan', () => {
+  const verified = loadIssue('description contains a blocked pattern');
+  const failures = [verified, {description: 'private field text'}].map((issue, index) => {
+    const reference = index + '.md';
+    const error = new ElementUnreadableError('private diagnostic', {
+      failures: [{reference, reason: 'private parser error', loadIssue: issue}],
+    });
+    return {reference, error};
+  });
+  const result = run('backup', {items: [], complete: false, authoritative: true, failures});
+  expect(result.localFailures[0].loadIssue).toBe(verified);
+  expect(result.localFailures[0].reason).toBe(verified.description);
+  expect(result.localFailures[1].reason).toBe('Definition could not be read or validated');
+  expect(JSON.stringify(result)).not.toContain('private');
 });

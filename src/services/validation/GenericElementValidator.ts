@@ -23,6 +23,7 @@ import { SECURITY_LIMITS } from '../../security/constants.js';
 import { ContentValidator, type ContentValidatorOptions } from '../../security/contentValidator.js';
 import type { ElementRequestIssue } from './ElementRequestValidationError.js';
 import { contentRejectionIssue, markContentRejection } from '../../security/contentRejection.js';
+import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import { InputNormalizer } from '../../security/InputNormalizer.js';
 import type {
   ElementValidationOptions,
@@ -88,7 +89,8 @@ export class GenericElementValidator implements ElementValidator {
   private normalizeRequestInput(record: Record<string, unknown>) {
     // Raw type-owned fields are judged by their type rule, including stored-echo exemptions.
     return InputNormalizer.normalize(Object.fromEntries(Object.entries(record)
-      .filter(([field]) => !this.rawTypeFields.includes(field))));
+      .filter(([field]) => !this.rawTypeFields.includes(field))
+      .map(([field, value]) => [field, typeof value === 'string' ? ContentValidator.proseFieldValue(field, value) : value])));
   }
 
   private requestTypeInput(normalized: Record<string, unknown>, raw: Record<string, unknown>): Record<string, unknown> {
@@ -175,7 +177,7 @@ export class GenericElementValidator implements ElementValidator {
     // STEP 4: VALIDATE the normalized data
     const record = normalized.data as Record<string, unknown>;
 
-    this.appendRequestResult(await this.validateRequestName(record.name, options), 'name', errors, warnings, issues);
+    this.appendRequestResult(await this.validateRequestName(record.name, (data as Record<string, unknown>).name, options), 'name', errors, warnings, issues);
     this.appendRequestResult(this.validateDescription(record.description), 'description', errors, warnings, issues);
 
     if (!options?.skipContentValidation && record.content === undefined && record.instructions === undefined
@@ -260,7 +262,7 @@ export class GenericElementValidator implements ElementValidator {
 
     // STEP 4: VALIDATE the projected changes
 
-    await this.validateChangedScalarFields(changeRecord, errors, warnings, issues, element as Record<string, unknown>, options);
+    await this.validateChangedScalarFields(changeRecord, errors, warnings, issues, element as Record<string, unknown>, options, requestChanges.name);
     await this.validateContentFields(changeRecord, options, errors, warnings, undefined, issues);
 
     if (changeRecord.triggers !== undefined && changeRecord.triggers !== null) {
@@ -372,10 +374,10 @@ export class GenericElementValidator implements ElementValidator {
     errors: string[],
     warnings: string[],
     issues: ElementRequestIssue[],
-    element: Record<string, unknown>, options?: ElementValidationOptions
+    element: Record<string, unknown>, options?: ElementValidationOptions, authoredName?: unknown
   ): Promise<void> {
     if (isChangedRequestName(element, changes.name)) {
-      this.appendRequestResult(await this.validateRequestName(changes.name, options), 'name', errors, warnings, issues);
+      this.appendRequestResult(await this.validateRequestName(changes.name, authoredName, options), 'name', errors, warnings, issues);
     }
     if (changes.description !== undefined && changes.description !== null) {
       this.appendRequestResult(this.validateDescription(changes.description), 'description', errors, warnings, issues);
@@ -523,10 +525,16 @@ export class GenericElementValidator implements ElementValidator {
   /**
    * Validate element name
    */
-  private validateRequestName(name: unknown, options?: ElementValidationOptions): Promise<ValidationResult> {
-    return options?.namePolicy === 'round-trip'
-      ? this.validateContentSecurity(name)
-      : Promise.resolve(this.validateName(name));
+  private validateRequestName(name: unknown, authoredName: unknown, options?: ElementValidationOptions): Promise<ValidationResult> {
+    if (options?.namePolicy !== 'round-trip') return Promise.resolve(this.validateName(name));
+    // The raw request already passed script checks. Folding alone can mix
+    // scripts, so check the resulting name for newly exposed instructions.
+    if (typeof name === 'string' && typeof authoredName === 'string' && !UnicodeValidator.hasMixedScripts(authoredName)
+      && UnicodeValidator.foldLetters(authoredName) === name && UnicodeValidator.hasMixedScripts(name)) {
+      const result = ContentValidator.validateFoldedName(name);
+      return Promise.resolve(result.isValid ? ValidatorHelpers.pass() : ValidatorHelpers.fail(result.detectedPatterns ?? []));
+    }
+    return this.validateContentSecurity(name);
   }
 
   protected validateName(name: unknown): ValidationResult {
@@ -771,9 +779,9 @@ export function collectGatekeeperAuthoringIssues(input: Record<string, unknown> 
 export function validateRawRequestTextFields(record: Record<string, unknown>, type: ElementType, gatekeeperBaseline?: Record<string, unknown>): ValidationResult {
   const issues: ElementRequestIssue[] = [];
   const seen = new WeakSet<object>();
-  const visit = (value: unknown, path: string): void => {
+  const visit = (value: unknown, path: string, field = ''): void => {
     if (typeof value === 'string') {
-      issues.push(...rawTextIssues(value, path, type));
+      issues.push(...rawTextIssues(ContentValidator.proseFieldValue(field, value), path, type));
     } else if (value && typeof value === 'object' && !seen.has(value)) {
       seen.add(value);
       const array = Array.isArray(value);
@@ -781,7 +789,7 @@ export function validateRawRequestTextFields(record: Record<string, unknown>, ty
         const propertyPath = path ? `${path}.${key}` : key;
         const childPath = array ? `${path}[${key}]` : propertyPath;
         if (!array) issues.push(...rawTextIssues(key, childPath, type));
-        visit(child, childPath);
+        visit(child, childPath, key);
       }
     }
   };

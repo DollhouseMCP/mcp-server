@@ -38,6 +38,7 @@ import {
   type HttpTestEnvironment,
   type HttpClientHandle,
 } from '../../../helpers/httpTransportHelper.js';
+import type { IConfirmationStore } from '../../../../src/state/IConfirmationStore.js';
 import { preConfirmAllOperations } from '../../../helpers/portfolioTestHelper.js';
 
 const ENV_STARTUP_TIMEOUT = 20_000;
@@ -60,6 +61,8 @@ describe('element-cache-singleton-leak: LRUCache shared across HTTP sessions', (
       userIdSequence: [USER_A, USER_B],
     });
     preConfirmAllOperations(env.container);
+    // The store serializes writes. Drain the setup confirmations before starting the clients.
+    await env.container.resolve<IConfirmationStore>('ConfirmationStore').persist();
 
     handleA = await connectHttpClient(env.runtime);
     handleB = await connectHttpClient(env.runtime);

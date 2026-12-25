@@ -386,6 +386,24 @@ describe.each(['file', 'database'])('%s nested request paths', backend => {
       expect((yaml.load(saved.content.split('---')[1]) as {goal: unknown}).goal).toEqual(saved.element.metadata.goal);
     });
 
+  it.each(['entries: &loop [*loop]', 'entries: ' + '['.repeat(200) + 'x' + ']'.repeat(200), 'entries: ' + '['.repeat(70) + 'x' + ']'.repeat(70),
+    '"entries[9].content": "hidden\\uFEFFvalue"'])('refuses rejected memory mappings before create and update: %s', async content => {
+    const store = consoleStore();
+    const manager = lookup.managerFor(ElementType.MEMORY);
+    const input = {userId, type: 'memories' as const, name, displayName: null,
+      metadata: {description: 'Safe fixture'}, content, tags: [], now: new Date()};
+    const writes = [jest.spyOn(manager, 'save'), jest.spyOn(manager, 'writeDefinitionContent'), jest.spyOn(manager, 'writeOrdinaryDefinitionContent')];
+    const refusal = {issues: [{path: 'content', reason: 'security_content_rejected'}]};
+    await expect(store.create(input)).rejects.toMatchObject(refusal);
+    for (const write of writes) expect(write).not.toHaveBeenCalled();
+    const original = await store.create({...input, content: 'entries: []'});
+    expect(writes[2]).toHaveBeenCalled();
+    for (const write of writes) write.mockClear();
+    await expect(store.update({userId, type: 'memories', canonicalName: original.canonicalName, content,
+      expectedVersion: original.version, expectedContentHash: original.contentHash, now: new Date()})).rejects.toMatchObject(refusal);
+    for (const write of writes) expect(write).not.toHaveBeenCalled();
+  });
+
   const rawMemoryTexts = [
     {label: 'escaped BOM', text: 'Safe\uFEFFnote'},
     {label: 'bidi override', text: 'Safe\u202Enote'},

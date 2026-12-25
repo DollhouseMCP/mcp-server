@@ -200,11 +200,9 @@ for (const mode of ['filesystem', 'database'] as const) {
         const record = manager.getInvalidElement(identity);
         expect(record).toBeDefined();
         const response = await handler.getElementDetails(identity, 'skills');
-        // As on beta, the details name the invalid definition and its recorded reason, here in its
-        // client-safe form, never the raw definition bytes.
+        expect(record?.clientSafeReason).toBe('content is not valid YAML');
         expect(response.content[0].text).toContain('Skill Invalid');
-        expect(response.content[0].text).toContain(identity);
-        expect(response.content[0].text).toMatch(/Definition (content )?could not be read or validated/u);
+        expect(response.content[0].text).toContain('failed to load (file: ' + identity + '): content is not valid YAML');
         expect(response.content[0].text).not.toContain('name: [unfinished');
         expect(await handler.listElements('skills')).toMatchObject({ warnings: { invalid_elements_count: 1 } });
       });

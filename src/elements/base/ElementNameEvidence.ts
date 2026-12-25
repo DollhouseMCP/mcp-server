@@ -1,8 +1,9 @@
+import { safeDescription } from '../../security/contentRejection.js';
 import { evictChangedReferences, type ElementCache } from './ElementCache.js';
 import type { IElement } from '../../types/elements/IElement.js';
 import path from 'node:path';
 import type { IStorageLayer, UnindexedEntry } from '../../storage/IStorageLayer.js';
-import { couldHoldElementName, resolveNamedCandidateAmong, type NamedCandidate } from '../../storage/ElementNameKeys.js';
+import { legacyFilenameStem, couldHoldElementName, resolveNamedCandidateAmong, type NamedCandidate } from '../../storage/ElementNameKeys.js';
 import { ElementIndeterminateError, READ_FAILURE_REASONS, ambiguousNameError, indexedReadFailure, type ElementReadFailure } from './ElementReadError.js';
 
 export { couldHoldElementName, type NamedCandidate } from '../../storage/ElementNameKeys.js';
@@ -80,7 +81,7 @@ export async function certifyNamedReference(storage: NameEvidenceSource, identif
 
 /** A failed record that could hold the name, carrying whether its content was rejected (typed provenance). */
 function recordFailure(reference: string, failure: UnindexedEntry): ElementReadFailure {
-  return { reference, reason: READ_FAILURE_REASONS.recordFailed, ...(failure.contentRejected ? { contentRejected: true as const } : {}) };
+  return { reference, loadIssue: failure.loadIssue, reason: safeDescription(failure.loadIssue) ?? READ_FAILURE_REASONS.recordFailed, ...(failure.contentRejected ? { contentRejected: true as const } : {}) };
 }
 
 /**
@@ -147,7 +148,9 @@ export function acceptsDirectDefinition(identifier: string, reference: string, n
   filenameOf: (name: string) => string, names: readonly string[] = [identifier]): boolean {
   if (acceptsLoadedDefinition(identifier, reference, name, names)) return true;
   // The derived filename is compared with the reference's own filename, so a sub-folder copy matches too.
-  return identifier === path.basename(reference, path.extname(reference)) && filenameOf(name) === path.basename(reference);
+  if (identifier !== path.basename(reference, path.extname(reference))) return false;
+  const legacy = legacyFilenameStem(name) || 'unnamed';
+  return filenameOf(name) === path.basename(reference) || legacy === identifier;
 }
 
 /**
@@ -180,6 +183,10 @@ export function assertNamedReadEvidence(identifier: string, authoritative: boole
   const matching = [...failures].filter(([reference, failure]) => !reference
     || (absent || failure.shadowsSurvivors !== false) && couldHoldElementName(reference, failure.candidateNames, identifier)
     || absent && failure.unattributed);
+  // Preserve all uncertainty, but show a matching filename before unrelated failed files.
+  const rank = ([reference, failure]: [string, UnindexedEntry]) =>
+    Number(!couldHoldElementName(reference, failure.candidateNames, identifier));
+  matching.sort((left, right) => rank(left) - rank(right));
   if (!authoritative || matching.length) {
     throw new ElementIndeterminateError('Element identity could not be determined', {
       failures: matching.map(([reference, failure]) => recordFailure(reference, failure)),

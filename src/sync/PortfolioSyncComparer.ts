@@ -9,7 +9,9 @@
 
 import { ElementType } from '../portfolio/types.js';
 import { GitHubIndexEntry } from '../portfolio/GitHubPortfolioIndexer.js';
-import { collectionFailuresForName, type CollectionReport } from '../elements/base/CollectionReport.js';
+import { collectionFailuresForName, type CollectionFailure, type CollectionReport } from '../elements/base/CollectionReport.js';
+import { READ_FAILURE_REASONS } from '../elements/base/ElementReadError.js';
+import { safeDescription, type LoadIssue } from '../security/contentRejection.js';
 import { logger } from '../utils/logger.js';
 
 export type SyncMode = 'additive' | 'mirror' | 'backup';
@@ -31,6 +33,22 @@ export interface LocalSyncFailure {
   readonly type: ElementType;
   readonly reference?: string;
   readonly reason: string;
+  readonly loadIssue?: LoadIssue;
+}
+
+const inventoryReasons = new Set<string>(Object.values(READ_FAILURE_REASONS));
+
+/** A comparison can also be supplied by an adapter. Only trust parser evidence or fixed labels. */
+export function inventoryFailureReason(failure: {reason: string; loadIssue?: LoadIssue}): string {
+  return safeDescription(failure.loadIssue) ??
+    (inventoryReasons.has(failure.reason) ? failure.reason : READ_FAILURE_REASONS.recordFailed);
+}
+
+function inventoryFailure(type: ElementType, {reference, error}: CollectionFailure): LocalSyncFailure {
+  const detail = error.failures.find(item => item.reference === reference) ?? error.failures.find(item => !item.reference);
+  const reason = inventoryFailureReason(detail ?? {reason: error.message});
+  const loadIssue = detail?.loadIssue;
+  return {type, reference, reason, ...(safeDescription(loadIssue) ? {loadIssue} : {})};
 }
 
 export interface SyncActions {
@@ -99,7 +117,7 @@ export class PortfolioSyncComparer {
   private excludeUncertifiedActions(actions: SyncActions, reports: ReadonlyMap<ElementType, CollectionReport<unknown>>): void {
     const failures: LocalSyncFailure[] = [];
     for (const [type, report] of reports) {
-      for (const failure of report.failures) failures.push({type, reference: failure.reference, reason: failure.error.failures[0]?.reason ?? failure.error.message});
+      for (const failure of report.failures) failures.push(inventoryFailure(type, failure));
       if (report.authoritative === false || (!report.complete && report.failures.length === 0)) {
         failures.push({type, reason: 'Element index is not authoritative'});
       }

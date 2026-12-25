@@ -6,6 +6,7 @@ import { ElementRequestValidationError, refuseElementRequest } from '../../servi
 import { hasFrontmatterFraming, matchFrontmatterFrame } from '../../security/secureYamlParser.js';
 import type { DefinitionSourceFrame } from '../base/ElementPersister.js';
 import { certifyNamedReference } from '../base/ElementNameEvidence.js';
+import { AgentStateFiles } from './AgentStateFiles.js';
 import { foldedNameKey } from '../../storage/ElementNameKeys.js';
 import { ElementMissingError, identityResolutionFailure } from '../base/ElementReadError.js';
 import type { DeletionReport, ElementDeletionTarget } from '../base/ElementDeletion.js';
@@ -71,7 +72,7 @@ import {
   AgentStateSizeLimitError,
   FileAgentStateStore,
 } from '../../storage/FileAgentStateStore.js';
-import type { IAgentStateStore } from '../../storage/IAgentStateStore.js';
+import type { AgentStateKey, IAgentStateStore } from '../../storage/IAgentStateStore.js';
 
 /**
  * Minimal interface for an element manager resolved by name.
@@ -209,6 +210,7 @@ export interface ExecutionGenerationObservation {
 export class AgentManager extends BaseElementManager<Agent> {
   private readonly stateCache: Map<string, AgentState> = new Map();
   private readonly stateStore: IAgentStateStore;
+  private readonly stateFiles = new AgentStateFiles();
   private readonly hydratedAgents = new WeakSet<Agent>();
   private readonly recoverySourceAgents = new WeakMap<Agent, Agent>();
   private readonly agentStorageIdentities = new WeakMap<Agent, string>();
@@ -399,12 +401,9 @@ export class AgentManager extends BaseElementManager<Agent> {
         return validationFailure;
       }
 
+      const checked = this.validateName(name);
+      if (!checked.valid) return AgentManager.createFailure(checked.error ?? 'Invalid agent name', 'name');
       const sanitizedInput = this.sanitizeAgentCreateInput(name, description, content);
-      if (!this.validateElementName(sanitizedInput.name)) {
-        return AgentManager.createFailure(
-          'Invalid agent name. Use only letters, numbers, hyphens, and underscores.', 'name'
-        );
-      }
 
       const result = await this.saveNewElement(sanitizedInput.name, async options => {
         const agent = this.buildAgentFromCreateInput(sanitizedInput, preparedInput.normalizedMetadata);
@@ -503,13 +502,13 @@ export class AgentManager extends BaseElementManager<Agent> {
     description: string,
     content: string
   ): SanitizedCreateInput {
-    const contentValidation = ContentValidator.validateAndSanitize(
+    const contentValidation = ContentValidator.validateProse(
       content,
       { maxLength: SECURITY_LIMITS.MAX_CONTENT_LENGTH, contentContext: 'agent' }
     );
     return {
       name: sanitizeInput(UnicodeValidator.normalize(name).normalizedContent, 100),
-      description: sanitizeInput(UnicodeValidator.normalize(description).normalizedContent, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH),
+      description: sanitizeInput(UnicodeValidator.normalizeProse(description), SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH),
       instructions: contentValidation.sanitizedContent || '',
     };
   }
@@ -545,7 +544,7 @@ export class AgentManager extends BaseElementManager<Agent> {
       return null;
     }
 
-    const contentValidationResult = ContentValidator.validateAndSanitize(
+    const contentValidationResult = ContentValidator.validateProse(
       referenceContent,
       { maxLength: SECURITY_LIMITS.MAX_CONTENT_LENGTH, contentContext: 'agent' }
     );
@@ -664,13 +663,14 @@ export class AgentManager extends BaseElementManager<Agent> {
       return { valid: false, error: 'Name cannot exceed 100 characters' };
     }
 
-    if (!this.validateElementName(name)) {
-      return {
-        valid: false,
-        error: 'Name can only contain letters, numbers, hyphens, and underscores'
-      };
+    const checked = this.validationService.validateAndSanitizeInput(name, {
+      fieldType: 'name', maxLength: SECURITY_LIMITS.MAX_NAME_LENGTH,
+    });
+    if (!checked.isValid) return { valid: false, error: checked.errors?.join(', ') };
+    const unicode = UnicodeValidator.normalize(name);
+    if (unicode.severity === 'high' || unicode.severity === 'critical') {
+      return { valid: false, error: unicode.detectedIssues?.join(', ') };
     }
-
     return { valid: true };
   }
 
@@ -820,6 +820,7 @@ export class AgentManager extends BaseElementManager<Agent> {
     const isDb = isWritableStorageLayer(this.storageLayer);
     const savePath = isDb ? filePath : this.normalizeAgentFilePath(filePath);
 
+    if (!isDb) await this.fileStateKey(savePath, agent.id);
     const result = await publish(savePath);
 
     // State persistence uses the agent's logical name (not path/UUID) so that
@@ -890,7 +891,7 @@ export class AgentManager extends BaseElementManager<Agent> {
       if (!(cause instanceof ElementMissingError) ||
         !this.storageLayer.isExactStorageReference(identifier, this.getFileExtension())) throw cause;
       const { relativePath } = await this.normalizeAndValidatePath(identifier);
-      const state = await this.stateStore.load({ name: this.stripExtension(relativePath), agentElementId: relativePath }, { strict: true });
+      const state = await this.stateStore.load(await this.fileStateKey(relativePath, relativePath), { strict: true });
       if (!state) throw cause;
       return { kind: 'repair', repair: 'orphaned-state', storageIdentity: relativePath,
         reason: 'The definition is absent but its filename-derived agent state remains' };
@@ -910,7 +911,7 @@ export class AgentManager extends BaseElementManager<Agent> {
     const name = this.stripExtension(sanitizedPath);
     const stateKey = target.kind === 'element'
       ? await this.getAgentStateKey(target.element, name)
-      : { name, agentElementId: sanitizedPath };
+      : await this.fileStateKey(sanitizedPath, sanitizedPath);
     const orphaned = target.kind === 'repair' && target.repair === 'orphaned-state';
     const report = orphaned ? { storageIdentity: sanitizedPath, notices: [] as string[] }
       : await super.deleteResolved(target, onCommitted);
@@ -2633,18 +2634,20 @@ export class AgentManager extends BaseElementManager<Agent> {
    * File state follows the definition's actual storage path, while database
    * state is keyed by the authoritative element UUID.
    */
-  private async getAgentStateKey(agent: Agent, requestedName: string): Promise<{
-    name: string;
-    agentElementId: string;
-  }> {
+  private async getAgentStateKey(agent: Agent, requestedName: string): Promise<AgentStateKey> {
     const storageIdentity = this.getAttachedAgentStorageIdentity(agent);
-    const name = !isWritableStorageLayer(this.storageLayer) && storageIdentity
-      ? this.stripExtension(storageIdentity)
-      : requestedName;
-    return {
-      name,
-      agentElementId: await this.getAgentElementId(agent, requestedName),
-    };
+    const agentElementId = await this.getAgentElementId(agent, requestedName);
+    if (!isWritableStorageLayer(this.storageLayer) && storageIdentity) {
+      return this.fileStateKey(storageIdentity, agentElementId);
+    }
+    return { name: requestedName, agentElementId };
+  }
+
+  /** Detect legacy aliases before touching either the cache or the sidecar. */
+  private async fileStateKey(reference: string, agentElementId: string): Promise<AgentStateKey> {
+    const name = this.stripExtension(reference);
+    const separate = await this.stateFiles.requiresSeparateState(this.elementDir, this.stateDir, reference);
+    return { name, agentElementId, definitionStem: name, separate };
   }
 
   private bindAgentStorageIdentity(agent: Agent, storageIdentity: string): void {
@@ -3287,10 +3290,6 @@ export class AgentManager extends BaseElementManager<Agent> {
   private getFilename(name: string): string {
     // Use inherited normalizeFilename() for unified normalization
     return this.getElementFilename(name);
-  }
-
-  private validateElementName(name: string): boolean {
-    return /^[a-zA-Z0-9_-]+$/.test(name);
   }
 
   /**

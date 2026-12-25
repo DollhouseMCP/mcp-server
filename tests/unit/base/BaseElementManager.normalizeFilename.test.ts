@@ -229,7 +229,7 @@ describe('BaseElementManager.normalizeFilename()', () => {
     });
 
     it('should handle parentheses and brackets', () => {
-      expect(manager.testNormalizeFilename('Name(v1)')).toBe('name-v1');
+      expect(manager.testNormalizeFilename('Name(v1)')).toBe('namev1');
       expect(manager.testNormalizeFilename('Item[0]')).toBe('item-0');
     });
 
@@ -246,7 +246,7 @@ describe('BaseElementManager.normalizeFilename()', () => {
 
     it('should collapse hyphens created by character stripping', () => {
       expect(manager.testNormalizeFilename('a@#$b')).toBe('a-b');
-      expect(manager.testNormalizeFilename('x!!!y')).toBe('x-y');
+      expect(manager.testNormalizeFilename('x!!!y')).toBe('xy');
     });
   });
 
@@ -267,8 +267,8 @@ describe('BaseElementManager.normalizeFilename()', () => {
     });
 
     it('should handle names that become only hyphens', () => {
-      expect(manager.testNormalizeFilename('@#$%')).toBe('');
-      expect(manager.testNormalizeFilename('---')).toBe('');
+      expect(manager.testNormalizeFilename('@#$%')).toMatch(/^[a-f0-9]{16}$/u);
+      expect(manager.testNormalizeFilename('---')).toMatch(/^[a-f0-9]{16}$/u);
     });
   });
 
@@ -291,13 +291,17 @@ describe('BaseElementManager.normalizeFilename()', () => {
     it('should handle very long names', () => {
       const longName = 'A'.repeat(1000);
       const result = manager.testNormalizeFilename(longName);
-      expect(result).toBe('a'.repeat(1000));
+      expect(result).toBe('a'.repeat(100));
     });
 
     it('should handle unicode characters', () => {
       expect(manager.testNormalizeFilename('cafe')).toBe('cafe');
-      // Unicode characters should be stripped
-      expect(manager.testNormalizeFilename('cafeee')).toBe('cafeee');
+      expect(manager.testNormalizeFilename('Привет')).toMatch(/^p-e-[a-f0-9]{16}$/u);
+      expect(manager.testNormalizeFilename('Café')).toBe(manager.testNormalizeFilename('café'));
+      expect(manager.testNormalizeFilename('ΑΒ')).toBe('ab');
+      for (const name of ['café', 'naïve', 'Müller', 'test٢']) {
+        expect(manager.testNormalizeFilename(name)).toMatch(/^[a-z-]+-[a-f0-9]{16}$/u);
+      }
     });
 
     it('should handle numbers', () => {
@@ -356,8 +360,8 @@ describe('BaseElementManager.normalizeFilename()', () => {
     });
 
     it('should handle names that strip to empty string', () => {
-      expect(manager.testGetElementFilename('@#$%')).toBe('unnamed.md');
-      expect(manager.testGetElementFilename('---')).toBe('unnamed.md');
+      expect(manager.testGetElementFilename('@#$%')).toMatch(/^[a-f0-9]{16}\.md$/u);
+      expect(manager.testGetElementFilename('---')).toMatch(/^[a-f0-9]{16}\.md$/u);
     });
   });
 });
