@@ -46,5 +46,14 @@ describe('portfolio read failure display', () => {
     await refresh();
     expect(notice!.hidden).toBe(true);
     expect(notice!.textContent).toBe('');
+
+    const detail = '<img src=x>.md: tools.allowed[0] contains a direction mark in an identifier';
+    get.mockResolvedValue({ status: 503, body: { detail, failures: [{ reason: detail }] } });
+    dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    panel.querySelector<HTMLElement>('.element-card')!.click();
+    await new Promise(resolve => setImmediate(resolve));
+    const body = document.querySelector('#pf-modal-body')!;
+    expect(body.textContent).toBe(detail);
+    expect(body.querySelector('img')).toBeNull();
   });
 });

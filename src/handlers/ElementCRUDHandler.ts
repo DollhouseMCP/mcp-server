@@ -2,7 +2,7 @@ import {withMemoryManager, type ElementManagerLookup} from '../elements/ElementM
 import { ElementRequestValidationError } from '../services/validation/ElementRequestValidationError.js';
 import type { PolicyReport, PolicyReadFailure } from '../services/policy/PolicyReport.js';
 import { collectionReportEvidence, collectionReportNotice, type CollectionReport } from '../elements/base/CollectionReport.js';
-import { ElementIndeterminateError, ElementReadError, clientReadFailureReason, type ElementReadFailure } from '../elements/base/ElementReadError.js';
+import { ElementIndeterminateError, ElementReadError, clientReadFailureReason, formatReadFailures, type ElementReadFailure } from '../elements/base/ElementReadError.js';
 import { PolicyUnavailableError } from '../services/policy/PolicyUnavailableError.js';
 import { ValidationError } from '../security/errors.js';
 /**
@@ -1348,6 +1348,12 @@ export class ElementCRUDHandler {
   private readFailureDetails(name: string, type: string, error: unknown) {
     const ambiguous = error instanceof ElementIndeterminateError && error.ambiguous;
     const failures = error instanceof ElementReadError && error.kind !== 'absent' && !ambiguous ? error.failures : [];
+    if (error instanceof ElementReadError && failures.length > 1) {
+      return this.definitionFailureDetails(name, type, {
+        reason: formatReadFailures(error).join('\n'),
+        ...(failures.some(item => item.contentRejected) ? {contentRejected: true} : {}),
+      });
+    }
     // Typed provenance decides: a definition whose content was rejected is invalid; any other
     // failure (storage, scan, indeterminate) is unavailable and claims nothing about the file.
     const failure = failures.find(candidate => candidate.contentRejected) ?? failures[0];

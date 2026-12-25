@@ -150,7 +150,7 @@ describe('Element YAML security (BaseElementManager integration)', () => {
     // As on beta, the refusal carries the security reason (on its cause); the message is client-safe.
     await expect(manager.load('code-injection.md')).rejects.toMatchObject({
       kind: 'unreadable',
-      message: expect.stringContaining('Definition content could not be read or validated'),
+      message: expect.stringContaining('content is not valid YAML'),
       failures: [expect.objectContaining({ reference: 'code-injection.md' })],
       cause: { message: expect.stringMatching(/security|yaml|malicious/i) },
     });

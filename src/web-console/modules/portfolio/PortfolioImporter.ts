@@ -414,7 +414,7 @@ class PortfolioImporter {
   private async readExisting(type: ConsolePortfolioElementType, name: string): Promise<ConsolePortfolioElementDetailRecord | null> {
     const canonicalName = canonicalizePortfolioElementName(name);
     const record = this.store.findImportTarget
-      ? await this.store.findImportTarget(this.userId, type, canonicalName)
+      ? await this.store.findImportTarget(this.userId, type, name)
       : await this.store.findByName(this.userId, type, canonicalName);
     this.store.assertOperationBinding?.();
     return record;
@@ -520,7 +520,7 @@ function storedBytes(record: Pick<ConsolePortfolioElementDetailRecord, 'metadata
 
 function nameKey(type: ConsolePortfolioElementType, name: string): string {
   // The filename stem gives selector-equivalent aliases one reservation.
-  return `${type}/${portfolioFilenameStem(canonicalizePortfolioElementName(name))}`;
+  return `${type}/${portfolioFilenameStem(name)}`;
 }
 
 function countOutcomes(items: readonly ItemOutcome[]): Record<Outcome, number> {

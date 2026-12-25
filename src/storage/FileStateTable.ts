@@ -4,7 +4,7 @@ import type { UnindexedEntry } from './IStorageLayer.js';
 import type { ElementIndexEntry, ManifestDiffResult } from './types.js';
 
 /** What I/O observed about a failed record; the table attributes it to the names it could hold. */
-export type FailureEvidence = Pick<UnindexedEntry, 'reason' | 'name' | 'code' | 'contentRejected'>;
+export type FailureEvidence = Pick<UnindexedEntry, 'reason' | 'name' | 'code' | 'contentRejected' | 'loadIssue'>;
 export type FileRecord =
   | { status: 'indexed'; nameKey: string; mtimeMs: number; sizeBytes?: number; entry: ElementIndexEntry; recheckPending?: true }
   | { status: 'recheck'; nameKey?: string; elementName?: string; mtimeMs?: number }
@@ -28,7 +28,8 @@ interface ActiveScan extends ScanToken {
 const emptyPublication = (): ScanPublication => ({ diff: { added: [], modified: [], removed: [], unchanged: [] }, changedFailures: [], ownershipChanges: [] });
 export const nameKey = foldedNameKey;
 export function sameFailure(previous: UnindexedEntry | undefined, current: UnindexedEntry): boolean {
-  return previous?.name === current.name && previous.code === current.code && previous.reason === current.reason;
+  return previous?.name === current.name && previous.code === current.code && previous.reason === current.reason
+    && previous.loadIssue?.description === current.loadIssue?.description;
 }
 
 /** Owns file state and its publication rules; never performs I/O or logging. */

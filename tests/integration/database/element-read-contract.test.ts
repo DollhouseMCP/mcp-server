@@ -776,7 +776,7 @@ describe.each(['file', 'database'] as const)('%s element read contract', backend
           } else await writeFile(path.join(root, collection, identity), script);
           manager.clearCache();
           await expect(manager.load(identity)).rejects.toMatchObject({
-            kind: 'unreadable', message: expect.stringContaining('Definition content could not be read or validated'),
+            kind: 'unreadable', message: expect.stringContaining('content contains a blocked pattern'),
           });
           expect((await manager.listReport()).complete).toBe(false);
         }

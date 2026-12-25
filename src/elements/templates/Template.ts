@@ -242,7 +242,7 @@ export class Template extends BaseElement implements IElement {
     const sanitizedMetadata = {
       ...metadata,
       name: metadata.name ? sanitizeInput(UnicodeValidator.normalize(metadata.name).normalizedContent, 100) : undefined,
-      description: metadata.description ? sanitizeInput(UnicodeValidator.normalize(metadata.description).normalizedContent, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH) : undefined,
+      description: metadata.description ? sanitizeInput(UnicodeValidator.normalizeProse(metadata.description), SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH) : undefined,
       category: metadata.category ? sanitizeInput(UnicodeValidator.normalize(metadata.category).normalizedContent, 50) : undefined,
       output_format: metadata.output_format ? sanitizeInput(metadata.output_format, 20) : undefined
     };
@@ -263,7 +263,7 @@ export class Template extends BaseElement implements IElement {
     // SECURITY FIX #3: Sanitize template content
     // ContentValidator with contentContext: 'template' allows code patterns (eval, exec, etc.)
     // while still catching prompt injection, credentials, and path traversal.
-    const contentValidation = ContentValidator.validateAndSanitize(content, {
+    const contentValidation = ContentValidator.validateProse(content, {
       maxLength: this.MAX_TEMPLATE_SIZE,
       contentContext: 'template',
     });
@@ -291,7 +291,7 @@ export class Template extends BaseElement implements IElement {
         ...variable,
         name: sanitizeInput(UnicodeValidator.normalize(variable.name).normalizedContent, 50),
         description: variable.description
-          ? sanitizeInput(UnicodeValidator.normalize(variable.description).normalizedContent, SECURITY_LIMITS.MAX_DOCUMENTATION_FIELD_LENGTH)
+          ? sanitizeInput(UnicodeValidator.normalizeProse(variable.description), SECURITY_LIMITS.MAX_DOCUMENTATION_FIELD_LENGTH)
           : undefined,
         validation: variable.validation ? sanitizeInput(variable.validation, 200) : undefined
       }));
@@ -302,7 +302,7 @@ export class Template extends BaseElement implements IElement {
         ...example,
         title: sanitizeInput(UnicodeValidator.normalize(example.title).normalizedContent, 100),
         description: example.description
-          ? sanitizeInput(UnicodeValidator.normalize(example.description).normalizedContent, SECURITY_LIMITS.MAX_DOCUMENTATION_FIELD_LENGTH)
+          ? sanitizeInput(UnicodeValidator.normalizeProse(example.description), SECURITY_LIMITS.MAX_DOCUMENTATION_FIELD_LENGTH)
           : undefined,
         output: example.output ? sanitizeInput(example.output, 5000) : undefined
       }));

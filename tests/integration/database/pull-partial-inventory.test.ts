@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import { safeDescription } from '../../../src/security/contentRejection.js';
 import { sql } from 'drizzle-orm';
 import { withUserContext } from '../../../src/database/rls.js';
 import { createIntegrationContainer } from '../../helpers/integration-container.js';
@@ -60,7 +61,7 @@ describe.each(['file', 'database'])('%s partial pull inventory', backend => {
     jest.spyOn(skills.storageLayer, 'readCollection').mockImplementation(async (...args: unknown[]) => {
       const snapshot = await read(...args);
       return {...snapshot, entries: snapshot.entries.filter((e: any) => e.name !== name), complete: false,
-        unindexed: new Map([[target.path, {reason: 'Unreadable', name: 'Error', candidateNames: [name], elementName: name,
+        unindexed: new Map([[target.path, {reason: 'Private inventory diagnostic', name: 'Error', candidateNames: [name], elementName: name,
           unattributed: false, shadowsSurvivors: true}]])};
     });
     return async () => skills.storageLayer.readContent(target.path);
@@ -71,13 +72,18 @@ describe.each(['file', 'database'])('%s partial pull inventory', backend => {
     await unreadable();
     const result = await text('additive', dryRun);
     expect(result).toContain('local definition unreadable: skills/');
+    const report = await skills.summaryReport();
+    const classified = report.failures[0].error.failures[0];
     if (backend === 'file') {
-      const report = await skills.summaryReport();
-      const classifiedReason = report.failures[0].error.failures[0].reason;
-      expect(result).toContain(classifiedReason);
-      expect(classifiedReason).not.toBe('Element read failed');
-      expect(result).not.toContain('name: [invalid');
+      expect(safeDescription(classified.loadIssue)).toBe('content is not valid YAML');
+      expect(classified.reason).toBe('content is not valid YAML');
+    } else {
+      expect(classified.loadIssue).toBeUndefined();
+      expect(result).not.toContain('Private inventory diagnostic');
     }
+    expect(result).toContain('skills/' + report.failures[0].reference + ' — ' + classified.reason);
+    expect(result).not.toContain('name: [invalid');
+    expect(result).not.toContain('Do not overwrite');
     expect(result).not.toContain('Failed to pull portfolio');
     expect(result).toContain(dryRun ? 'To Add' : 'Added: 1');
     expect(download).toHaveBeenCalledTimes(dryRun ? 0 : 1);
@@ -136,7 +142,8 @@ describe.each(['file', 'database'])('%s partial pull inventory', backend => {
         expect(hydrate).not.toHaveBeenCalled();
       } else {
         expect(result).toContain('Refused: 1');
-        expect(result).toMatch(/Failed to (update|delete): skills\/Foo: .+/);
+        expect(result).toContain('skills/Foo: ' + target.path + ': content is not valid YAML');
+        expect(result).not.toContain('name: [invalid');
         expect(result).not.toContain('now synchronized');
       }
       expect(await skills.storageLayer.readContent(target.path)).toBe(broken);

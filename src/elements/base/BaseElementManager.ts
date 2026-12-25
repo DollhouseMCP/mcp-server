@@ -34,7 +34,8 @@ import { ElementRequestValidationError, withIssuePaths, refusedElementContent } 
 import { requestRepresentations } from '../../services/validation/requestTypeFields.js';
 import { ValidatorHelpers, type ElementValidationOptions, type ElementValidator } from '../../services/validation/ElementValidator.js';
 import { assertDefinitionIdentity } from './DefinitionIdentityChangeError.js';
-import { foldedNameKey, slugNameKey } from '../../storage/ElementNameKeys.js';
+import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
+import { definitionValidationFields, definitionNameSpelling, foldedNameKey, slugNameKey } from '../../storage/ElementNameKeys.js';
 import { storageReferenceFromPath } from '../../storage/StorageReference.js';
 import { ACTIVE_LIMIT_ENV_VARS, getActiveElementLimitConfig, type ActiveLimitElementType } from '../../config/active-element-limits.js';
 import { ValidationError } from '../../security/errors.js';
@@ -91,7 +92,7 @@ import type { MetadataService } from '../../services/MetadataService.js';
 // Composed services
 import { type CachePublicationLease, ElementCache } from './ElementCache.js';
 import { ElementEventCoordinator } from './ElementEventCoordinator.js';
-import { ElementLoader, refuseReadFailure, type ReaderObserver } from './ElementLoader.js';
+import { ElementLoader, refuseReadFailure, type ReconstructionOptions, type ReaderObserver } from './ElementLoader.js';
 import { ElementPersister, type DefinitionSourceFrame } from './ElementPersister.js';
 import { ElementListOperations } from './ElementListOperations.js';
 import { ElementResolver, type CallerTextKind, type ResolvedDefinition } from './ElementResolver.js';
@@ -465,6 +466,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     const loaderHost = {
       get elementType() { return self.elementType; },
       get elementDir() { return self.elementDir; },
+      parseStoredContent: (source: string) => this.parseStoredContent(source),
       parseContent: (c: string, observe?: ReaderObserver) => this.parseContent(c, observe),
       migrateMetadataDefaults: (d: Record<string, unknown>, fp: string) => this.migrateMetadataDefaults(d, fp),
       parseMetadata: (d: any, trial?: boolean) => this.parseStoredMetadata(d, trial),
@@ -629,7 +631,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   }
 
   /** Complete hydration of exact snapshot bytes; intentionally no read/cache publication. */
-  protected hydrateDefinitionFromContent(content: string, relativePath: string, options?: { captureReadSnapshot?: boolean; suppressLoadPolicy?: boolean; quietMemory?: boolean }): Promise<T> {
+  protected hydrateDefinitionFromContent(content: string, relativePath: string, options?: ReconstructionOptions): Promise<T> {
     return this._loader.hydrateDefinitionFromContent(content, relativePath, options);
   }
 
@@ -825,17 +827,41 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     return element;
   }
 
+  /** Only stored definitions can supply a previously folded spelling. */
+  private importedFields(fields: Record<string, unknown>): Record<string, unknown> {
+    if (typeof fields.name !== 'string') return fields;
+    const name = definitionNameSpelling(fields.name);
+    if (name === undefined) {
+      const message = 'Mixed script name cannot be restored to a single-script spelling';
+      throw new ElementRequestValidationError([message], [{path: 'name', message}]);
+    }
+    return definitionValidationFields(fields, name);
+  }
+
   /** New-content writers share raw request checks and save-normalized name certification. */
   async validateDefinitionRequest(content: string, write: ElementDefinitionWrite<T>, intent: 'authoring' | 'replication', requestedName?: string, shadowedFields: Record<string, unknown>[] = [], fieldPrefix = ''): Promise<void> {
-    if (intent === 'replication') return;
-    const representations = authoredDefinitionFields(content, this.elementType === ElementType.MEMORY, ELEMENT_TYPE_TO_CONTEXT[this.elementType]);
-    await visitSequentially([...representations, ...shadowedFields].values(), async fields => {
-      const validation = await this.validator.validateEdit({metadata: {}}, fields, {namePolicy: 'round-trip'});
+    if (intent === 'replication') {
+      const parsed = this.parseDefinitionContent(content);
+      this.importedFields(parsed.data);
+      if (requestedName) this.importedFields({name: requestedName});
+      return;
+    }
+    const checkFields = async (fields: Record<string, unknown>) => {
+      const validation = await this.validator.validateEdit({metadata: {}}, this.importedFields(fields), {namePolicy: 'round-trip'});
       if (!validation.isValid) throw new ElementRequestValidationError(validation.errors, validation.issues);
-    });
+    };
+    // Preserve field paths for decoded import data before its YAML rendering
+    // can be refused as a whole document.
+    await visitSequentially(shadowedFields.values(), checkFields);
+    const representations = authoredDefinitionFields(content, this.elementType === ElementType.MEMORY, ELEMENT_TYPE_TO_CONTEXT[this.elementType]);
+    await visitSequentially(representations.values(), checkFields);
     const name = requestedName ?? (typeof representations[0].name === 'string' ? representations[0].name : undefined);
-    const normalized = await this.normalizeDefinitionRequest(content, write, name, fieldPrefix);
-    const validation = await this.validateCreateRequest(normalized, {namePolicy: 'round-trip', preparedMemoryEntries: true});
+    // Preserve the spelling checked at the request boundary while certifying
+    // that hydration changes only the expected Unicode folding.
+    const folded = name && UnicodeValidator.foldLetters(name);
+    const normalized = await this.normalizeDefinitionRequest(content, write, folded, fieldPrefix);
+    if (name && folded !== name) normalized.name = name;
+    const validation = await this.validateCreateRequest(this.importedFields(normalized), {namePolicy: 'round-trip', preparedMemoryEntries: true});
     if (!validation.isValid) throw new ElementRequestValidationError(validation.errors, validation.issues);
   }
 
@@ -995,7 +1021,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     const target = await this._persister.resolveUpdateTarget(name);
     if (!target) return undefined;
     try {
-      const element = await this._loader.hydrateDefinitionFromContent(target.content, target.path, { suppressLoadPolicy: true });
+      const element = await this._loader.hydrateDefinitionFromContent(target.content, target.path, { stored: true, suppressLoadPolicy: true });
       // A target read outside the index is accepted by the same rule as a direct load by name.
       return element && acceptsDirectDefinition(name, target.path, element.metadata.name, n => this.getElementFilename(n),
         callerNamesOf(this.storageLayer, name)) ? Object.freeze({ element, ...target, observed: Object.freeze({ name: element.metadata.name, id: element.id }) }) : undefined;
@@ -1973,7 +1999,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
    * getElementFilename("BugReport")           // → "bug-report.md"
    */
   protected getElementFilename(name: string): string {
-    const normalizedName = this.normalizeFilename(name) || 'unnamed';
+    const normalizedName = this.normalizeFilename(name);
     const extension = this.getFileExtension();
     return `${normalizedName}${extension}`;
   }
@@ -1981,6 +2007,11 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   // ============================================
   // METADATA MIGRATION / CONTENT PARSING
   // ============================================
+
+  /** Read-only compatibility view. Authored definitions do not pass through this hook. */
+  protected parseStoredContent(source: string): { data: Record<string, unknown>; content: string } {
+    return this.parseContent(source);
+  }
 
   /**
    * Parse raw file content into structured data + body content.

@@ -24,7 +24,7 @@ function structuredFindings(element: ImportElement, portable: boolean): ImportDi
   if (issue) return [issue];
   const authored = data ? { ...element, content: undefined } : element;
   const decoded = data ?? retainedFields;
-  const decodedBlock = decoded && (inspectImportCredentials(decoded) ?? inspectImportUnicode(decoded));
+  const decodedBlock = decoded && (inspectImportCredentials(decoded) ?? inspectImportUnicode(decoded, 'decoded-content'));
   if (decodedBlock) return [decodedBlock];
   const description = missingDescription(element.metadata) ?? missingNestedDescription(data);
   if (description) return [description];

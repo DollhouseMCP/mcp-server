@@ -453,8 +453,8 @@ it.each([
 });
 
 it.each([
-  ['description: "\\u200e   \\u200e"', 'metadata', 'Invalid memory source control fields'],
-  ['description: "\u200e   \u200e"', 'metadata', 'Malicious YAML content detected'],
+  ['description: "\\u202e   \\u202c"', 'metadata', 'Malicious YAML content detected'],
+  ['description: "\u202e   \u202c"', 'metadata', 'Malicious YAML content detected'],
   ['version: legacy', 'version', "Invalid value for field 'version'"],
 ])('preserves the fixed source diagnostic for %s', async (source, field, message) => {
   const manager = owners.lookup.managerFor(ElementType.MEMORY);

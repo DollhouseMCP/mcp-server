@@ -98,8 +98,7 @@ export class UnicodeValidator {
    * Detects suspicious mixing of different Unicode scripts
    */
   private static readonly SCRIPT_PATTERNS = {
-    // eslint-disable-next-line no-control-regex -- Intentionally includes control chars for comprehensive Latin script detection
-    LATIN: /[\u0000-\u007F\u00A0-\u00FF\u0100-\u017F\u0180-\u024F]/, // NOSONAR - Intentionally includes control characters for comprehensive Latin script detection
+    LATIN: /(?![\u00a0-\u00bf])(?=\p{L})\p{Script=Latin}/u,
     // Use alternation to avoid SonarCloud thinking \u052F\u2DE0 is a combined character
     CYRILLIC: /(?:[\u0400-\u04FF]|[\u0500-\u052F]|[\u2DE0-\u2DFF]|[\uA640-\uA69F])/,
     GREEK: /[\u0370-\u03FF\u1F00-\u1FFF]/,
@@ -108,12 +107,67 @@ export class UnicodeValidator {
     CJK: /[\u2E80-\u2EFF\u2F00-\u2FDF\u3000-\u303F\u3040-\u309F\u30A0-\u30FF\u3100-\u312F\u3130-\u318F\u3190-\u319F\u31A0-\u31BF\u31C0-\u31EF\u31F0-\u31FF\u3200-\u32FF\u3300-\u33FF\u3400-\u4DBF\u4DC0-\u4DFF\u4E00-\u9FFF]/,
   };
 
+  /** Project already checked text without classifying the folded spelling as new input. */
+  static foldLetters(text: string): string {
+    return this.replaceConfusables(text.normalize('NFC')).normalized;
+  }
+
+  static hasMixedScripts(text: string): boolean {
+    return this.detectMixedScripts(text).isSuspicious;
+  }
+
+  /**
+   * Recover a validation witness only for suspicious spellings. They must be
+   * fold-stable and each Latin fragment must have an inverse in the same script.
+   * Keep the actual definition and stored name untouched.
+   */
+  static definitionSpelling(name: string, canonical: string): string | undefined {
+    if (!this.hasMixedScripts(name)) return name;
+    if (name !== canonical) return undefined;
+    const words = /[\p{L}\p{M}]+/gu;
+    const latin = /\p{Script=Latin}/u;
+    const scripts = [/\p{Script=Cyrillic}/u, /\p{Script=Greek}/u];
+    const contexts = new Set<RegExp>();
+    let witness = name.replaceAll(words, word => {
+      const script = scripts.find(candidate => candidate.test(word));
+      if (!script) return word;
+      contexts.add(script);
+      return latin.test(word) ? this.unfoldWord(word, script) : word;
+    });
+    // A fully folded word has no remaining letters to identify its script.
+    // Restore it only when the other words supply an unambiguous script.
+    if (this.hasMixedScripts(witness) && contexts.size === 1) {
+      const [script] = contexts;
+      witness = witness.replaceAll(words, word => /^[a-z]+$/iu.test(word) ? this.unfoldWord(word, script) : word);
+    }
+    if (this.hasMixedScripts(witness) || this.foldLetters(witness) !== name) return undefined;
+    return witness;
+  }
+
+  private static unfoldWord(word: string, script: RegExp): string {
+    const inverse = new Map<string, string>();
+    for (const [letter, folded] of this.CONFUSABLE_MAPPINGS) {
+      if (script.test(letter)) inverse.set(folded, letter);
+    }
+    const witness = word.replaceAll(/[a-zA-Z]+/gu, run => {
+      let result = '';
+      for (let i = 0; i < run.length; i++) {
+        const pair = inverse.get(run.slice(i, i + 2));
+        result += pair ?? inverse.get(run[i]) ?? run[i];
+        if (pair && i + 1 < run.length) i++;
+      }
+      return result;
+    });
+    return [...witness].every(letter => script.test(letter) || /\p{Script=Inherited}/u.test(letter)) ? witness : '';
+  }
+
   /** Locate a confusable without returning the surrounding source text. */
-  static firstConfusable(content: string): { character: string; replacement: string; offset: number } | undefined {
+  static firstConfusable(content: string, checkedDefinitionName = false): { character: string; replacement: string; offset: number } | undefined {
     let offset = 0;
     for (const character of content) {
       const replacement = this.CONFUSABLE_MAPPINGS.get(character);
-      if (replacement !== undefined) return { character, replacement, offset };
+      const acceptedLetter = checkedDefinitionName && /[\p{Script=Greek}\p{Script=Cyrillic}]/u.test(character);
+      if (replacement !== undefined && !acceptedLetter) return { character, replacement, offset };
       offset += character.length;
     }
     return undefined;
@@ -129,6 +183,39 @@ export class UnicodeValidator {
     if (typeof content !== 'string') {
       return { isValid: false, normalizedContent: content, detectedIssues: ['Unicode validation failed'], severity: 'high' };
     }
+    return this.normalizeText(content, false);
+  }
+
+  static withoutDirectionMarks(content: string): string {
+    return content.replaceAll(/[\u061c\u200e\u200f]/gu, '');
+  }
+
+  /** Preserve direction marks only when removing them recreates the checked text. */
+  static restoreProseMarks(original: string, checked: string): string {
+    return this.withoutDirectionMarks(original) === checked ? original : checked;
+  }
+
+  static normalizeProse(content: string): string {
+    const checked = this.normalize(this.withoutDirectionMarks(content)).normalizedContent;
+    return this.restoreProseMarks(content, checked);
+  }
+
+  static hasBidiFormatting(content: string): boolean {
+    return content.search(this.DIRECTION_OVERRIDE_CHARS) !== -1;
+  }
+
+  static normalizeYamlText(content: string): UnicodeValidationResult {
+    if (this.hasBidiFormatting(content)) {
+      return { isValid: false, normalizedContent: content, detectedIssues: ['Bidirectional control'], severity: 'high' };
+    }
+    if (content.includes('\u2060')) {
+      return { isValid: false, normalizedContent: content, detectedIssues: ['Zero-width word joiner'], severity: 'medium' };
+    }
+    const text = this.withoutDirectionMarks(content);
+    return this.normalizeText(text, true);
+  }
+
+  private static normalizeText(content: string, scalarText: boolean): UnicodeValidationResult {
     const issues: string[] = [];
     let normalized = content;
     let severity: UnicodeSeverity = 'low';
@@ -173,6 +260,12 @@ export class UnicodeValidator {
     // 4. Apply Unicode normalization (NFC - Canonical Decomposition + Composition)
     normalized = normalized.normalize('NFC');
 
+    // Stored scalar values can already contain folded names. Keep transport
+    // checks and folding for the document scanner, leaving script checks to keys.
+    if (scalarText) {
+      return this.result(this.replaceConfusables(normalized).normalized, issues, severity);
+    }
+
     // 5. Detect mixed script attacks BEFORE confusable replacement
     const mixedScriptResult = this.detectMixedScripts(normalized);
     if (mixedScriptResult.isSuspicious) {
@@ -206,6 +299,10 @@ export class UnicodeValidator {
       }
     }
 
+    return this.result(normalized, issues, severity);
+  }
+
+  private static result(normalized: string, issues: string[], severity: UnicodeSeverity): UnicodeValidationResult {
     return {
       isValid: issues.length === 0,
       normalizedContent: normalized,

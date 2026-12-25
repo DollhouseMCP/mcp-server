@@ -80,7 +80,7 @@ function sanitizeParameterDefinition(parameter: SkillParameter): SkillParameter 
     ...parameter,
     name: sanitizeInput(UnicodeValidator.normalize(parameter.name).normalizedContent, 50),
     description: sanitizeInput(
-      UnicodeValidator.normalize(parameter.description).normalizedContent,
+      typeof parameter.description === 'string' ? UnicodeValidator.normalizeProse(parameter.description) : '',
       SECURITY_LIMITS.MAX_DOCUMENTATION_FIELD_LENGTH
     )
   };
@@ -114,7 +114,7 @@ export class Skill extends BaseElement implements IElement {
     const sanitizedMetadata = {
       ...metadata,
       name: metadata.name ? sanitizeInput(UnicodeValidator.normalize(metadata.name).normalizedContent, 100) : undefined,
-      description: metadata.description ? sanitizeInput(UnicodeValidator.normalize(metadata.description).normalizedContent, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH) : undefined
+      description: metadata.description ? sanitizeInput(UnicodeValidator.normalizeProse(metadata.description), SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH) : undefined
     };
 
     super(ElementType.SKILL, sanitizedMetadata, metadataService);
@@ -123,7 +123,7 @@ export class Skill extends BaseElement implements IElement {
     // Use ContentValidator for multi-line content to preserve formatting (newlines, tabs)
     // while still detecting prompt injection attacks
     if (instructions?.trim()) {
-      const contentValidation = ContentValidator.validateAndSanitize(instructions, { maxLength: SECURITY_LIMITS.MAX_CONTENT_LENGTH, contentContext: 'skill' });
+      const contentValidation = ContentValidator.validateProse(instructions, { maxLength: SECURITY_LIMITS.MAX_CONTENT_LENGTH, contentContext: 'skill' });
       this.instructions = contentValidation.sanitizedContent || '';
     } else {
       this.instructions = '';

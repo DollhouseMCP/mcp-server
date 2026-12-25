@@ -820,11 +820,7 @@ activates:
       expect(result.activeElements.personas[0].content).toBe('CamelCase-named element.');
     });
 
-    it('should resolve separator-only names via the unnamed fallback, mirroring saved filenames', async () => {
-      // getElementFilename() saves a '---' name as unnamed.md (normalizeFilename
-      // yields '' and the || 'unnamed' fallback applies). The lookup must use the
-      // identical slug derivation on both sides so the canonical reference
-      // 'unnamed' resolves the element (Codex review on PR #2433, round 3).
+    it('resolves separator-only names by their stored stem', async () => {
       agentManager.setElementManagerResolver(namedLookup((managerName: string) => {
         if (managerName === 'PersonaManager') {
           return {
@@ -855,7 +851,7 @@ goal:
 
 activates:
   personas:
-    - unnamed
+    - "${normalizeElementStorageIdentity('---')}"
 ---
 
 # Unnamed Ref Agent`;
@@ -874,8 +870,6 @@ activates:
     });
 
     it('should not resolve unrelated references against separator-only-named elements', async () => {
-      // The unnamed fallback must only answer to the canonical 'unnamed' slug —
-      // a real reference like 'security-analyst' still warns when absent.
       agentManager.setElementManagerResolver(namedLookup((managerName: string) => {
         if (managerName === 'PersonaManager') {
           return {

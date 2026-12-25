@@ -1,3 +1,5 @@
+import { ElementReadError } from '../../../elements/base/ElementReadError.js';
+import { contentLoadIssue, safeDescription } from '../../../security/contentRejection.js';
 import { validateElementPayload } from './PortfolioElementValidation.js';
 import type { PortfolioImportAcknowledgments } from './PortfolioImportAcknowledgment.js';
 import type { PortfolioImportQuarantine } from './PortfolioImportQuarantine.js';
@@ -235,7 +237,19 @@ export class PortfolioService {
     if (fields.kind === 'invalid') return invalidRequest('fields query parameter contains unsupported portfolio fields.');
     const store = this.store.bindForOperation ? await this.store.bindForOperation(userId) : this.store;
     store.assertOperationBinding?.();
-    const record = await store.findByName(userId, type, canonicalizePortfolioElementName(name));
+    let record;
+    try {
+      record = await store.findByName(userId, type, canonicalizePortfolioElementName(name));
+    } catch (error) {
+      store.assertOperationBinding?.();
+      const evidence = error instanceof ElementReadError ? error.failures : [{reference: name, loadIssue: contentLoadIssue(error)}];
+      if (!evidence.some(item => safeDescription(item.loadIssue))) throw error;
+      const failures = evidence.map(({reference, loadIssue}) => ({
+        reference, reason: safeDescription(loadIssue) ?? 'Storage or validation operation failed',
+      }));
+      const detail = failures.map(item => (item.reference ?? 'collection') + ': ' + item.reason).join('\n');
+      return { status: 503, body: { type: 'about:blank', title: 'Portfolio incomplete', status: 503, detail, failures } };
+    }
     store.assertOperationBinding?.();
     if (!record) {
       return {

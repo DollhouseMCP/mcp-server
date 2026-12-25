@@ -38,6 +38,7 @@ export type ElementTypeToContext = Partial<Record<ElementType, 'persona' | 'skil
 export interface ElementLoaderHost<T extends IElement> {
   readonly elementType: ElementType;
   readonly elementDir: string;
+  parseStoredContent?(source: string): { data: Record<string, unknown>; content: string };
   parseContent(content: string, observe?: ReaderObserver): { data: Record<string, unknown>; content: string };
   migrateMetadataDefaults(data: Record<string, unknown>, filePath: string): void;
   parseMetadata(data: any, trial?: boolean): Promise<T['metadata']>;
@@ -57,7 +58,9 @@ export const MAX_LOAD_FAILURE_NAMESPACES = 128;
 export type DefinitionAdmission = (type: string, content: string, reference: string, attempt?: SaveAttemptWitness) => Promise<void>;
 
 export type ReaderObserver = (stage: 'agent-file-size' | 'frontmatter') => void;
-interface ReconstructionOptions {
+export interface ReconstructionOptions {
+  stored?: boolean;
+  captureDefinition?: (parsed: { data: Record<string, unknown>; content: string }) => void;
   quietMemory?: boolean;
   suppressLoadPolicy?: boolean;
   captureReadSnapshot?: boolean;
@@ -67,11 +70,13 @@ interface ReconstructionOptions {
 }
 
 export type DefinitionReader<T extends IElement> = Pick<ElementLoaderHost<T>,
-  'parseContent' | 'migrateMetadataDefaults' | 'parseMetadata' | 'createElement' | 'captureLoadedContent' | 'afterLoad'>;
+  'parseStoredContent' | 'parseContent' | 'migrateMetadataDefaults' | 'parseMetadata' | 'createElement' | 'captureLoadedContent' | 'afterLoad'>;
 
 async function reconstructDefinition<T extends IElement>(host: DefinitionReader<T>, content: string,
   reference: string, options?: ReconstructionOptions): Promise<T> {
-  const parsed = host.parseContent(content, options?.observe);
+  const parsed = options?.stored && host.parseStoredContent
+    ? host.parseStoredContent(content) : host.parseContent(content, options?.observe);
+  options?.captureDefinition?.(parsed);
   host.migrateMetadataDefaults(parsed.data, reference);
   const metadata = await host.parseMetadata(parsed.data, options?.trial);
   const element = host.createElement(metadata, parsed.content, options);
@@ -215,7 +220,7 @@ export class ElementLoader<T extends IElement> {
       // Observed before the bytes are read: a later change makes the check fail, never pass stale.
       const version = await this.storageLayer.readCacheVersion(relativePath);
       const content = await this.readContent(relativePath);
-      const element = await reconstructDefinition(this.host, content, relativePath);
+      const element = await reconstructDefinition(this.host, content, relativePath, {stored: true});
 
       this.cache.cacheElement(element, relativePath, lease, version);
 
@@ -271,7 +276,7 @@ export class ElementLoader<T extends IElement> {
   /** Hydrate the exact bytes paired with a guarded update snapshot. */
   async loadDefinitionFromContent(content: string, relativePath: string): Promise<T> {
     try {
-      return await reconstructDefinition(this.host, content, relativePath, { partial: true });
+      return await reconstructDefinition(this.host, content, relativePath, { partial: true, stored: true });
     } catch (cause) {
       throw elementReadFailure(cause, relativePath);
     }
@@ -282,7 +287,7 @@ export class ElementLoader<T extends IElement> {
   }
 
   /** Hydrate a same-read snapshot completely without reading storage or publishing cache state. */
-  async hydrateDefinitionFromContent(content: string, relativePath: string, options?: { captureReadSnapshot?: boolean; suppressLoadPolicy?: boolean; quietMemory?: boolean }): Promise<T> {
+  async hydrateDefinitionFromContent(content: string, relativePath: string, options?: ReconstructionOptions): Promise<T> {
     try {
       return await reconstructDefinition(this.host, content, relativePath, options);
     } catch (cause) {
@@ -382,7 +387,7 @@ export class ElementLoader<T extends IElement> {
       if (cached) return cached;
 
       const raw = await this.readContent(reference);
-      return await reconstructDefinition(this.host, raw, reference, { partial: true });
+      return await reconstructDefinition(this.host, raw, reference, { partial: true, stored: true });
     } catch (cause) {
       throw elementReadFailure(cause, reference);
     }

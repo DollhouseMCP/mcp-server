@@ -1,6 +1,6 @@
 import { displayName, displayRefusal } from '../services/validation/definitionDisplay.js';
 import type { ElementType } from '../portfolio/types.js';
-import { ElementMissingError, ElementReadError, clientReadFailureReason } from '../elements/base/ElementReadError.js';
+import { ElementMissingError, ElementReadError, clientReadFailureReason, formatReadFailures } from '../elements/base/ElementReadError.js';
 
 import { DefinitionIdentityChangeError } from '../elements/base/DefinitionIdentityChangeError.js';
 
@@ -102,7 +102,7 @@ export function pullFailureDetail(error: unknown, confirmed = true): string {
   const refusal = displayRefusal(error);
   if (refusal) return ': ' + refusal.field + ' — ' + refusal.message + (confirmed ? ' This definition was not saved.' : '');
   if (error instanceof ElementMissingError) return missingDefinitionDetail;
-  if (error instanceof ElementReadError) return ': Local definition unavailable';
+  if (error instanceof ElementReadError) return ': ' + formatReadFailures(error).join('\n');
   if (error instanceof DefinitionIdentityChangeError) return `: EIDENTITYCHANGE (expected ${displayName(error.expectedName)}, received ${displayName(error.incomingName)})`;
   const failure = error as { code?: unknown; occupantName?: unknown } | null;
   const code = failure?.code;

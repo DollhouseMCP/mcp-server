@@ -571,11 +571,23 @@ describe('Memory Element', () => {
       }
     });
     
+    it('rejects bidi tags before evicting an entry at capacity', async () => {
+      const full = new Memory({ maxEntries: 1, onFull: 'evict_oldest' }, metadataService);
+      const entry = await full.addEntry('Original');
+      for (const mark of ['\u200e', '\u200f', '\u061c', '\u202a', '\u202b', '\u202c', '\u202d', '\u202e', '\u2066', '\u2067', '\u2068', '\u2069']) {
+        await expect(full.addEntry('New', ['a' + mark + 'b'])).rejects.toThrow(/bidirectional/u);
+        expect([...full.getEntries().values()]).toEqual([entry]);
+      }
+    });
+
     it('should handle Unicode attacks', async () => {
+      for (const control of ['\uFEFF', '\u2028', '\u2029', '\u0085', '\u0000', '\u0001', '\u0086']) {
+        await expect(memory.addEntry(control + 'test')).rejects.toThrow(/control characters/u);
+      }
       const unicodePayloads = [
-        '\u202E\u202D\u202C', // Direction override
+        '\u200e\u200f\u061c', // Direction marks
         'A\u0301\u0302\u0303\u0304', // Multiple combining characters
-        '\uFEFF\u200B\u200C\u200D' // Zero-width characters
+        '\u200B\u200C\u200D' // Zero-width characters
       ];
       
       for (const payload of unicodePayloads) {

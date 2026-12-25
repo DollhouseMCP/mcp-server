@@ -6,6 +6,7 @@
  * with a `-agent` suffix or other non-standard naming.
  */
 
+import { slugNameKey } from '../../../../src/storage/ElementNameKeys.js';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import * as path from 'path';
 import * as os from 'os';
@@ -361,15 +362,15 @@ describe('AgentManager.read() flexible fallback (#607)', () => {
       expect(agent?.metadata.name).toBe('my-agent');
     });
 
-    it('should accept metadata that resolves to the requested storage fallback identity', async () => {
+    it('accepts the generated stem for separator-only metadata', async () => {
       fileOperationsService.readFile.mockImplementation(async (filePath: string) => {
-        if (path.basename(filePath) === 'unnamed.md') {
+        if (path.basename(filePath) === slugNameKey('---') + '.md') {
           return AGENT_CONTENT_STORAGE_FALLBACK_IDENTITY;
         }
         throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
       });
 
-      const agent = await agentManager.read('unnamed');
+      const agent = await agentManager.read(slugNameKey('---'));
 
       expect(agent?.metadata.name).toBe('---');
       expect(mockPortfolioManager.listElements).not.toHaveBeenCalled();

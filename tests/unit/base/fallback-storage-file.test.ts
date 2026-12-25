@@ -1,8 +1,4 @@
-/**
- * A name with no filename characters is stored under the fallback identity (unnamed.md). That
- * file answers only its own name, or its own stem; any other text that merely derives the same
- * fallback file never selects, deletes, activates or updates it.
- */
+import { slugNameKey } from '../../../src/storage/ElementNameKeys.js';
 import { describe, it, expect, afterEach, beforeEach } from '@jest/globals';
 import { mkdtemp, mkdir, writeFile, rm, access } from 'node:fs/promises';
 import os from 'node:os';
@@ -27,9 +23,9 @@ describe('fallback storage file selection', () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  it('never selects, deletes, activates or updates 日本語 for another name that derives its file', async () => {
+  it('never selects, deletes, activates or updates 日本語 for another name sharing its legacy fallback', async () => {
     const manager = suite.skillManager;
-    expect(manager.getElementFilename('日本語')).toBe('unnamed.md');
+    expect(manager['getElementFilename']('日本語')).toMatch(/^[a-f0-9]{16}\.md$/u);
     await writeFile(path.join(dir, 'unnamed.md'), skill('日本語'));
 
     for (const other of ['中文', '???', '---']) {
@@ -44,9 +40,10 @@ describe('fallback storage file selection', () => {
 
   it('keeps a separator-only name addressable by its own name and by its file stem', async () => {
     const manager = suite.skillManager;
-    await writeFile(path.join(dir, 'unnamed.md'), skill("'---'"));
+    const stem = slugNameKey('---');
+    await writeFile(path.join(dir, stem + '.md'), skill("'---'"));
     expect((await manager.findByName('---'))?.metadata.name).toBe('---');
-    expect((await manager.findByName('unnamed'))?.metadata.name).toBe('---');
-    expect((await manager.findForUpdate('unnamed'))?.element.metadata.name).toBe('---');
+    expect((await manager.findByName(stem))?.metadata.name).toBe('---');
+    expect((await manager.findForUpdate(stem))?.element.metadata.name).toBe('---');
   });
 });

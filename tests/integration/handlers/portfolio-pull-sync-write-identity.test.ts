@@ -252,6 +252,23 @@ describe('Portfolio download storage identity', () => {
     expect(await readFile(file, 'utf8')).toBe(original);
   });
 
+  it('refuses unsafe downloaded memory bytes before publishing the named source', async () => {
+    const memory = ElementType.MEMORY;
+    const manager = env.container.resolve<ElementManagerLookup>('ElementManagerLookup').managerFor(memory);
+    const write = jest.spyOn(manager, 'writeDefinitionContent');
+    const file = path.join(env.portfolioManager.getElementDir(memory), 'probe.yaml');
+    const publish = (raw: string) => sync['persistDownloadedElement'](manager, memory, raw, undefined, 'memories/probe.yaml');
+    for (const control of ['\0', '\u0081', '\u2028', '\uFEFF']) {
+      const raw = definition('Probe', 'a' + control + 'b');
+      await expect(publish(raw)).rejects.toThrow();
+      expect(write).toHaveBeenCalledWith(raw, {kind: 'create', path: 'probe.yaml'});
+      await expect(readFile(file)).rejects.toMatchObject({code: 'ENOENT'});
+    }
+    const valid = definition('Probe', 'می‌خواهم 👨‍👩 ✈️');
+    await publish(valid);
+    expect(await readFile(file, 'utf8')).toBe(valid);
+  });
+
   it('non-head memory pull replaces its matched file with a snapshot guard', async () => {
     const memoryType = ElementType.MEMORY;
     const memoryDirectory = env.portfolioManager.getElementDir(memoryType);

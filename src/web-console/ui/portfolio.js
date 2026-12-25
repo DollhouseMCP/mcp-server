@@ -696,7 +696,8 @@ async function openModal(list, idx, opener) {
     return;
   }
   if (res.status !== 200 || !res.body) {
-    body.textContent = `Couldn't load this element (status ${res.status}).`;
+    const detail = res.status === 503 && Array.isArray(res.body?.failures) && str(res.body.detail);
+    body.textContent = detail || `Couldn't load this element (status ${res.status}).`;
     return;
   }
   modalEl = { ...modalEl, ...res.body, metadata: res.body.metadata ?? {}, _etag: res.etag };

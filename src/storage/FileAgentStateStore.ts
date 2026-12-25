@@ -7,6 +7,9 @@ import type { FileLockManager } from '../security/fileLockManager.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import type { IFileOperationsService } from '../services/FileOperationsService.js';
 import type { SerializationService } from '../services/SerializationService.js';
+import { legacyFilenameStem } from './ElementNameKeys.js';
+import { createHash } from 'node:crypto';
+import { normalizeElementFilename } from '../utils/filesystem.js';
 import { logger } from '../utils/logger.js';
 import type {
   AgentStateKey,
@@ -79,6 +82,16 @@ type SerializedAgentState = Omit<
   stateVersion?: unknown;
 };
 
+// The dot separates this namespace from all legacy and generated ASCII slugs.
+export function separateStateStem(definitionStem: string): string {
+  return 'by-file.' + createHash('sha256').update(definitionStem).digest('hex');
+}
+
+function stateStem(key: AgentStateKey): string {
+  if (key.separate && key.definitionStem !== undefined) return separateStateStem(key.definitionStem);
+  return key.definitionStem === undefined ? normalizeElementFilename(key.name) : legacyFilenameStem(key.definitionStem);
+}
+
 export class FileAgentStateStore implements IAgentStateStore {
   private readonly stateDirProvider: () => string;
   private readonly maxYamlSize: number;
@@ -91,15 +104,24 @@ export class FileAgentStateStore implements IAgentStateStore {
     this.maxYamlSize = deps.maxYamlSize ?? AGENT_STATE_MAX_YAML_SIZE;
   }
 
-  async load(key: AgentStateKey, options: AgentStateLoadOptions = {}): Promise<AgentState | null> {
-    const normalizedName = this.normalizeFilename(key.name);
+  private cacheKey(stem: string, filePath: string): string {
+    return typeof this.deps.stateDir === 'function' ? filePath : stem;
+  }
 
-    const cachedState = this.deps.stateCache.get(normalizedName);
-    if (!options.strict && cachedState !== undefined) {
-      return cachedState;
-    }
+  // Session-local keys retain independent snapshots. Attached definitions
+  // must rehydrate the resolved sidecar, including after external edits.
+  private sessionSnapshot(key: AgentStateKey, cacheKey: string, options: AgentStateLoadOptions): AgentState | undefined {
+    if (options.strict || key.definitionStem !== undefined) return undefined;
+    return this.deps.stateCache.get(cacheKey);
+  }
+
+  async load(key: AgentStateKey, options: AgentStateLoadOptions = {}): Promise<AgentState | null> {
+    const normalizedName = stateStem(key);
 
     const statePath = path.join(this.stateDir, `${normalizedName}${AGENT_STATE_FILE_EXTENSION}`);
+    const cacheKey = this.cacheKey(normalizedName, statePath);
+    const cached = this.sessionSnapshot(key, cacheKey, options);
+    if (cached) return cached;
 
     try {
       const content = await this.deps.fileOperations.readFile(statePath, { encoding: 'utf-8' });
@@ -121,7 +143,7 @@ export class FileAgentStateStore implements IAgentStateStore {
         throw new AgentStateParsedSizeLimitError(parsedStateBytes);
       }
       if (!options.strict) {
-        this.deps.stateCache.set(normalizedName, state);
+        this.deps.stateCache.set(cacheKey, state);
       }
       return state;
     } catch (error) {
@@ -177,7 +199,7 @@ export class FileAgentStateStore implements IAgentStateStore {
       await this.ensureStateDirectory();
     }
 
-    const normalizedName = this.normalizeFilename(key.name);
+    const normalizedName = stateStem(key);
     const filePath = path.join(this.stateDir, `${normalizedName}${AGENT_STATE_FILE_EXTENSION}`);
 
     return this.deps.fileLockManager.withLock(`agent-state:${normalizedName}`, async () => {
@@ -248,7 +270,7 @@ export class FileAgentStateStore implements IAgentStateStore {
       );
       await this.deps.fileOperations.writeFile(filePath, yamlContent, { encoding: 'utf-8' });
       state.stateVersion = nextVersion;
-      this.deps.stateCache.set(normalizedName, state);
+      this.deps.stateCache.set(this.cacheKey(normalizedName, filePath), state);
 
       logger.debug('Agent state saved successfully', {
         agentName: key.name,
@@ -261,7 +283,7 @@ export class FileAgentStateStore implements IAgentStateStore {
   }
 
   async delete(key: AgentStateKey): Promise<void> {
-    const normalizedName = this.normalizeFilename(key.name);
+    const normalizedName = stateStem(key);
     const statePath = path.join(this.stateDir, `${normalizedName}${AGENT_STATE_FILE_EXTENSION}`);
 
     try {
@@ -274,7 +296,7 @@ export class FileAgentStateStore implements IAgentStateStore {
       }
     }
 
-    this.deps.stateCache.delete(normalizedName);
+    this.deps.stateCache.delete(this.cacheKey(normalizedName, statePath));
   }
 
   async warnIfOrphanedStateFiles(): Promise<void> {
@@ -301,20 +323,6 @@ export class FileAgentStateStore implements IAgentStateStore {
 
   private async ensureStateDirectory(): Promise<void> {
     await this.deps.fileOperations.createDirectory(this.stateDir);
-  }
-
-  private normalizeFilename(name: string): string {
-    if (!name || name.trim().length === 0) {
-      return 'unnamed';
-    }
-
-    return name
-      .replaceAll(/([a-z])([A-Z])/g, '$1-$2')
-      .replaceAll(/[\s_]+/g, '-')
-      .toLowerCase()
-      .replaceAll(/[^a-z0-9-]/g, '-')
-      .replaceAll(/-+/g, '-')
-      .replaceAll(/^-+|-+$/g, ''); // NOSONAR — anchored alternation, each branch has a single quantifier; no overlap, no backtracking
   }
 
   private prepareStateForSerialization(state: AgentState): Record<string, unknown> {

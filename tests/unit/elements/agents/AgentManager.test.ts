@@ -1133,7 +1133,7 @@ Content`);
 
     it('should reject invalid agent names', async () => {
       await expect(agentManager.create(
-        'invalid name!',
+        'invalid/name',
         'Description',
         'Valid content for testing agent creation'
       )).rejects.toMatchObject({code:'element_request_invalid',issues:[{path:'name',message:expect.stringMatching(/Invalid|invalid characters/)}]});
@@ -1368,8 +1368,9 @@ Content`;
       expect(agentManager.validateName('valid123').valid).toBe(true);
 
       expect(agentManager.validateName('').valid).toBe(false);
-      expect(agentManager.validateName('invalid name').valid).toBe(false);
-      expect(agentManager.validateName('invalid!name').valid).toBe(false);
+      expect(agentManager.validateName('Привет мир').valid).toBe(true);
+      expect(agentManager.validateName('Аdmin').valid).toBe(false);
+      expect(agentManager.validateName('invalid/name').valid).toBe(false);
       expect(agentManager.validateName('a'.repeat(101)).valid).toBe(false);
     });
 
@@ -1509,7 +1510,7 @@ This is the agent content.`;
         .rejects.toThrow('exceeds allowed size');
     });
 
-    it('should cache loaded state', async () => {
+    it('reuses a warm agent and rereads its sidecar on fresh hydration', async () => {
       let callCount = 0;
       fileOperationsService.readFile.mockImplementation(asAsyncRead((path: string) => {
           callCount++;
@@ -1540,13 +1541,10 @@ Content`;
       await agentManager.read(TEST_AGENT_NAME);
       expect(callCount).toBe(2);
 
-      // Force an element-cache miss by clearing the base-class LRU. The state
-      // cache lives on AgentManager and is independent of the element cache —
-      // so the next read should re-fetch the agent file but reuse the cached
-      // AgentState, confirming the two layers are separate.
+      // Rehydration must observe a switched path or an external write.
       agentManager.clearCache();
       await agentManager.read(TEST_AGENT_NAME);
-      expect(callCount).toBe(3); // +1 agent file read; state came from stateCache
+      expect(callCount).toBe(4);
     });
 
     it('should acquire file lock during state save to prevent TOCTOU race (Issue #107)', async () => {

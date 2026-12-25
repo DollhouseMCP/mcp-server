@@ -1,10 +1,12 @@
+import { requireCompleteCollection } from '../../../src/elements/base/CollectionReport.js';
+import { SecureYamlParser } from '../../../src/security/secureYamlParser.js';
 import { visitSequentially } from '../../../src/utils/visitSequentially.js';
 import { refusedElementContent } from '../../../src/services/validation/ElementRequestValidationError.js';
 import { DefinitionCommittedReadbackError } from '../../../src/elements/base/DefinitionCommittedReadbackError.js';
 import { pullFailureDetail } from '../../../src/handlers/PortfolioPullError.js';
 import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
 import { SECURITY_LIMITS } from '../../../src/security/constants.js';
-import { ElementIndeterminateError, ElementMissingError } from '../../../src/elements/base/ElementReadError.js';
+import { ElementIndeterminateError, ElementMissingError, elementReadFailure, ElementUnreadableError } from '../../../src/elements/base/ElementReadError.js';
 import { DefinitionIdentityChangeError } from '../../../src/elements/base/DefinitionIdentityChangeError.js';
 import { PortfolioPullHandler, PullOptions, PortfolioPullHandlerDependencies } from '../../../src/handlers/PortfolioPullHandler.js';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
@@ -93,7 +95,7 @@ describe('PortfolioPullHandler', () => {
       refusedElementContent({path: 'content', reason: 'definition_invalid', message: 'private'})];
     const actions = {toAdd: [action], toUpdate: [], toDelete: [],
       toSkip: [{...action, reason: 'local definition unreadable: ' + name}],
-      localFailures: [{type: action.type, reference: name, reason: name}]};
+      localFailures: [{type: action.type, reference: name, reason: name, loadIssue: {description: name}}]};
     const messages: string[] = [];
     const pull = handler as any;
     pull.appendInventoryNotices(actions, 'additive', messages);
@@ -236,8 +238,40 @@ describe('PortfolioPullHandler', () => {
 
   it('includes an indeterminate refusal reason in progress', () => {
     expect(pullFailureDetail(new ElementIndeterminateError('Identity unclear', {
-      failures: [{reference: 'foo.md', reason: 'Unreadable'}],
-    }))).toContain('Local definition unavailable');
+      failures: [{reference: 'foo.md', reason: 'Unreadable', loadIssue: {description: 'private text'}}],
+    }))).toBe(': foo.md: Local definition unavailable');
+  });
+
+  it('reports each failure first discovered during rebuild after a successful download', async () => {
+    jest.spyOn(handler as any, 'downloadAndSaveElement').mockResolvedValue(undefined);
+    mockDeps.indexManager.rebuildIndex.mockImplementation(async () => {
+      try {
+        SecureYamlParser.parse('---\nname: [PRIVATE_MARKER\n---\nBody');
+      } catch (cause) {
+        const error = elementReadFailure(cause, 'bad.md');
+        if (!(error instanceof ElementUnreadableError)) throw cause;
+        requireCompleteCollection({complete: false, items: [], failures: [
+          {reference: 'skills/bad.md', error},
+          {reference: 'other.md', error: new ElementUnreadableError('PRIVATE_STORAGE')},
+        ]});
+      }
+    });
+    const messages: string[] = [];
+    const result = await (handler as any).executeSyncActions({toAdd: [{type: ElementType.PERSONA, name: 'New'}],
+      toUpdate: [], toDelete: [], toSkip: []}, 'user', 'repo', messages, 'test-token');
+    expect(result).toMatchObject({added: 1, incomplete: true});
+    const notice = messages.find(line => line.includes('Index rebuild incomplete'));
+    expect(notice).toContain('skills/bad.md: content is not valid YAML');
+    expect(notice).toContain('other.md: Local definition unavailable');
+    expect(notice).not.toContain('PRIVATE');
+  });
+
+  it('uses the action name for an update failure without a reference', async () => {
+    jest.spyOn(handler as any, 'downloadAndSaveElement').mockRejectedValue(new ElementUnreadableError('PRIVATE'));
+    const messages: string[] = [];
+    await (handler as any).executeSyncActions({toAdd: [], toUpdate: [{type: ElementType.SKILL, name: 'Foo'}],
+      toDelete: [], toSkip: []}, 'user', 'repo', messages, 'test-token');
+    expect(messages.join(' ')).toContain('Failed to update: skills/Foo: Local definition unavailable');
   });
 
   it('reports an incomplete rebuild after committed writes', async () => {

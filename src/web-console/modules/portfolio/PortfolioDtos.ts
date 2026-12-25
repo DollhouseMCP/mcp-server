@@ -79,6 +79,7 @@ export interface PortfolioExportFailureDto {
   readonly reference?: string;
   readonly name?: string;
   readonly reason: PortfolioExportFailureReason;
+  readonly details?: readonly string[];
 }
 
 export interface PortfolioSyncJobDto {

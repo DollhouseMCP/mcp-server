@@ -29,7 +29,7 @@ import { ContentValidator } from '../../security/contentValidator.js';
 import { SecurityError, ValidationError } from '../../security/errors.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 import { contentRejectionIssue, markContentRejection } from '../../security/contentRejection.js';
-import { SecureYamlParser } from '../../security/secureYamlParser.js';
+import { SecureYamlParser, hasFrontmatterFraming, matchFrontmatterFrame } from '../../security/secureYamlParser.js';
 import type { FileOperationsService } from '../../services/FileOperationsService.js';
 import { ElementTransactionScope } from './ElementTransactionScope.js';
 import {
@@ -589,6 +589,9 @@ export class ElementPersister<T extends IElement> {
   validateSourceContent(content: string, frame: DefinitionSourceFrame): Record<string, unknown> {
     if (content.length > frame.maxSourceLength) throw markContentRejection(new SecurityError('Definition source exceeds maximum size', 'medium'), 'content', 'content_too_large');
     const contentContext = this.elementTypeToContext[this.host.elementType];
+    if (this.host.elementType === ElementType.MEMORY && hasFrontmatterFraming(content)) {
+      SecureYamlParser.checkBody(matchFrontmatterFrame(content)?.body ?? content, 'memory');
+    }
     const validation = ContentValidator.validateAndSanitize(content, { contentContext, maxLength: frame.maxSourceLength });
     if (!validation.isValid && validation.severity === 'critical') {
       throw markContentRejection(new SecurityError('Critical security threat in definition source', 'critical'), 'content');

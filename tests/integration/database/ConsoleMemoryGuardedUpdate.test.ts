@@ -1,3 +1,6 @@
+import { SecureYamlParser } from '../../../src/security/secureYamlParser.js';
+import { storedProse, storedScalar, storedSourceEdits, withEntrySource } from '../../helpers/storedMemoryProse.js';
+import { ConsoleStoreValidationError } from '../../../src/web-console/stores/ConsoleStoreValidation.js';
 import { rejectGuardedDefinition } from '../../helpers/guardedAdmission.js';
 /** Actual dormant console UPDATE on uniquely owned required-CI PostgreSQL fixtures. */
 import { describe, expect, it, jest } from '@jest/globals';
@@ -148,6 +151,79 @@ requiredDescribe('actual guarded console memory UPDATE with owned PostgreSQL', (
     expect(prepare).not.toHaveBeenCalled();
     expect(await f.snapshot()).toEqual(before);
   }));
+
+  it('keeps the typed tag path on a guarded direction mark refusal', () => isolated('entry-tag-path', async context => {
+    const {f, store, manager} = context;
+    const observed = await baseline(context);
+    const before = await f.snapshot();
+    const prepare = jest.spyOn(manager, 'prepareGuardedMemoryReplacement');
+    const content = 'entries: [{tags: ["a\\u200eb"]}]';
+    const error = await store.update({...input(context, observed.contentHash), content}).catch(failure => failure);
+    expect(error).toBeInstanceOf(PortfolioElementRequestValidationError);
+    expect(JSON.stringify(error)).toContain('content.entries[0].tags[0]');
+    expect(prepare).not.toHaveBeenCalled();
+    expect(await f.snapshot()).toEqual(before);
+  }));
+
+  it.each(['entries: &loop [*loop]', 'entries: ' + '['.repeat(200) + 'x' + ']'.repeat(200), 'entries: ' + '['.repeat(70) + 'x' + ']'.repeat(70),
+    '"entries[9].content": "hidden\\uFEFFvalue"'])('refuses guarded mapping before preparation: %s', content =>
+    isolated('mapping-refusal', async context => {
+      const {f, store, manager} = context;
+      const observed = await baseline(context);
+      const before = await f.snapshot();
+      const prepare = jest.spyOn(manager, 'prepareGuardedMemoryReplacement');
+      const save = jest.spyOn(manager, 'save');
+      await expect(store.update({...input(context, observed.contentHash), content})).rejects.toBeInstanceOf(ConsoleStoreValidationError);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+      expect(await f.snapshot()).toEqual(before);
+    }));
+
+  async function seedLegacyEntry(context: Context, raw: string, clean: string) {
+    const {f} = context;
+    // Prepare the matching entry projection, then seed historical bytes directly.
+    await f.layer.writeContent('memories', f.name, clean, {author: 'test-author', version: '1.0.0', description: '', tags: []});
+    const projection = (await f.snapshot()).entries;
+    await f.maintenance`UPDATE public.elements SET raw_content=${raw} WHERE id=${f.memoryId}::uuid`;
+    if (raw !== clean) await expect(context.layer.readHeadSnapshot(f.memoryId)).rejects.toMatchObject({code: 'EHEADOUTOFSYNC'});
+    const seeded = await f.snapshot();
+    expect(seeded.entries).toEqual(projection);
+    expect(SecureYamlParser.parseRawYaml(JSON.parse(seeded.parent).raw_content, {contentPolicy: 'stored-memory'}))
+      .toEqual(yaml.load(clean, {schema: yaml.JSON_SCHEMA}));
+    // Mark only this verified disposable fixture as synchronized.
+    await f.maintenance`UPDATE public.elements SET memory_entries_out_of_sync=false WHERE id=${f.memoryId}::uuid`;
+  }
+
+  it.each(storedSourceEdits)('guarded $edit edit of a stored marked source', ({edit, expected}) =>
+    isolated('marked-source-' + edit, async context => {
+      const {f, store, manager} = context;
+      await seedLegacyEntry(context, withEntrySource(f.raw, 'a\u200fb', 'x\u2028y'), withEntrySource(f.raw, 'ab', 'xy'));
+      const before = await baseline(context);
+      expect(yaml.load(before.content)).toMatchObject({entries: [{content: 'xy', metadata: {source: 'ab'}}]});
+      const request = input(context, before.contentHash);
+      await expect(store.update({...request, content: withEntrySource(before.content, 'a\u061cb')}))
+        .rejects.toMatchObject({issues: [expect.objectContaining({path: 'content.entries[0].metadata'})]});
+      await store.update({...request, ...(edit === 'correcting' ? {content: withEntrySource(before.content, expected)} : {})});
+      manager.clearCache();
+      const after = await manager.findGuardedMemoryForUpdate(f.name, f.userId);
+      expect(after!.memory.metadata.description).toBe('Console submitted description');
+      expect([...after!.memory.getEntries().values()]).toMatchObject([{content: 'xy', metadata: {source: expected}}]);
+    }));
+
+  it.each(storedProse)('keeps cleaned $label entry during a guarded description edit', ({label, text, expected}) =>
+    isolated('legacy-prose-' + label, async context => {
+      const {f, store, manager} = context;
+      const raw = f.raw.replace('"Preserved entry"', storedScalar(text));
+      const clean = f.raw.replace('"Preserved entry"', storedScalar(expected));
+      await seedLegacyEntry(context, raw, clean);
+      const before = await baseline(context);
+      expect(yaml.load(before.content)).toMatchObject({entries: [{content: expected}]});
+      await store.update(input(context, before.contentHash));
+      manager.clearCache();
+      const after = await manager.findGuardedMemoryForUpdate(f.name, f.userId);
+      expect(after!.memory.metadata.description).toBe('Console submitted description');
+      expect([...after!.memory.getEntries().values()].map(entry => entry.content)).toEqual([expected]);
+    }));
 
   it('resets echoed guarded trust without changing untouched replicated authority', () => isolated('entry-authority-reset', async context => {
     const {f, store} = context;
