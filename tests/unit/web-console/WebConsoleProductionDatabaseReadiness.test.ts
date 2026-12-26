@@ -57,7 +57,9 @@ describe('PostgresProductionDatabaseReadiness', () => {
     expect(query).not.toContain('information_schema');
   });
 
-  it.each(['auth_signing_keys', 'audit_hmac_keys', 'companion_push_devices', 'companion_ingest_tokens'])('still requires %s in the catalog', async missing => {
+  it.each([
+    'auth_signing_keys', 'audit_hmac_keys', 'companion_push_devices', 'companion_ingest_tokens', 'companion_alert_replies',
+  ])('still requires %s in the catalog', async missing => {
     const readiness = createPostgresProductionDatabaseReadiness({
       db: dbWithRows([identityRow()], tableRows([missing])),
       expectedDatabaseName: 'dollhouse_prod',

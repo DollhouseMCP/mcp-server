@@ -14,14 +14,23 @@ const keyReference = {
 export const pushEncryptionKey = z.strictObject({ ...keyReference, public_key: publicKey });
 export type PushEncryptionKey = z.infer<typeof pushEncryptionKey>;
 
-const encryptedPayload = z.strictObject({
+const envelopeFields = {
   ...keyReference,
-  device_id: z.uuid().toLowerCase(),
   epk: publicKey,
   nonce: z.string().regex(/^[A-Za-z0-9_-]{16}$/u),
   ct: z.string().min(22).max(2800).regex(/^[A-Za-z0-9_-]+$/u)
     .refine(value => Buffer.from(value, 'base64url').toString('base64url') === value),
+};
+
+const encryptedPayload = z.strictObject({ ...envelopeFields, device_id: z.uuid().toLowerCase() });
+
+export const companionSource = z.enum(['zulip', 'agent', 'webhook', 'generic']);
+export const encryptedReplyEnvelope = z.strictObject({
+  ...envelopeFields,
+  reply_id: z.uuid().toLowerCase(),
+  source: companionSource,
 });
+export type EncryptedReplyEnvelope = z.infer<typeof encryptedReplyEnvelope>;
 
 export const encryptedPayloads = z.array(encryptedPayload).min(1).max(20)
   .refine(items => new Set(items.map(item => item.device_id)).size === items.length);

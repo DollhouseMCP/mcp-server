@@ -1,18 +1,22 @@
 import { describe, expect, it } from '@jest/globals';
 import { readFileSync } from 'node:fs';
 import { getTableConfig } from 'drizzle-orm/pg-core';
-import { companionAuthChallenges, companionIngestTokens, companionPushDevices } from '../../../src/database/schema/index.js';
+import {
+  companionAlertReplies, companionAuthChallenges, companionIngestTokens, companionPushDevices,
+} from '../../../src/database/schema/index.js';
 
 const folder = new URL('../../../src/database/migrations/', import.meta.url);
 const tag = '0074_companion_push_devices';
 const challengeTag = '0076_companion_auth_challenges';
 const pushTag = '0079_companion_push_encryption';
+const replyTag = '0080_companion_alert_replies';
+const replyMigration = readFileSync(new URL(replyTag + '.sql', folder), 'utf8').replaceAll('\r\n', '\n');
 const pushMigration = readFileSync(new URL(pushTag + '.sql', folder), 'utf8');
 const extension = readFileSync(new URL(challengeTag + '.sql', folder), 'utf8').replaceAll('\r\n', '\n');
-const migration = readFileSync(new URL(tag + '.sql', folder), 'utf8').replaceAll('\r\n', '\n') + extension;
+const migration = readFileSync(new URL(tag + '.sql', folder), 'utf8').replaceAll('\r\n', '\n') + extension + replyMigration;
 
 describe('Companion migration and Drizzle schemas', () => {
-  it('registers 0074 immediately after 0073', () => {
+  it('registers companion migrations at increasing journal timestamps', () => {
     const { entries } = JSON.parse(readFileSync(new URL('meta/_journal.json', folder), 'utf8'));
     expect(entries[74]).toMatchObject({ idx: 74, tag, breakpoints: true, version: '7' });
     expect(entries[74].when).toBeGreaterThan(entries[73].when);
@@ -20,9 +24,11 @@ describe('Companion migration and Drizzle schemas', () => {
     expect(entries[76].when).toBeGreaterThan(entries[75].when);
     expect(entries[79]).toMatchObject({ idx: 79, tag: pushTag, breakpoints: true, version: '7' });
     expect(entries[79].when).toBeGreaterThan(entries[78].when);
+    expect(entries[80]).toMatchObject({ idx: 80, tag: replyTag, breakpoints: true, version: '7' });
+    expect(entries[80].when).toBeGreaterThan(entries[79].when);
   });
 
-  it.each([companionPushDevices, companionIngestTokens, companionAuthChallenges])('matches the SQL columns and owner policy', table => {
+  it.each([companionPushDevices, companionIngestTokens, companionAuthChallenges, companionAlertReplies])('matches the SQL columns and owner policy', table => {
     const config = getTableConfig(table);
     const ddl = migration.split(`CREATE TABLE "${config.name}"`)[1].split(');')[0];
     const names = Array.from(ddl.matchAll(/^ {2}"([a-z_]+)"/gmu), match => match[1]);
@@ -38,6 +44,15 @@ describe('Companion migration and Drizzle schemas', () => {
     expect(migration).toContain(`CREATE POLICY "${config.name}_owner" ON "${config.name}" FOR ALL
   USING (${owner})
   WITH CHECK (${owner})`);
+  });
+
+  it('indexes the reply queue, alert history and expiry', () => {
+    expect(companionAlertReplies.replyId.primary).toBe(true);
+    expect(companionAlertReplies.userId.getSQLType()).toBe(companionIngestTokens.userId.getSQLType());
+    expect(getTableConfig(companionAlertReplies).indexes).toHaveLength(3);
+    expect(replyMigration).toContain('(user_id, status, created_at)');
+    expect(replyMigration).toContain('(user_id, alert_id, created_at DESC)');
+    expect(replyMigration).toContain('(expires_at)');
   });
 
   it('keys devices by account, app and digest, and stores only a unique ingest digest', () => {

@@ -4,11 +4,16 @@ import type { ApnsPushDispatcher } from './ApnsPushDispatcher.js';
 import { rejectRequest, reserveRequest, secureTransport, type CompanionAuthOptions } from './CompanionAuthMiddleware.js';
 import type { CompanionIngestTokenStore } from './CompanionIngestTokenStore.js';
 import type { CompanionDeviceStore } from './CompanionDeviceStore.js';
-import { encryptedPayloads } from './PushEncryption.js';
+import type { CompanionReplyStore } from './CompanionReplyStore.js';
+import { companionSource as source, encryptedPayloads } from './PushEncryption.js';
 import { SecurityMonitor } from '../../../security/securityMonitor.js';
 import type { RecentAlerts } from './RecentAlerts.js';
 
-const source = z.enum(['zulip', 'agent', 'webhook', 'generic']);
+const pollQuery = z.strictObject({
+  limit: z.string().regex(/^(?:[1-9]|[1-4]\d|50)$/u).transform(Number).default(20),
+});
+const ackPath = '/replies/:reply_id/ack';
+const ackBody = z.strictObject({});
 
 function text(max: number) {
   return z.string().regex(/^[^\p{Cc}\p{Cs}\p{Bidi_Control}]+$/u)
@@ -67,6 +72,7 @@ export interface IngestOptions {
   tokens: Pick<CompanionIngestTokenStore, 'mint' | 'list' | 'revoke' | 'authenticate'>;
   push: Pick<ApnsPushDispatcher, 'dispatch' | 'dispatchEncrypted'>;
   alerts: RecentAlerts;
+  replies?: CompanionReplyStore;
 }
 
 export function tokenRouter(tokens: IngestOptions['tokens']): Router {
@@ -107,7 +113,6 @@ function producerAuth(options: IngestOptions, windows: CompanionAuthOptions['win
     if (!await reserveRequest(windows, principal.userId, 'companion:ingest')) {
       return rejectRequest(res, 429, 'ingest_rate_limited');
     }
-    if (req.method === 'POST' && !req.is('application/json')) return rejectRequest(res, 415, 'json_required');
     res.locals.producer = principal;
     next();
   };
@@ -141,6 +146,26 @@ async function acceptEvent(options: IngestOptions, devices: Devices | undefined,
   res.json({ accepted: true, deduplicated: !result.push, alert_id: result.alert_id });
 }
 
+function producerReplyRoutes(router: Router, authenticate: RequestHandler, store: CompanionReplyStore) {
+  router.get('/replies', authenticate, async (req, res) => {
+    const query = pollQuery.safeParse(req.query);
+    if (!query.success) return rejectRequest(res, 400, 'invalid_query');
+    const { userId, sourceScope } = res.locals.producer;
+    return res.json({ replies: await store.listPendingForProducer(userId, sourceScope, query.data.limit) });
+  });
+  router.post(ackPath, authenticate, json({ limit: '1kb', inflate: false }), async (req, res) => {
+    const id = z.uuid().toLowerCase().safeParse(req.params.reply_id);
+    if (!id.success) return rejectRequest(res, 400, 'invalid_reply_id');
+    const hasBody = req.get('Transfer-Encoding') || Number(req.get('Content-Length')) > 0;
+    if (hasBody && !req.is('application/json')) return rejectRequest(res, 415, 'json_required');
+    if (hasBody && !ackBody.safeParse(req.body).success) return rejectRequest(res, 400, 'invalid_request');
+    const { userId, sourceScope } = res.locals.producer;
+    const result = await store.ack(userId, sourceScope, id.data);
+    if (!result) return rejectRequest(res, 404, 'reply_not_found');
+    return res.json(result);
+  });
+}
+
 export function producerRouter(options: IngestOptions | undefined, windows: CompanionAuthOptions['windows'], devices?: Devices) {
   const router = Router();
   const unavailable: RequestHandler = (_req, res) => {
@@ -148,18 +173,26 @@ export function producerRouter(options: IngestOptions | undefined, windows: Comp
     res.set('Cache-Control', 'no-store');
     rejectRequest(res, 503, 'companion_unavailable');
   };
+  if (!options?.replies) {
+    router.get('/replies', unavailable);
+    router.post(ackPath, unavailable);
+  }
   if (!options) {
     router.get('/push-keys', unavailable);
     router.post('/ingest', unavailable);
     return router;
   }
   const authenticate = producerAuth(options, windows);
+  if (options.replies) producerReplyRoutes(router, authenticate, options.replies);
   if (devices) {
     router.get('/push-keys', authenticate, async (_req, res) => {
       res.json({ push_keys: await activeKeys(devices, res.locals.producer.userId) });
     });
   } else router.get('/push-keys', unavailable);
-  router.post('/ingest', authenticate, eventJson, async (req, res) => {
+  router.post('/ingest', authenticate, (req, res, next) => {
+    if (!req.is('application/json')) return rejectRequest(res, 415, 'json_required');
+    next();
+  }, eventJson, async (req, res) => {
     const encrypted = Object.hasOwn(req.body ?? {}, 'encrypted_payloads');
     if (!encrypted && res.locals.eventBytes > 8192) return rejectRequest(res, 413, 'request_too_large');
     const input = (encrypted ? encryptedEvent : integrationEvent).safeParse(req.body);
