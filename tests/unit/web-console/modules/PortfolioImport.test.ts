@@ -1,3 +1,11 @@
+import { logger } from '../../../../src/utils/logger.js';
+import { refuseFault } from '../../../../src/elements/base/definitionAdmission.js';
+import { displayRefusal } from '../../../../src/services/validation/definitionDisplay.js';
+import { Agent } from '../../../../src/elements/agents/Agent.js';
+import { Template } from '../../../../src/elements/templates/Template.js';
+import { createTestMetadataService } from '../../../helpers/di-mocks.js';
+import { refusedField } from '../../../../src/elements/base/refusedField.js';
+import { ElementRequestValidationError, validationUnavailable, withIssuePaths } from '../../../../src/services/validation/ElementRequestValidationError.js';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { InMemoryRateLimitStore } from '../../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
@@ -401,6 +409,68 @@ describe('portfolio import HTTP route', () => {
     }, NOW, async () => null);
     expect(response.body).toMatchObject({ items: [{ outcome: 'invalid', code, reason }] });
     expect(JSON.stringify(response.body)).not.toContain(PRIVATE);
+  });
+
+  it.each([
+    {field: 'maxConcurrentGoals', run: () => new Agent({name: 'Example', maxConcurrentGoals: -1}, createTestMetadataService())},
+    {field: 'includes', run: () => new Template({name: 'Example', includes: ['../private']}, 'Body', createTestMetadataService())},
+  ])('rethrows raw and wrapped $field constructor failures', async ({field, run}) => {
+    const cause: unknown = await Promise.resolve().then(() => run()).catch((error: unknown) => error);
+    expect(refusedField(cause)?.path).toBe('metadata.' + field);
+    await Promise.all([cause, new Error('wrapped', {cause})].map(async error => {
+      const store = new InMemoryPortfolioElementStore();
+      jest.spyOn(store, 'create').mockRejectedValueOnce(error);
+      await expect(importPortfolio(store, USER, {
+        mode: 'commit', onConflict: 'skip', portable: false, items: [item('example')],
+      }, NOW, async () => null)).rejects.toThrow('Portfolio import could not be completed.');
+    }));
+  });
+
+  it.each(['dry_run', 'commit'] as const)('keeps an indexed diagnostic and the remaining slot for a valid %s item', async mode => {
+    const store: IPortfolioElementStore = new InMemoryPortfolioElementStore();
+    let first = true;
+    store.prepareImport = async input => {
+      if (first) {
+        first = false;
+        throw new PortfolioElementRequestValidationError([PRIVATE], [{
+          path: 'metadata.variables[0].validation', message: PRIVATE, reason: 'definition_invalid',
+        }]);
+      }
+      return {storageBytes: 45, publish: () => store.create(input)};
+    };
+    const response = await importPortfolio(store, USER, {
+      mode, onConflict: 'skip', portable: false, items: [item('repeat'), item('repeat')],
+    }, NOW, async () => ({usage: {elementCount: 0, storageBytes: 0}, maxElements: 1, maxStorageBytes: 99999}));
+    expect(response.body).toMatchObject({totals: {invalid: 1, created: 1}, items: [
+      {outcome: 'invalid', diagnostics: [{fieldPath: 'metadata.variables[0].validation', detail: expect.stringContaining('pattern')}]},
+      {outcome: 'created'},
+    ]});
+    expect(JSON.stringify(response.body)).not.toContain(PRIVATE);
+  });
+
+  it.each(['preview', 'publish'])('gives neutral advice for an internal %s fault', async phase => {
+    const store: IPortfolioElementStore = new InMemoryPortfolioElementStore();
+    const log = jest.spyOn(logger, 'error');
+    const cause = new Error('private reader detail customer_notes.ts:12:34');
+    const failure: unknown = await Promise.resolve().then(() => refuseFault({}, cause, 'test')).catch(error => error);
+    if (!(failure instanceof ElementRequestValidationError)) throw failure;
+    const error = withIssuePaths(failure, [{path: 'entries[2].timestamp', message: PRIVATE}]);
+    const reference = displayRefusal(error)?.reference;
+    expect(reference).toMatch(/^[a-f0-9-]{36}$/u);
+    expect(log).toHaveBeenCalledWith('Definition validation unavailable', {stage: 'test', correlationId: reference, kind: 'Error'});
+    expect(JSON.stringify(log.mock.calls)).not.toContain('customer_notes.ts');
+    expect(displayRefusal(error)).toMatchObject({message: validationUnavailable, field: 'entries[2].timestamp'});
+    store.prepareImport = async () => {
+      if (phase === 'preview') throw error;
+      return {storageBytes: 45, publish: async () => { throw error; }};
+    };
+    const result = await importPortfolio(store, USER, {
+      mode: 'commit', onConflict: 'skip', portable: false, items: [item('neutral')],
+    }, NOW, async () => null);
+    expect(result.body).toMatchObject({items: [{outcome: 'invalid', diagnostics: [
+      {fieldPath: 'entries[2].timestamp', detail: validationUnavailable, reference},
+    ]}]});
+    expect(JSON.stringify(result.body)).not.toContain(PRIVATE);
   });
 
   it('continues after malformed YAML and unsafe identity errors and emits a metadata-only event', async () => {

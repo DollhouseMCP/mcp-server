@@ -35,7 +35,7 @@ import * as yaml from 'js-yaml';
 import { markContentRejection } from '../security/contentRejection.js';
 import matter, { frameManualBody } from '../security/frontmatter.js';
 import { assertSupportedFrontmatterLanguage } from '../security/frontmatterLanguage.js';
-import { SecureYamlParser, hasFrontmatterFraming } from '../security/secureYamlParser.js';
+import { SecureYamlParser, hasFrontmatterFraming, yamlErrorCategory } from '../security/secureYamlParser.js';
 import { SecurityMonitor, SecurityEvent } from '../security/securityMonitor.js';
 import { logger } from '../utils/logger.js';
 
@@ -90,6 +90,8 @@ export interface YamlParseOptions {
  * Options for parsing frontmatter + content
  */
 export interface FrontmatterParseOptions {
+  storedMemory?: boolean;
+  contentContext?: 'memory';
   /** Maximum YAML frontmatter size in bytes (default: 64KB) */
   maxYamlSize?: number;
 
@@ -364,20 +366,18 @@ export class SerializationService {
       parsed = yaml.load(data, {
         schema: yamlSchema,
         json: false,
-        onWarning: (warning: any) => {
+        onWarning: () => {
           SecurityMonitor.logSecurityEvent({
             type: 'YAML_PARSING_WARNING',
             severity: 'LOW',
             source,
-            details: `YAML warning: ${warning.message}`
+            details: 'YAML parser warning'
           });
         }
       });
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      logger.warn(`YAML parsing failed in ${source}: ${errorMessage}`);
-      const refusal = new Error(`Failed to parse YAML: ${errorMessage}`, { cause: error });
-      throw error instanceof yaml.YAMLException ? markContentRejection(refusal) : refusal;
+      if (error instanceof yaml.YAMLException) throw markContentRejection(new Error('Failed to parse YAML: ' + yamlErrorCategory(error)));
+      throw new Error('Failed to parse YAML', { cause: error });
     }
 
     // Structure validation
@@ -386,23 +386,10 @@ export class SerializationService {
         throw markContentRejection(new Error('YAML must contain an object at root level'));
       }
 
-      // Check for malicious keys
-      const keys = Object.keys(parsed);
-      for (const key of keys) {
-        if (key.includes('[object Object]') || key.includes('function')) {
-          throw markContentRejection(new Error('Invalid YAML structure detected'));
-        }
-      }
+      SecureYamlParser.checkMappingKeys(parsed);
     }
 
-    // Log success
-    SecurityMonitor.logSecurityEvent({
-      type: 'YAML_PARSE_SUCCESS',
-      severity: 'LOW',
-      source,
-      details: 'YAML content safely parsed'
-    });
-
+    this.reportYamlSuccess(source);
     return parsed;
   }
 
@@ -448,6 +435,8 @@ export class SerializationService {
       const parsed = SecureYamlParser.parse(data, {
         maxYamlSize,
         maxContentSize,
+        storedMemory: options.storedMemory,
+        contentContext: options.contentContext,
         validateContent
       });
 
@@ -455,22 +444,18 @@ export class SerializationService {
         data: parsed.data,
         content: parsed.content.trim() // Trim leading/trailing whitespace
       };
-    } else {
-      // Pure YAML without frontmatter markers (MemoryManager pattern)
-      // Parse the entire content as YAML
-      // Use caller-specified schema to preserve types when needed (e.g., 'json' for booleans/numbers)
-      const parsed = this.parsePureYaml(data, {
-        schema,
-        maxSize: maxYamlSize,
-        validateStructure: true,
-        source
-      });
-
-      return {
-        data: parsed,
-        content: '' // No markdown content for pure YAML
-      };
     }
+    const normal = validateContent ? 'strict' : 'structure-only';
+    const parsed = SecureYamlParser.parseMapping(data, maxYamlSize, schema,
+      options.storedMemory ? 'stored-memory' : normal);
+    this.reportYamlSuccess(source);
+    return {data: parsed, content: ''};
+  }
+
+  private reportYamlSuccess(source: string): void {
+    SecurityMonitor.logSecurityEvent({
+      type: 'YAML_PARSE_SUCCESS', severity: 'LOW', source, details: 'YAML content safely parsed',
+    });
   }
 
   /**

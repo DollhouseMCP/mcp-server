@@ -1,3 +1,4 @@
+import { baseValidation } from './base/definitionFields.js';
 /**
  * Base abstract class implementing IElement interface.
  * Provides common functionality that all element types can extend.
@@ -11,7 +12,6 @@ import {
   Reference,
   ElementValidationResult,
   ValidationError,
-  ValidationWarning,
   FeedbackContext,
   UserFeedback
 } from '../types/elements/index.js';
@@ -287,105 +287,15 @@ export abstract class BaseElement implements IElement {
     return `${typeSlug}_${nameSlug}_${timestamp}`;
   }
   
-  /** Each reference needs a URI; a title is recommended. */
-  private validateReferences(errors: ValidationError[], warnings: ValidationWarning[]): void {
-    if (this.references) {
-      this.references.forEach((ref, index) => {
-        if (!ref.uri || ref.uri.trim() === '') {
-          errors.push({
-            field: `references[${index}].uri`,
-            message: 'Reference URI is required'
-          });
-        }
-        if (!ref.title || ref.title.trim() === '') {
-          warnings.push({
-            field: `references[${index}].title`,
-            message: 'Reference title is recommended',
-            severity: 'low'
-          });
-        }
-      });
-    }
+  /** Definition fields must survive preparation without hiding a validation error. */
+  public definitionErrors(): ValidationError[] {
+    return baseValidation(this).errors ?? [];
   }
 
-  /**
-   * Core validation that all elements share.
-   * Subclasses should override and call super.validate() first.
-   */
   public validate(): ElementValidationResult {
-    const errors: ValidationError[] = [];
-    const warnings: ValidationWarning[] = [];
-    const suggestions: string[] = [];
-    
-    // Validate required fields
-    if (!this.id) {
-      errors.push({ field: 'id', message: 'Element ID is required' });
-    }
-    
-    if (!this.metadata.name || this.metadata.name.trim() === '') {
-      errors.push({ field: 'metadata.name', message: 'Element name is required' });
-    }
-    
-    if (!this.metadata.description || this.metadata.description.trim() === '') {
-      warnings.push({ 
-        field: 'metadata.description', 
-        message: 'Element description is recommended',
-        severity: 'medium'
-      });
-    }
-    
-    // Validate version format - more flexible to support LLM-generated content
-    // FIX for Issue #935: Allow flexible version formats like "1.0", "1.1", "2.0.0"
-    // Previously: Strict semver regex requiring X.Y.Z format caused skills activation failures
-    // Now: Accept common version patterns that LLMs and humans naturally use
-    // Note: Leading zeros are allowed (e.g., "01.02.03") but will be normalized to "1.2.3"
-    // Security: No injection risk as version is just metadata, not executed
-    const flexibleVersionRegex = /^\d+(\.\d+)?(\.\d+)?(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$/;
-    if (!flexibleVersionRegex.test(this.version)) {
-      errors.push({ 
-        field: 'version', 
-        message: 'Version must start with numbers in format: MAJOR[.MINOR][.PATCH][-PRERELEASE][+BUILD]. Valid examples: "1", "1.0", "1.0.0", "2.1", "1.0.0-beta", "1.0.0-alpha.1", "1.0.0+build123". The major version is required, minor and patch are optional. Note: Leading zeros (e.g., "01.02") are accepted but will be normalized to "1.2".',
-        code: 'INVALID_VERSION_FORMAT'
-      });
-    }
-    
-    // Validate references
-    this.validateReferences(errors, warnings);
-
-    // Validate ratings if present
-    if (this.ratings) {
-      if (this.ratings.aiRating < 0 || this.ratings.aiRating > 5) {
-        errors.push({ 
-          field: 'ratings.aiRating', 
-          message: 'AI rating must be between 0 and 5' 
-        });
-      }
-      if (this.ratings.userRating !== undefined && 
-          (this.ratings.userRating < 0 || this.ratings.userRating > 5)) {
-        errors.push({ 
-          field: 'ratings.userRating', 
-          message: 'User rating must be between 0 and 5' 
-        });
-      }
-    }
-    
-    // Add suggestions
-    if (!this.metadata.tags || this.metadata.tags.length === 0) {
-      suggestions.push('Consider adding tags to improve discoverability');
-    }
-    
-    if (!this.metadata.author) {
-      suggestions.push('Consider adding author information');
-    }
-    
-    return {
-      valid: errors.length === 0,
-      errors: errors.length > 0 ? errors : undefined,
-      warnings: warnings.length > 0 ? warnings : undefined,
-      suggestions: suggestions.length > 0 ? suggestions : undefined
-    };
+    return baseValidation(this);
   }
-  
+
   /**
    * Serialize to JSON format for internal use and testing.
    * Maintains backward compatibility with existing tests.

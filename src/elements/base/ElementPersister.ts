@@ -1,4 +1,6 @@
-import { isUnreadableDefinition } from '../../services/validation/ElementRequestValidationError.js';
+import { MAX_GLOB_PATTERN_LENGTH } from '../../utils/patternMatcher.js';
+import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
+import { admitRead, checkSerialized, checkDefinition } from './definitionAdmission.js';
 import { ElementCreateConflict } from '../../storage/ElementCreateConflict.js';
 import { notifyElementPublished } from './notifyElementPublished.js';
 /**
@@ -27,7 +29,7 @@ import { ContentValidator } from '../../security/contentValidator.js';
 import { SecurityError, ValidationError } from '../../security/errors.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 import { contentRejectionIssue, markContentRejection } from '../../security/contentRejection.js';
-import { SecureYamlParser } from '../../security/secureYamlParser.js';
+import { SecureYamlParser, hasFrontmatterFraming, matchFrontmatterFrame } from '../../security/secureYamlParser.js';
 import type { FileOperationsService } from '../../services/FileOperationsService.js';
 import { ElementTransactionScope } from './ElementTransactionScope.js';
 import {
@@ -38,7 +40,7 @@ import {
   type StorageCacheVersion,
   isWritableStorageLayer,
 } from '../../storage/IStorageLayer.js';
-import { getGatekeeperAuthoringErrors } from '../../handlers/mcp-aql/policies/ElementPolicies.js';
+import { getGatekeeperAuthoringErrors, getGatekeeperAuthoringIssues } from '../../handlers/mcp-aql/policies/ElementPolicies.js';
 import type { ElementCache, CachePublicationLease } from './ElementCache.js';
 import type { ElementEventCoordinator } from './ElementEventCoordinator.js';
 import type { ElementLoader, ElementTypeToContext } from './ElementLoader.js';
@@ -92,6 +94,44 @@ export interface ElementPersisterDependencies<T extends IElement> {
   /** The manager's evicting name-evidence source (a collection read never drops its diff). */
   readonly nameEvidence: NameEvidenceSource;
   readonly elementTypeToContext: ElementTypeToContext;
+}
+
+const policyRules = new Map([
+  ['externalRestrictions', 'externalRestrictions must be nested under gatekeeper.externalRestrictions'],
+  ['gatekeeper', 'must be an object'],
+  ['gatekeeper.scopeRestrictions', 'scopeRestrictions must be an object'],
+  ['gatekeeper.externalRestrictions', 'externalRestrictions must be an object'],
+  ['gatekeeper.externalRestrictions.description', 'externalRestrictions.description is required and must be a non-empty string'],
+  ['gatekeeper.externalRestrictions.approvalPolicy', 'externalRestrictions.approvalPolicy must be an object'],
+  ['gatekeeper.externalRestrictions.approvalPolicy.defaultScope', 'defaultScope must be "single" or "tool_session".'],
+  ['gatekeeper.externalRestrictions.approvalPolicy.ttlSeconds', 'ttlSeconds must be a number between 30 and 3600.'],
+  ['gatekeeper.externalRestrictions.approvalPolicy.requireApproval', 'externalRestrictions.approvalPolicy.requireApproval must be an array'],
+  ['gatekeeper.externalRestrictions.approvalPolicy.requireApproval[]', 'requireApproval entries must be "moderate" or "dangerous".'],
+]);
+
+const patternLists = new Set(['externalRestrictions.allowPatterns', 'externalRestrictions.confirmPatterns', 'externalRestrictions.denyPatterns']);
+const policyLists = new Set(['allow', 'confirm', 'deny', 'scopeRestrictions.allowedTypes', 'scopeRestrictions.blockedTypes',
+  ...patternLists]);
+
+/** Parser diagnostics can include submitted values. Only return known rules. */
+export function sourcePolicyMessage(path: string, message: string): string {
+  const prefix = 'Invalid gatekeeper policy: ';
+  const shape = path.replace(/\[\d+\]$/u, '[]');
+  const rule = policyRules.get(shape);
+  if (rule) return prefix + rule;
+  const field = shape.replace(/^gatekeeper\./u, '').replace(/\[\]$/u, '');
+  const neutral = 'Invalid gatekeeper policy.';
+  if (!shape.startsWith('gatekeeper.') || !policyLists.has(field)) return neutral;
+  const indexed = shape !== path;
+  if (shape.endsWith('[]') && !(indexed && patternLists.has(field))) return neutral;
+  const constraints = indexed
+    ? [' contains an empty pattern string', ' pattern exceeds maximum length of ' + MAX_GLOB_PATTERN_LENGTH + ' characters']
+    : [' must be an array', ' must contain only strings'];
+  for (const constraint of constraints) {
+    const allowed = prefix + field + constraint;
+    if (message === allowed) return allowed;
+  }
+  return neutral;
 }
 
 export interface DefinitionSourceFrame {
@@ -164,7 +204,10 @@ export class ElementPersister<T extends IElement> {
    * Identical to the former BaseElementManager.save() body.
    */
   async save(element: T, filePath: string, options?: ElementSaveOptions): Promise<void> {
-    await this.cache.withDirectoryPin(lease => this.saveAndCache(element, filePath, lease, options));
+    const saveAttempt = options?.saveAttempt ?? {};
+    // prepareSaveContent checks again under the lock and after beforeSave.
+    checkDefinition(element, saveAttempt);
+    await this.cache.withDirectoryPin(lease => this.saveAndCache(element, filePath, lease, {...options, saveAttempt}));
   }
 
   saveSource(element: T, filePath: string, content: string, options?: ElementSaveOptions): Promise<string> {
@@ -314,21 +357,19 @@ export class ElementPersister<T extends IElement> {
   }
 
   private async prepareSaveContent(element: T, filePath: string, source?: string, options?: ElementSaveOptions): Promise<string> {
+    const attempt = options?.saveAttempt ?? {};
+    checkDefinition(element, attempt);
     let content: string;
     if (source === undefined) {
       await this.host.beforeSave?.(element, filePath);
+      checkDefinition(element, attempt);
       content = await this.host.serializeElement(element);
-      this.host.validateSerializedContent(content);
+      checkSerialized(attempt, () => this.host.validateSerializedContent(content));
     } else {
       await this.host.beforeSourceSave?.(element, filePath);
       content = source;
     }
-    try {
-      await this.loader.assertDefinitionReadable(content, filePath);
-    } catch (error) {
-      if (options?.saveAttempt && isUnreadableDefinition(error)) options.saveAttempt.refusedBeforeWrite = true;
-      throw error;
-    }
+    await admitRead(this.loader, content, filePath, attempt);
     return content;
   }
 
@@ -546,11 +587,14 @@ export class ElementPersister<T extends IElement> {
 
   /** Source-only checks: authored fields must not disappear before validation. */
   validateSourceContent(content: string, frame: DefinitionSourceFrame): Record<string, unknown> {
-    if (content.length > frame.maxSourceLength) throw new SecurityError('Definition source exceeds maximum size', 'medium');
+    if (content.length > frame.maxSourceLength) throw markContentRejection(new SecurityError('Definition source exceeds maximum size', 'medium'), 'content', 'content_too_large');
     const contentContext = this.elementTypeToContext[this.host.elementType];
+    if (this.host.elementType === ElementType.MEMORY && hasFrontmatterFraming(content)) {
+      SecureYamlParser.checkBody(matchFrontmatterFrame(content)?.body ?? content, 'memory');
+    }
     const validation = ContentValidator.validateAndSanitize(content, { contentContext, maxLength: frame.maxSourceLength });
     if (!validation.isValid && validation.severity === 'critical') {
-      throw new SecurityError('Critical security threat in definition source', 'critical');
+      throw markContentRejection(new SecurityError('Critical security threat in definition source', 'critical'), 'content');
     }
     const raw = frame.metadata.trim() ? SecureYamlParser.parseRawYaml(frame.metadata, {
       maxSize: frame.maxMetadataLength, schema: 'core', contentPolicy: 'structure-only',
@@ -560,8 +604,10 @@ export class ElementPersister<T extends IElement> {
     for (const record of [raw, nested]) {
       if (!record) continue;
       SecureYamlParser.assertFieldValues(record);
-      const errors = getGatekeeperAuthoringErrors(record);
-      if (errors.length) throw new Error(`Invalid gatekeeper policy in definition source: ${errors.join('; ')}`);
+      const issues = getGatekeeperAuthoringIssues(record).map(({path, message}) => ({
+        path: 'metadata.' + path, reason: 'security_content_rejected' as const, message: sourcePolicyMessage(path, message),
+      }));
+      if (issues.length) throw new ElementRequestValidationError(issues.map(issue => issue.message), issues);
     }
     return raw;
   }

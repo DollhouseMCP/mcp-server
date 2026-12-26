@@ -145,7 +145,7 @@ describe('Version Persistence', () => {
       expect(loaded.metadata.version).toBe('1.5.4');
     });
 
-    it('should handle missing version gracefully', async () => {
+    it('refuses an object whose version was removed before serialization', async () => {
       // Create skill without version
       const skill = new Skill(
         {
@@ -160,16 +160,9 @@ describe('Version Persistence', () => {
       delete (skill as any).version;
       delete (skill.metadata as any).version;
       
-      // Save should not throw
-      await expect(skillManager.save(skill, 'no-version.md')).resolves.not.toThrow();
-      
-      // Load and check default version applied
-      skillManager.clearCache();
-      const loaded = await skillManager.load('no-version.md');
-      
-      // Should have default version
-      expect(loaded.version).toBeDefined();
-      expect(loaded.metadata.version).toBeDefined();
+      await expect(skillManager.save(skill, 'no-version.md')).rejects.toMatchObject({
+        code: 'element_request_invalid', issues: [{path: 'version'}],
+      });
     });
   });
 

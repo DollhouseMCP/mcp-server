@@ -71,7 +71,7 @@ describe('TemplateElementValidator', () => {
     ['{{broken} {{valid}}', false],
     ['{{{{nested}}', false],
     ['{{first}}{{second}}', true],
-    ['{{unfinished', true],
+    ['{{unfinished', false],
     ['{{x}} {{x}}', true],
     ['<style>{{broken}</style>', true]
   ])('preserves placeholder matching for %s', async (content, valid) => {
@@ -82,7 +82,7 @@ describe('TemplateElementValidator', () => {
 
   it('handles many unmatched opening braces without backtracking', async () => {
     const result = await validator.validateEdit({}, { content: '{{'.repeat(20000) });
-    expect(result.isValid).toBe(true);
+    expect(result.isValid).toBe(false);
   });
 
   describe('Constructor', () => {
@@ -215,7 +215,7 @@ describe('TemplateElementValidator', () => {
         expect(result.errors.some(e => e.includes('unbalanced'))).toBe(true);
       });
 
-      it('should reject unbalanced braces (more closing)', async () => {
+      it('accepts extra literal closing braces', async () => {
         const data = {
           name: 'Test Template',
           description: 'A test template',
@@ -224,8 +224,8 @@ describe('TemplateElementValidator', () => {
 
         const result = await validator.validateCreate(data);
 
-        expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes('unbalanced'))).toBe(true);
+        expect(result.isValid).toBe(true);
+        expect(result.errors.some(e => e.includes('unbalanced'))).toBe(false);
       });
 
       it('should warn about many unique variables (> 10)', async () => {
@@ -513,7 +513,7 @@ describe('TemplateElementValidator', () => {
       expect(result.isValid).toBe(true);
     });
 
-    it('should still detect unbalanced }} in <template> section (extra stray }})', async () => {
+    it('accepts literal }} in a template section', async () => {
       const data = {
         name: 'Bad Template',
         description: 'Extra stray }} in template section',
@@ -526,8 +526,8 @@ describe('TemplateElementValidator', () => {
 
       const result = await validator.validateCreate(data);
 
-      expect(result.isValid).toBe(false);
-      expect(result.errors.some(e => e.includes('unbalanced'))).toBe(true);
+      expect(result.isValid).toBe(true);
+      expect(result.errors.some(e => e.includes('unbalanced'))).toBe(false);
     });
 
     it('should pass a valid section-format template with balanced {{ }} in template section', async () => {

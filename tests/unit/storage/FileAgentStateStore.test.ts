@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 
 import type { AgentState } from '../../../src/elements/agents/types.js';
+import { slugNameKey } from '../../../src/storage/ElementNameKeys.js';
 import { FileLockManager } from '../../../src/security/fileLockManager.js';
 import { FileOperationsService } from '../../../src/services/FileOperationsService.js';
 import { SerializationService } from '../../../src/services/SerializationService.js';
@@ -54,6 +55,52 @@ describe('FileAgentStateStore strict recovery I/O', () => {
 
   afterEach(async () => {
     await fs.rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('keeps independent state by name and by the attached definition stem', async () => {
+    const names = ['日本語', '東京', 'Привет', 'a'.repeat(98) + 'é'];
+    for (const name of names) {
+      await store.save({ ...key, name }, { ...state(), context: { name } }, 0);
+    }
+    expect(cache.size).toBe(names.length);
+    cache.clear();
+    for (const name of names) {
+      const stem = slugNameKey(name);
+      expect((await store.load({ ...key, name: stem, definitionStem: stem }))?.context).toEqual({ name });
+      await store.delete({ ...key, name });
+      expect(await store.load({ ...key, name: stem, definitionStem: stem })).toBeNull();
+    }
+  });
+
+  it('scopes session snapshots to their state directory', async () => {
+    let directory = stateDir;
+    const lock = new FileLockManager();
+    const dynamic = new FileAgentStateStore({stateDir: () => directory, fileLockManager: lock,
+      fileOperations: new FileOperationsService(lock), serializationService, stateCache: cache});
+    await dynamic.save(key, {...state(), sessionCount: 1}, 0);
+    directory = path.join(tempDir, 'other');
+    expect(await dynamic.load(key)).toBeNull();
+    await dynamic.save(key, {...state(), sessionCount: 2}, 0);
+    expect((await dynamic.load(key))?.sessionCount).toBe(2);
+    directory = stateDir;
+    expect((await dynamic.load(key))?.sessionCount).toBe(1);
+  });
+
+  it('reads a separate sidecar afresh across directory switches and external changes', async () => {
+    let directory = stateDir;
+    const lock = new FileLockManager();
+    const dynamic = new FileAgentStateStore({stateDir: () => directory, fileLockManager: lock,
+      fileOperations: new FileOperationsService(lock), serializationService, stateCache: cache});
+    const attached = {...key, name: 'BugReport', definitionStem: 'BugReport', separate: true};
+    await dynamic.save(attached, {...state(), sessionCount: 1}, 0);
+    expect((await dynamic.load(attached))?.sessionCount).toBe(1);
+    const file = (await fs.readdir(directory)).find(item => item.endsWith('.state.yaml'))!;
+    directory = path.join(tempDir, 'other');
+    await fs.mkdir(directory);
+    for (const count of [2, 3]) {
+      await fs.writeFile(path.join(directory, file), 'sessionCount: ' + count + '\ngoals: []\ndecisions: []\ncontext: {}\n');
+      expect((await dynamic.load(attached))?.sessionCount).toBe(count);
+    }
   });
 
   it('bypasses stale process-local state during a strict read', async () => {

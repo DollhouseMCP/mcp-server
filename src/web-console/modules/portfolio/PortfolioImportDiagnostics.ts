@@ -1,3 +1,4 @@
+import { definitionNameSpelling } from '../../../storage/ElementNameKeys.js';
 import { IMPORT_WARNINGS } from '../../../security/reviewedImportRules.js';
 import { ContentValidator } from '../../../security/contentValidator.js';
 import { UnicodeValidator } from '../../../security/validators/unicodeValidator.js';
@@ -7,6 +8,7 @@ export type ImportDisposition = 'allow' | 'needs_rename_confirm' | 'eligible_qua
   | 'blocked_credential' | 'blocked_structure';
 
 export interface ImportDiagnostic {
+  readonly reference?: string;
   readonly stage: 'source' | 'structure' | 'policy' | 'identity' | 'storage';
   readonly ruleId: string;
   readonly category: string;
@@ -39,7 +41,7 @@ export function diagnostic(
   return { stage, ruleId, category, detail, fieldPath, severity, disposition, ...(line === undefined ? {} : { line }) };
 }
 
-interface TextField { fieldPath: string; text: string }
+interface TextField { fieldPath: string; text: string; owner?: Record<string, unknown> }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -59,7 +61,8 @@ function* objectTextFields(value: Record<string, unknown>, fieldPath: string, in
     // Key text is scanned too. Only known schema keys are returned in paths.
     const path = KNOWN_KEYS.has(key) ? [fieldPath, key].filter(Boolean).join('.') : fieldPath || 'item';
     yield { fieldPath: path, text: key };
-    yield* textFields(child, path, includeAssignments);
+    if (typeof child === 'string') yield {fieldPath: path, text: child, owner: value};
+    else yield* textFields(child, path, includeAssignments);
     if (includeAssignments && typeof child === 'string') {
       yield { fieldPath: path, text: `${key}: ${child}` };
     }
@@ -85,9 +88,22 @@ export function inspectImportCredentials(value: unknown): ImportDiagnostic | und
   return undefined;
 }
 
-export function inspectImportUnicode(value: unknown): ImportDiagnostic | undefined {
-  for (const { fieldPath, text } of textFields(value)) {
-    const match = UnicodeValidator.firstConfusable(text);
+type ImportSource = 'definition' | 'decoded-content';
+
+function isDefinitionField(value: unknown, field: TextField, source: ImportSource): boolean {
+  if (source !== 'definition' || !isRecord(value)) return false;
+  if (field.fieldPath === 'name' || field.fieldPath === 'displayName') return field.owner === value;
+  // Diagnostic paths omit unknown keys. Check the actual parent so a nested
+  // field such as metadata.extra.name cannot inherit the name exception.
+  return field.fieldPath === 'metadata.name' && field.owner === value.metadata
+    && (field.text === value.name || field.text === value.displayName);
+}
+
+export function inspectImportUnicode(value: unknown, source: ImportSource = 'definition'): ImportDiagnostic | undefined {
+  for (const field of textFields(value)) {
+    const {fieldPath, text} = field;
+    const checkedName = isDefinitionField(value, field, source) && definitionNameSpelling(text) !== undefined;
+    const match = UnicodeValidator.firstConfusable(text, checkedName);
     if (!match) continue;
     const code = match.character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0');
     return { ...diagnostic('unicode_confusable', 'Unicode',

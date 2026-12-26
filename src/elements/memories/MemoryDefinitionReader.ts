@@ -8,7 +8,7 @@ import { ElementType } from '../../portfolio/types.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
-import { markContentRejection } from '../../security/contentRejection.js';
+import { loadIssue, markContentRejection } from '../../security/contentRejection.js';
 import { logger } from '../../utils/logger.js';
 import { sanitizeGatekeeperPolicy } from '../../handlers/mcp-aql/policies/ElementPolicies.js';
 
@@ -35,7 +35,15 @@ export class MemoryDefinitionReader {
     this.triggerValidationService = services.validationRegistry.getTriggerValidationService();
   }
 
-  parseContent(content: string): { data: Record<string, unknown>; content: string } {
+  parseContent(content: string): ParsedMemoryData {
+    return this.decode(content, false);
+  }
+
+  parseStoredContent(content: string): ParsedMemoryData {
+    return this.decode(content, true);
+  }
+
+  private decode(content: string, stored: boolean): ParsedMemoryData {
     // Older releases wrote up to the recovery limit. Keep oversized files readable
     // for recovery while the stricter save validator prevents writing them back.
     if (content.length > MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE) {
@@ -44,6 +52,8 @@ export class MemoryDefinitionReader {
     if (!content.trim()) return { data: {}, content: '' };
 
     const parsed = this.serializationService.parseFrontmatter(content, {
+      storedMemory: stored,
+      contentContext: 'memory',
       maxYamlSize: MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE,
       maxContentSize: MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE,
       validateContent: false,
@@ -178,7 +188,7 @@ export class MemoryDefinitionReader {
     // Validate original fields before sanitizing so normalization cannot mask invalid input.
     const nameInput = metadataSource.name || DEFAULT_MEMORY_NAME;
     const checkedName = this.validateMemoryName(nameInput);
-    if ('refusal' in checkedName) throw markContentRejection(checkedName.refusal, 'name');
+    if ('refusal' in checkedName) throw markContentRejection(checkedName.refusal, 'name', undefined, loadIssue('name has an invalid field value'));
     const sanitizedName = checkedName.name;
 
     let sanitizedDescription = '';
@@ -190,7 +200,8 @@ export class MemoryDefinitionReader {
       });
       const sanitizedDescriptionValue = descResult.sanitizedValue;
       if (!descResult.isValid || sanitizedDescriptionValue === undefined) {
-        throw markContentRejection(new Error(`Invalid memory description: ${descResult.errors?.join(', ')}`), 'description');
+        throw markContentRejection(new Error(`Invalid memory description: ${descResult.errors?.join(', ')}`), 'description',
+          undefined, loadIssue('description has an invalid field value'));
       }
       sanitizedDescription = sanitizedDescriptionValue;
     }

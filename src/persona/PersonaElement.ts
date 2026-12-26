@@ -1,3 +1,4 @@
+import { personaErrors } from '../elements/base/definitionFields.js';
 /**
  * Persona element class implementing IElement interface.
  * Represents a behavioral profile that defines AI personality and interaction style.
@@ -134,6 +135,10 @@ export class PersonaElement extends BaseElement implements IElement {
     };
   }
 
+  public override definitionErrors() {
+    return [...super.definitionErrors(), ...personaErrors(this.instructions || this.content)];
+  }
+
   /**
    * Persona-specific validation
    */
@@ -148,14 +153,7 @@ export class PersonaElement extends BaseElement implements IElement {
 
     // Instructions should not be empty (primary field for personas)
     const effectiveInstructions = this.instructions || this.content;
-    if (!effectiveInstructions || effectiveInstructions.trim().length === 0) {
-      result.errors.push({
-        field: 'instructions',
-        message: 'Persona instructions cannot be empty',
-        code: 'EMPTY_INSTRUCTIONS'
-      });
-    }
-
+    result.errors.push(...personaErrors(effectiveInstructions));
     // Instructions should be reasonable length
     if (effectiveInstructions && effectiveInstructions.length > 10000) {
       result.warnings.push({

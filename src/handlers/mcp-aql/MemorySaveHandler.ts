@@ -1,5 +1,5 @@
 import { visitSequentially } from '../../utils/visitSequentially.js';
-import { ElementRequestValidationError, isUnreadableDefinition } from '../../services/validation/ElementRequestValidationError.js';
+import { withIssuePaths, isDefinitionRefusal } from '../../services/validation/ElementRequestValidationError.js';
 import { MemoryDrainRefusedError, MemoryWriteOutcomeError } from '../../lifecycle/MemoryUpgradeLifecycle.js';
 import { MEMORY_SECURITY_EVENTS } from '../../elements/memories/constants.js';
 import { STORAGE_LAYER_CONFIG } from '../../config/performance-constants.js';
@@ -558,8 +558,8 @@ export class MemorySaveHandler {
   }
 
   private projectAppendRefusal(name: string, cause: unknown): void {
-    if (!isUnreadableDefinition(cause)) return;
-    const failure = new ElementRequestValidationError(cause.errors, cause.issues);
+    if (!isDefinitionRefusal(cause)) return;
+    const failure = withIssuePaths(cause, cause.issues);
     failure.message = `Entry NOT saved to memory '${name}': ${cause.message}`;
     throw failure;
   }

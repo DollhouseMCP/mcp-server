@@ -77,17 +77,17 @@ export class ElementManagerServiceRegistrar {
     container.register('SessionElementEventDispatcher', () => container.resolve('ElementEventDispatcher'), { scope: 'session' });
 
     // PORTFOLIO & MANAGERS
-    container.register<DefinitionAdmission>('DefinitionAdmission', () => async (type, content, reference) => {
+    container.register<DefinitionAdmission>('DefinitionAdmission', () => async (type, content, reference, attempt = {}) => {
       if (type === ElementType.MEMORY && container.hasRegistration('DatabaseTenantMemoryRegistry')) {
         const reader = new MemoryDefinitionReader({
           validationRegistry: container.resolve('ValidationRegistry'),
           serializationService: container.resolve('SerializationService'),
           metadataService: container.resolve('MetadataService'),
         });
-        return assertDefinitionReadable(reader, content, reference);
+        return assertDefinitionReadable(reader, content, reference, attempt);
       }
       const manager = container.resolve<ElementManagerLookup>('ElementManagerLookup').managerFor(type as ElementType);
-      return manager.assertDefinitionReadable(content, reference);
+      return manager.assertDefinitionReadable(content, reference, attempt);
     });
 
     container.register('PortfolioManager', () => {

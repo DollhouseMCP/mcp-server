@@ -1,3 +1,4 @@
+import { slugNameKey } from '../../../src/storage/ElementNameKeys.js';
 import { FileDangerZoneBlockStore } from '../../../src/state/FileDangerZoneBlockStore.js';
 import { join as joinPath } from 'node:path';
 /**
@@ -319,21 +320,23 @@ describe('Agent Gatekeeper Policy Enforcement (Issue #449)', () => {
       expect(deleteAfterRecovery.success).toBe(true);
     });
 
-    it('should use the storage fallback identity for separator-only agent names', async () => {
+    it('should use the hashed storage identity for separator-only agent names', async () => {
+      const stem = slugNameKey('---');
+      expect(stem).toMatch(/^[a-f0-9]{16}$/u);
       await createAgent('---', {
         gatekeeper: { deny: ['delete_element'] },
       });
 
       expect((await executeAgent('---')).success).toBe(true);
       await agentManager.completeAgentGoal({
-        agentName: 'unnamed',
+        agentName: stem,
         outcome: 'failure',
         summary: 'Execution context disappeared',
       });
 
       const recovery = await mcpAqlHandler.handleExecute({
         operation: 'abort_execution',
-        params: { element_name: 'unnamed', reason: 'Recover fallback identity policy' },
+        params: { element_name: stem, reason: 'Recover hashed identity policy' },
       });
 
       expect(recovery.success).toBe(true);

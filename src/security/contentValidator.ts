@@ -7,8 +7,10 @@
  * Security: SEC-001 - Critical vulnerability protection
  */
 
+import * as yaml from 'js-yaml';
 import { createHash } from 'node:crypto';
-import { markContentRejection } from './contentRejection.js';
+import { YamlValidation, type YamlReadMode } from './yamlValidation.js';
+import { isContentRejection, loadIssue, markContentRejection, type LoadIssue } from './contentRejection.js';
 import { SecurityError } from './errors.js';
 import { SecurityMonitor } from './securityMonitor.js';
 import { logger } from '../utils/logger.js';
@@ -23,6 +25,10 @@ export type SecuritySeverity = 'low' | 'medium' | 'high' | 'critical';
 
 const CRITICAL_SEVERITY = 'critical' as const;
 const INSTRUCTION_OVERRIDE_DESCRIPTION = 'Instruction override';
+
+export interface YamlScanOptions {
+  onPattern?: (pattern: string) => void;
+}
 
 export interface ContentValidationResult {
   isValid: boolean;
@@ -403,6 +409,17 @@ export class ContentValidator {
     return { sanitized, highestSeverity };
   }
 
+  /** The authored name has passed script checks. Scan the folded spelling for
+   * newly exposed instructions without treating folding itself as an attack. */
+  static validateFoldedName(name: string): ContentValidationResult {
+    if (name.length > SECURITY_LIMITS.MAX_CONTENT_LENGTH) {
+      return { isValid: false, detectedPatterns: ['Name exceeds maximum content length'] };
+    }
+    const detectedPatterns: string[] = [];
+    const result = this.checkInjectionPatterns(name, name, detectedPatterns, 'low', SECURITY_LIMITS.MAX_CONTENT_LENGTH);
+    return { isValid: detectedPatterns.length === 0, sanitizedContent: result.sanitized, detectedPatterns };
+  }
+
   /** Report source positions without logging or returning submitted text. */
   static locateInjectionRules(content: string): readonly { description: string; offset: number }[] {
     return this.INJECTION_PATTERNS.flatMap(({ pattern, description }) => {
@@ -573,17 +590,26 @@ export class ContentValidator {
     };
   }
 
-  /**
-   * Apply the prompt-injection scanner and the complete YAML content-pattern
-   * scanner to prose that may later cross a trusted output boundary.
-   */
+  /** Scan without direction marks so they cannot split a prohibited pattern. */
+  static validateProse(content: string, options: ContentValidatorOptions = {}): ContentValidationResult {
+    const limit = options.maxLength || SECURITY_LIMITS.MAX_CONTENT_LENGTH;
+    if (!options.skipSizeCheck && content.length > limit && UnicodeValidator.withoutDirectionMarks(content) !== content) {
+      throw markContentRejection(new SecurityError('Marked prose exceeds maximum length'), 'metadata', 'content_too_large');
+    }
+    const result = this.validateAndSanitize(UnicodeValidator.withoutDirectionMarks(content), options);
+    if (result.isValid && result.sanitizedContent !== undefined) {
+      return {...result, sanitizedContent: UnicodeValidator.restoreProseMarks(content, result.sanitizedContent)};
+    }
+    return result;
+  }
+
   static validateAndSanitizeYamlAware(
     content: string,
     options: ContentValidatorOptions = {},
   ): ContentValidationResult {
-    const validation = this.validateAndSanitize(content, options);
+    const validation = this.validateProse(content, options);
     const maxLength = options.maxLength ?? SECURITY_LIMITS.MAX_CONTENT_LENGTH;
-    if (this.validateYamlContent(content, maxLength)) {
+    if (this.scanYamlContent(content, maxLength, 'prose')) {
       return validation;
     }
 
@@ -610,26 +636,22 @@ export class ContentValidator {
    *   MALICIOUS_YAML_PATTERNS scan below is bounded by MAX_CONTENT_LENGTH, so
    *   larger content is rejected here rather than scanned or thrown on.
    */
-  static validateYamlContent(yamlContent: string, maxLength: number = SECURITY_LIMITS.MAX_YAML_LENGTH): boolean {
+  static validateYamlContent(yamlContent: string, maxLength: number = SECURITY_LIMITS.MAX_YAML_LENGTH,
+    scan?: YamlScanOptions): boolean {
+    return this.scanYamlContent(yamlContent, maxLength, 'definition', scan);
+  }
+
+  private static scanYamlContent(yamlContent: string, maxLength: number, kind: 'definition' | 'prose',
+    scan?: YamlScanOptions): boolean {
     const effectiveMaxLength = Math.min(maxLength, SECURITY_LIMITS.MAX_CONTENT_LENGTH);
     if (!this.hasValidYamlLength(yamlContent, effectiveMaxLength)) return false;
 
-    if (this.hasYamlBombPattern(yamlContent, effectiveMaxLength)) {
-      return false;
-    }
+    if (this.yamlPreflight(yamlContent, effectiveMaxLength, 'strict')) return false;
 
-    if (this.hasExcessiveAliasAmplification(yamlContent)) {
-      return false;
-    }
-
-    if (this.hasCircularAnchorReferences(yamlContent)) {
-      return false;
-    }
-
-    const normalizedContent = this.normalizeYamlForValidation(yamlContent);
+    const normalizedContent = this.normalizeYamlForValidation(yamlContent, kind, scan);
     if (normalizedContent === null) return false;
 
-    return !this.hasMaliciousYamlPattern(normalizedContent);
+    return !this.hasMaliciousYamlPattern(normalizedContent, scan);
   }
 
   /**
@@ -639,7 +661,7 @@ export class ContentValidator {
    */
   static validateYamlStructure(yamlContent: string, maxLength: number = SECURITY_LIMITS.MAX_YAML_LENGTH): boolean {
     return this.hasValidYamlLength(yamlContent, maxLength)
-      && this.normalizeYamlForValidation(yamlContent) !== null;
+      && this.normalizeYamlForValidation(yamlContent, 'structure') !== null;
   }
 
   private static hasValidYamlLength(yamlContent: string, effectiveMaxLength: number): boolean {
@@ -653,16 +675,70 @@ export class ContentValidator {
     return false;
   }
 
-  private static normalizeYamlForValidation(yamlContent: string): string | null {
-    const unicodeResult = UnicodeValidator.normalize(yamlContent);
-    if (unicodeResult.isValid || !unicodeResult.detectedIssues) {
+  static yamlPreflight(source: string, limit: number, mode: YamlReadMode): LoadIssue | undefined {
+    if (mode !== 'strict') return undefined;
+    const max = Math.min(limit, SECURITY_LIMITS.MAX_CONTENT_LENGTH);
+    if (!this.hasValidYamlLength(source, max) || this.hasYamlBombPattern(source, max)
+      || this.hasExcessiveAliasAmplification(source) || this.hasCircularAnchorReferences(source)) {
+      return loadIssue('content exceeds safe YAML structure limits');
+    }
+    return undefined;
+  }
+
+  static yamlValidation(mode: YamlReadMode, scan?: YamlScanOptions): YamlValidation {
+    return new YamlValidation(mode, text => this.hasMaliciousYamlPattern(text, scan));
+  }
+
+  static yamlSourceIssue(source: string, mode: YamlReadMode): LoadIssue | undefined {
+    // Stored prose is normalized only on the decoded graph. Keep the source intact.
+    if (mode === 'stored-memory') return undefined;
+    const result = UnicodeValidator.normalizeYamlText(source);
+    if (source.includes('\0')) return loadIssue('content contains a non-printable control character');
+    if (!result.isValid) return loadIssue('content contains unsafe Unicode characters');
+    if (mode === 'strict' && this.hasMaliciousYamlPattern(result.normalizedContent)) {
+      return loadIssue('content contains a blocked YAML pattern');
+    }
+    return undefined;
+  }
+
+  private static safeYamlNodes(source: string, strict: boolean, scan?: YamlScanOptions): boolean {
+    if (!/[^\p{ASCII}]|\\|!<|%TAG/u.test(source)) return true;
+    const check = this.yamlValidation(strict ? 'strict' : 'structure-only', scan);
+    try {
+      const documents = yaml.loadAll(source, null, {
+        schema: yaml.CORE_SCHEMA,
+        listener(event, state) { if (event === 'close') check.observe(state); },
+      });
+      return documents.every(document => !check.check(document, source.length));
+    } catch (error) {
+      if (error instanceof yaml.YAMLException || isContentRejection(error)) return false;
+      throw error;
+    }
+  }
+
+  private static readonly YAML_PROSE_FIELDS = new Set([
+    'description', 'instructions', 'content', 'text', 'body', 'summary', 'message', 'notes', 'prompt',
+    'template', 'examples', 'documentation', 'reason', 'rationale', 'sanitizedContent',
+  ]);
+
+  static proseFieldValue(field: string, value: string): string {
+    return this.YAML_PROSE_FIELDS.has(field) ? UnicodeValidator.withoutDirectionMarks(value) : value;
+  }
+
+  private static normalizeYamlForValidation(yamlContent: string, kind: 'definition' | 'prose' | 'structure',
+    scan?: YamlScanOptions): string | null {
+    // Memory entry prose receives pattern scanning but need not be valid YAML.
+    const unicodeResult = kind === 'prose'
+      ? UnicodeValidator.normalize(UnicodeValidator.withoutDirectionMarks(yamlContent))
+      : UnicodeValidator.normalizeYamlText(yamlContent);
+    if (unicodeResult.isValid && (kind === 'prose' || this.safeYamlNodes(yamlContent, kind === 'definition', scan))) {
       return unicodeResult.normalizedContent;
     }
     SecurityMonitor.logSecurityEvent({
       type: 'YAML_UNICODE_ATTACK',
       severity: (unicodeResult.severity?.toUpperCase() || 'MEDIUM') as 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL',
       source: 'yaml_validation',
-      details: `Unicode attack detected in YAML: ${unicodeResult.detectedIssues.join(', ')}`
+      details: `Unicode attack detected in YAML: ${unicodeResult.detectedIssues?.join(', ') ?? 'Unsafe YAML node'}`
     });
     return null;
   }
@@ -783,11 +859,8 @@ export class ContentValidator {
             type: 'YAML_INJECTION_ATTEMPT',
             severity: 'CRITICAL',
             source: 'yaml_bomb_detection',
-            details: `Circular reference chain detected between anchors: &${anchor1} and &${refAnchor}`,
-            metadata: {
-              patternType: 'CIRCULAR_REFERENCE',
-              anchors: [anchor1, refAnchor]
-            }
+            details: 'Circular YAML anchor reference detected',
+            metadata: { patternType: 'CIRCULAR_REFERENCE' }
           });
           return true;
         }
@@ -797,7 +870,19 @@ export class ContentValidator {
   }
 
   /** Scan normalized YAML for the MALICIOUS_YAML_PATTERNS set. */
-  private static hasMaliciousYamlPattern(normalizedYaml: string): boolean {
+  private static hasMaliciousYamlPattern(normalizedYaml: string, scan?: YamlScanOptions): boolean {
+    const pattern = this.blockedYamlPattern(normalizedYaml);
+    if (!pattern) return false;
+    scan?.onPattern?.(pattern);
+    SecurityMonitor.logSecurityEvent({
+      type: 'YAML_INJECTION_ATTEMPT', severity: 'CRITICAL', source: 'yaml_validation',
+      details: 'Malicious YAML pattern detected: ' + pattern,
+    });
+    return true;
+  }
+
+  static blockedYamlPattern(normalizedYaml: string): string | undefined {
+    if (normalizedYaml.length > SECURITY_LIMITS.MAX_CONTENT_LENGTH) return undefined;
     for (const pattern of this.MALICIOUS_YAML_PATTERNS) {
       // These are trusted internal patterns, so we disable ReDoS rejection
       if (RegexValidator.validate(normalizedYaml, pattern, {
@@ -805,17 +890,10 @@ export class ContentValidator {
         rejectDangerousPatterns: false,
         logEvents: false  // Don't log our own security patterns as dangerous
       })) {
-        SecurityMonitor.logSecurityEvent({
-          type: 'YAML_INJECTION_ATTEMPT',
-          severity: 'CRITICAL',
-          source: 'yaml_validation',
-          details: `Malicious YAML pattern detected: ${pattern}`,
-        });
-        // Early exit on first match for performance
-        return true;
+        return pattern.source;
       }
     }
-    return false;
+    return undefined;
   }
 
   /**

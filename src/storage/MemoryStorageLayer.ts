@@ -305,7 +305,7 @@ export class MemoryStorageLayer extends FileStorageLayerBase<MemoryDirScanState>
   }
 
   private buildEntry(content: string, filePath: string, meta?: { mtimeMs: number; sizeBytes: number }): ElementIndexEntry {
-    const extracted = MemoryMetadataExtractor.extractMetadata(content, filePath);
+    const extracted = MemoryMetadataExtractor.extractMetadata(content, filePath, DEFAULT_MEMORY_NAME, true);
     return {
       ...extracted,
       filePath,

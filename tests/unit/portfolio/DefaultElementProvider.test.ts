@@ -229,7 +229,7 @@ describe('DefaultElementProvider', () => {
       expect(reads).toHaveBeenCalledTimes(2);
       expect(checksum).toHaveBeenCalledTimes(2);
       expect(admit).toHaveBeenCalledTimes(1);
-      expect(admit).toHaveBeenCalledWith(ElementType.PERSONA, bytes.toString(), 'target.md');
+      expect(admit).toHaveBeenCalledWith(ElementType.PERSONA, bytes.toString(), 'target.md', {});
       expect(await fs.readFile(dest)).toEqual(bytes);
     });
 

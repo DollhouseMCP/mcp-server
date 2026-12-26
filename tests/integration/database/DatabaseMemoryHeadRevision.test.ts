@@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm';
 import { withUserContext } from '../../../src/database/rls.js';
 import { elements } from '../../../src/database/schema/elements.js';
 import { memoryEntries } from '../../../src/database/schema/memories.js';
+import { contentRejectionSource } from '../../../src/security/contentRejection.js';
 import { getErrorCode } from '../../../src/database/db-utils.js';
 import { DatabaseMemoryStorageLayer } from '../../../src/storage/DatabaseMemoryStorageLayer.js';
 import {
@@ -415,7 +416,21 @@ describe('DatabaseMemoryStorageLayer versioned head contract', () => {
       const failure = await layer.writeHeadIfCurrent(before.token, 'nul-values', item.content, metadata)
         .then(() => null, error => error as NodeJS.ErrnoException);
       expect(failure).toMatchObject({ code: 'EINVALIDHEAD' });
-      expect(getErrorCode(failure?.cause)).toBe(item.code);
+      expect(contentRejectionSource(failure?.cause)).toBe('malicious_yaml');
+      expect(await layer.readHeadSnapshot(id)).toEqual(before);
+      expect((await layer.getEntries(id)).map(row => row.entryId)).toEqual(['keep']);
+
+      // Escaped NUL is now refused at decode. Exercise the database classifier
+      // separately with valid YAML and a NUL in the projected SQL value.
+      const textColumn = item.code === '22021';
+      const projection = jest.spyOn(layer as unknown as {extractMemoryMetadata(content: string): Record<string, unknown>}, 'extractMemoryMetadata');
+      if (!textColumn) projection.mockReturnValueOnce({note: 'NUL\0text'});
+      const projected = textColumn ? {...metadata, description: 'NUL\0text'} : metadata;
+      const sqlFailure = await layer.writeHeadIfCurrent(before.token, 'nul-values', original, projected)
+        .then(() => null, error => error as NodeJS.ErrnoException);
+      projection.mockRestore();
+      expect(sqlFailure).toMatchObject({ code: 'EINVALIDHEAD' });
+      expect(getErrorCode(sqlFailure?.cause)).toBe(item.code);
       expect(await layer.readHeadSnapshot(id)).toEqual(before);
       expect((await layer.getEntries(id)).map(row => row.entryId)).toEqual(['keep']);
     }

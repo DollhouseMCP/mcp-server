@@ -1,10 +1,9 @@
 import { normalizeLocalEntry, validLocalEntry } from '../../ui/portfolio-import-memory.js';
 import { importDate } from '../../ui/portfolio-import-dates.js';
-import { SECURITY_LIMITS } from '../../../security/constants.js';
-import { YAMLException } from 'js-yaml';
+import { SECURITY_LIMITS, VALIDATION_PATTERNS } from '../../../security/constants.js';
 import { diagnostic, isRecord, lineAt, type ImportDiagnostic } from './PortfolioImportDiagnostics.js';
-import { SecureYamlParser } from '../../../security/secureYamlParser.js';
-import { portfolioFilenameStem } from '../../../utils/portfolioName.js';
+import { SecureYamlParser, YamlSyntaxError } from '../../../security/secureYamlParser.js';
+import { prepareCreationName } from '../../../storage/ElementNameKeys.js';
 import { unsafePortfolioYamlOffset } from '../../ui/yaml-safety.js';
 import type { ConsoleHandlerResult } from '../../platform/ConsolePlatformTypes.js';
 import {
@@ -130,7 +129,9 @@ export function importOptions(value: unknown) {
 }
 
 export function validImportName(value: unknown): value is string {
-  return typeof value === 'string' && !/[/\\]|\.\./u.test(value) && portfolioFilenameStem(value) !== '';
+  if (typeof value !== 'string' || /[/\\]|\.\./u.test(value)) return false;
+  const { eligible, display } = prepareCreationName(value, SECURITY_LIMITS.MAX_NAME_LENGTH, VALIDATION_PATTERNS.SAFE_NAME);
+  return !!display && VALIDATION_PATTERNS.SAFE_NAME.test(eligible);
 }
 
 function validExportElement(value: Record<string, unknown>): boolean {
@@ -259,9 +260,9 @@ export function normalizeImportMemory(element: ImportElement, portable: boolean)
 }
 
 function yamlDiagnostic(error: unknown, lineOffset: number): ImportDiagnostic {
-  if (error instanceof YAMLException) {
+  if (error instanceof YamlSyntaxError) {
     return diagnostic('yaml_syntax', 'YAML syntax', yamlSyntaxDetail(error.reason), 'content',
-      'structure', 'blocked_structure', error.mark?.line === undefined ? undefined : error.mark.line + 1 + lineOffset);
+      'structure', 'blocked_structure', error.line === undefined ? undefined : error.line + 1 + lineOffset);
   }
   return diagnostic('unsafe_yaml', 'YAML safety',
     'Use a bounded YAML mapping with plain keys and values. Check hidden characters and nested definitions.', 'content');

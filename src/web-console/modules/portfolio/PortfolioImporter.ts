@@ -1,3 +1,5 @@
+import { safeStorePath } from '../../../services/validation/definitionDisplay.js';
+import { validationReference, validationUnavailable } from '../../../services/validation/ElementRequestValidationError.js';
 import { isEntitlementDeniedError } from '../../../billing/EntitlementDeniedError.js';
 import { withReviewedImportRules } from '../../../security/reviewedImportRules.js';
 import { contentRejectionIssue } from '../../../security/contentRejection.js';
@@ -412,7 +414,7 @@ class PortfolioImporter {
   private async readExisting(type: ConsolePortfolioElementType, name: string): Promise<ConsolePortfolioElementDetailRecord | null> {
     const canonicalName = canonicalizePortfolioElementName(name);
     const record = this.store.findImportTarget
-      ? await this.store.findImportTarget(this.userId, type, canonicalName)
+      ? await this.store.findImportTarget(this.userId, type, name)
       : await this.store.findByName(this.userId, type, canonicalName);
     this.store.assertOperationBinding?.();
     return record;
@@ -518,7 +520,7 @@ function storedBytes(record: Pick<ConsolePortfolioElementDetailRecord, 'metadata
 
 function nameKey(type: ConsolePortfolioElementType, name: string): string {
   // The filename stem gives selector-equivalent aliases one reservation.
-  return `${type}/${portfolioFilenameStem(canonicalizePortfolioElementName(name))}`;
+  return `${type}/${portfolioFilenameStem(name)}`;
 }
 
 function countOutcomes(items: readonly ItemOutcome[]): Record<Outcome, number> {
@@ -641,17 +643,19 @@ function isImportConflict(error: unknown): boolean {
       .includes((error as NodeJS.ErrnoException).code ?? ''));
 }
 
-function safeStorePath(path: string): string {
-  if (path === 'description' || path === 'instructions') return `metadata.${path}`;
-  if (/^(?:name|display_name|content|metadata(?:\.(?:name|description|instructions))?|entries\[\d+\]\.content|tags)$/u.test(path)) return path;
-  return 'item';
-}
-
 function storeDiagnostics(error: PortfolioElementRequestValidationError, reason: PortfolioImportFailureReason): ImportDiagnostic[] {
+  const reference = validationReference(error);
+  if (reference) {
+    const field = safeStorePath(error.issues[0]?.path ?? '');
+    return [{...diagnostic('invalid_definition', 'Validation unavailable', validationUnavailable, field), reference}];
+  }
   return error.issues.slice(0, 10).map(issue => {
     const path = safeStorePath(issue.path);
     if (path === 'metadata.description' && /required|empty|missing/iu.test(issue.message)) {
       return diagnostic('missing_description', 'Required metadata', 'Add a short description for this item.', path);
+    }
+    if (path.endsWith('.validation') && issue.reason === 'definition_invalid') {
+      return diagnostic(reason, 'Definition validation', 'Correct the variable validation pattern and preview again.', path);
     }
     const detail = reason === 'content_too_large' ? 'Reduce the size of the definition and preview again.'
       : 'Review this field against the element schema and content policy.';

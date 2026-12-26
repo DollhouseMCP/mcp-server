@@ -136,9 +136,8 @@ describe('MemoryManager', () => {
       const failures = audit.mock.calls.filter(([event]) => event.type === MEMORY_SECURITY_EVENTS.MEMORY_LIST_ITEM_FAILED);
       expect(failures).toHaveLength(1);
       expect(failures[0][0].details).toContain('parse-reason.yaml');
-      // The list reports the same classified reason a direct load gives: a content rejection, not a storage failure.
-      expect(failures[0][0].details).toContain('Definition content could not be read or validated');
-      expect(failures[0][0].details).toMatch(/unexpected end|flow collection/);
+      expect(failures[0][0].details).toContain('content is not valid memory YAML');
+      expect(failures[0][0].details).not.toContain('unfinished');
       expect(failures[0][0].details).not.toContain(memoriesDir);
     } finally {
       load.mockRestore();

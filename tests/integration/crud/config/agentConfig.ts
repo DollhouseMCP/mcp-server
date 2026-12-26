@@ -163,8 +163,8 @@ export const AGENT_CONFIG: ElementTypeTestConfig = {
       required: false,
       validValues: [1, 5, 10, 20],
       invalidValues: [
-        { value: 0, expectedError: 'range|minimum' },
-        { value: 101, expectedError: 'range|maximum' }
+        { value: 0, expectedError: 'Max concurrent goals must be between 1 and 50' },
+        { value: 101, expectedError: 'Max concurrent goals must be between 1 and 50' }
       ]
     },
     {

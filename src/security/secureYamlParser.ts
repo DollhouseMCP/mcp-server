@@ -33,20 +33,43 @@ import { isElementVersion } from '../utils/elementVersion.js';
  */
 
 import * as yaml from 'js-yaml';
+import { YamlValidation, type YamlReadMode } from './yamlValidation.js';
 import matter, { type FrontmatterOptions, type FrontmatterFile } from './frontmatter.js';
 import { assertSupportedFrontmatterLanguage } from './frontmatterLanguage.js';
-import { markContentRejection } from './contentRejection.js';
+import { loadIssue, markContentRejection, type LoadIssue } from './contentRejection.js';
 import { SecurityError } from '../errors/SecurityError.js';
+import { UnicodeValidator } from './validators/unicodeValidator.js';
 import { ContentValidator } from './contentValidator.js';
 import { SECURITY_LIMITS } from './constants.js';
 import { SecurityMonitor } from './securityMonitor.js';
 import { numericReadFidelitySchema } from './numericReadFidelity.js';
 
+// Retain only a closed category and a position. YAMLException.mark holds the entire document.
+export class YamlSyntaxError extends SecurityError {
+  constructor(message: string, readonly reason: string, readonly line?: number) {
+    super(message, 'YAML_SYNTAX');
+  }
+}
+
+export function yamlErrorCategory(error: yaml.YAMLException): string {
+  const reason = error.reason;
+  if (reason.startsWith('nesting exceeded maxDepth')) return 'maxDepth';
+  if (reason.startsWith('merge keys exceeded maxTotalMergeKeys')) return 'maxTotalMergeKeys';
+  if (reason.startsWith('duplicated mapping key')) return 'duplicated mapping key';
+  if (reason.includes('indent')) return 'indent';
+  if (reason.includes('end') || reason.includes('flow')) return 'flow';
+  return 'invalid document';
+}
+
 export interface SecureParseOptions {
+  /** Set by storage readers only, never inferred from validation flags. */
+  storedMemory?: boolean;
   maxYamlSize?: number;
   maxContentSize?: number;
   allowedKeys?: string[];
   validateContent?: boolean;
+  /** Inspect decoded identity before content sanitization folds look-alikes. */
+  checkDecodedName?: (name: string) => void;
   validateFields?: boolean; // Whether to apply field-specific validators (for persona metadata)
   /** Content context for ContentValidator — exempts legitimate patterns (e.g., <script> in templates) */
   contentContext?: 'persona' | 'skill' | 'template' | 'agent' | 'memory';
@@ -58,7 +81,7 @@ export interface SecureRawYamlParseOptions {
   /** Optional reconciliation eligibility: CORE numeric scalars must be safe integers. */
   numericPolicy?: 'safe-integers' | 'read-fidelity';
   /** Strict scans scalar text; structure-only leaves element content policy to its owner. */
-  contentPolicy?: 'strict' | 'structure-only';
+  contentPolicy?: YamlReadMode;
   /** When provided, recursively validates parsed scalar values using the element's content policy. */
   contentContext?: NonNullable<SecureParseOptions['contentContext']>;
 }
@@ -85,13 +108,10 @@ export function matchFrontmatterFrame(raw: string): { frontmatter: string; body:
   return match ? { frontmatter: match[1], body: raw.substring(match[0].length) } : null;
 }
 
-export class SecureYamlParser {
-  private static readonly RAW_YAML_MAX_DEPTH = 64;
-  private static readonly RAW_YAML_MAX_EXPANDED_NODES = 100_000;
-  private static readonly RAW_YAML_MAX_REFERENCE_REUSE = SECURITY_LIMITS.YAML_BOMB_AMPLIFICATION_THRESHOLD;
-  private static readonly RAW_YAML_MAX_TEXT_EXPANSION_RATIO =
-    SECURITY_LIMITS.YAML_BOMB_AMPLIFICATION_THRESHOLD + 1;
+const DIAGNOSTIC_FIELDS = new Set(['entries', 'metadata', 'description', 'content', 'name', 'id', 'tags', 'timestamp', 'instructions']);
+type DiagnosticPath = readonly (string | number)[];
 
+export class SecureYamlParser {
   private static readonly DEFAULT_OPTIONS: SecureParseOptions = {
     maxYamlSize: SECURITY_LIMITS.MAX_YAML_LENGTH,      // 64KB for YAML
     maxContentSize: 1024 * 1024,  // 1MB for content
@@ -169,7 +189,7 @@ export class SecureYamlParser {
 
     // 1. Size validation
     if (input.length > maxContentSize) {
-      throw markContentRejection(new SecurityError('Content exceeds maximum allowed size', 'medium'), 'metadata', 'content_too_large');
+      throw markContentRejection(new SecurityError('Content exceeds maximum allowed size', 'medium'), 'metadata', 'content_too_large', loadIssue('content exceeds the size limit'));
     }
 
     // 2. Extract frontmatter boundaries
@@ -179,7 +199,7 @@ export class SecureYamlParser {
       // No frontmatter, return empty data
       return {
         data: {},
-        content: input
+        content: opts.storedMemory ? this.validateMarkdownContent(input, opts) : this.checkBody(input, opts.contentContext)
       };
     }
 
@@ -188,19 +208,15 @@ export class SecureYamlParser {
 
     // 3. Validate YAML size
     if (yamlContent.length > maxYamlSize) {
-      throw markContentRejection(new SecurityError('YAML frontmatter exceeds maximum allowed size', 'medium'), 'metadata', 'metadata_too_large');
+      throw markContentRejection(new SecurityError('YAML frontmatter exceeds maximum allowed size', 'medium'), 'metadata', 'metadata_too_large', loadIssue('metadata exceeds the size limit'));
     }
 
-    // 4. Pre-parse security validation
-    this.validateFrontmatterSecurity(yamlContent, opts);
-
-    // 5. Parse with safe schema
-    const data = this.loadFrontmatterYaml(yamlContent);
-
-    this.assertBoundedRawYamlStructure(data, yamlContent.length);
+    const mode = this.frontmatterMode(opts);
+    const data = this.checkedDocument(yamlContent, maxYamlSize, mode, {schema: this.SAFE_SCHEMA});
 
     // 6. Ensure data is an object
     this.assertObjectRoot(data);
+    if (typeof data.name === 'string') opts.checkDecodedName?.(data.name);
 
     // 7. Validate allowed keys if specified
     this.assertAllowedKeys(data, opts.allowedKeys);
@@ -217,63 +233,97 @@ export class SecureYamlParser {
     };
   }
 
-  private static validateFrontmatterSecurity(
-    yamlContent: string,
-    options: SecureParseOptions
-  ): void {
-    // FIX (Issue #1211): Only validate content if validateContent option is true.
-    if (!options.validateContent) return;
-
-    const structureOnly = options.contentContext === 'skill'
-      || options.contentContext === 'template'
-      || options.contentContext === 'agent';
-    const yamlIsValid = structureOnly
-      ? ContentValidator.validateYamlStructure(yamlContent, options.maxYamlSize)
-      : ContentValidator.validateYamlContent(yamlContent, options.maxYamlSize);
-    if (yamlIsValid) return;
-
-    SecurityMonitor.logSecurityEvent({
-      type: 'YAML_INJECTION_ATTEMPT',
-      severity: 'CRITICAL',
-      source: 'SecureYamlParser',
-      details: 'Malicious YAML pattern detected during parsing'
-    });
-    throw markContentRejection(new SecurityError('Malicious YAML content detected', 'critical'));
+  private static frontmatterMode(options: SecureParseOptions): YamlReadMode {
+    if (options.storedMemory) return 'stored-memory';
+    return options.validateContent === false || ['skill', 'template', 'agent'].includes(options.contentContext ?? '')
+      ? 'structure-only' : 'strict';
   }
 
-  private static loadFrontmatterYaml(yamlContent: string): unknown {
+  static checkBody(content: string, context: SecureParseOptions['contentContext']): string {
+    if (UnicodeValidator.hasBidiFormatting(content)) {
+      throw this.yamlRefusal(loadIssue('content contains a hidden text-direction control'));
+    }
+    if (context === 'memory' && /[^\P{Cc}\t\r\n]|[\u2028\u2029\uFEFF]/u.test(content)) {
+      throw markContentRejection(new SecurityError('Unsafe memory body', 'high'), 'content', undefined,
+        loadIssue('content contains unsafe Unicode characters'));
+    }
+    return content;
+  }
+
+  private static yamlRefusal(issue: LoadIssue): SecurityError {
+    SecurityMonitor.logSecurityEvent({
+      type: 'YAML_INJECTION_ATTEMPT', severity: 'CRITICAL', source: 'SecureYamlParser', details: issue.description,
+    });
+    return markContentRejection(new SecurityError('Malicious YAML content detected', 'critical'), 'metadata',
+      { sourceReason: 'malicious_yaml' }, issue);
+  }
+
+  private static checkedDocument(source: string, limit: number, mode: YamlReadMode, options: yaml.LoadOptions): unknown {
+    const preflight = ContentValidator.yamlPreflight(source, limit, mode);
+    if (preflight) throw this.yamlRefusal(preflight);
+    const check = ContentValidator.yamlValidation(mode);
+    let parsed: unknown;
     try {
-      return yaml.load(yamlContent, {
-        schema: this.SAFE_SCHEMA,
-        json: false,
-        onWarning: warning => {
-          SecurityMonitor.logSecurityEvent({
-            type: 'YAML_PARSING_WARNING',
-            severity: 'LOW',
-            source: 'SecureYamlParser',
-            details: `YAML warning: ${warning.message}`
-          });
-        }
+      parsed = yaml.load(source, {
+        ...options, json: false,
+        onWarning: () => SecurityMonitor.logSecurityEvent({
+          type: 'YAML_PARSING_WARNING', severity: 'LOW', source: 'SecureYamlParser', details: 'YAML parser warning',
+        }),
+        listener(event, state) {
+          if (event === 'close') check.observe(state);
+          options.listener?.call(state, event, state);
+        },
       });
     } catch (error) {
-      // Callback and infrastructure failures are not evidence of invalid YAML.
       if (!(error instanceof yaml.YAMLException)) throw error;
-      throw markContentRejection(new SecurityError(`YAML parsing failed: ${error.message}`, 'high'));
+      // Neither YAMLException nor its mark may cross this boundary. Both retain source bytes.
+      throw this.syntaxFailure(error, source, mode);
     }
-  }
-
-  private static loadRawDocument(content: string, options: yaml.LoadOptions): unknown {
     try {
-      return yaml.load(content, options);
+      const issue = check.check(parsed, source.length) ?? ContentValidator.yamlSourceIssue(source, mode);
+      if (issue) throw this.yamlRefusal(issue);
     } catch (error) {
-      if (error instanceof yaml.YAMLException) throw markContentRejection(error);
+      if (error instanceof SecurityError && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        throw this.mappingFailure(error, check.rejectedPath);
+      }
       throw error;
     }
+    return parsed;
   }
 
-  private static assertObjectRoot(data: unknown): asserts data is Record<string, any> {
+  private static syntaxFailure(error: yaml.YAMLException, source: string, mode: YamlReadMode): Error {
+    const category = yamlErrorCategory(error);
+    const issue = ContentValidator.yamlSourceIssue(source, mode);
+    let reason = mode === 'stored-memory' ? 'content is not valid memory YAML' : 'content is not valid YAML';
+    if (source.includes('\0')) reason = 'content contains a non-printable control character';
+    const failure = issue ? this.yamlRefusal(issue) : markContentRejection(
+      new YamlSyntaxError('YAML parsing failed: ' + reason, category, error.mark?.line), 'metadata', undefined, loadIssue(reason));
+    return category === 'maxDepth' ? this.mappingFailure(failure) : failure;
+  }
+
+  /** SerializationService's unframed mapping contract, including its original schema and key rules. */
+  static parseMapping(source: string, limit: number, schema: 'core' | 'json' | 'failsafe' | 'default', mode: YamlReadMode): Record<string, unknown> {
+    if (source.length > limit) throw markContentRejection(new SecurityError('YAML content exceeds maximum allowed size'),
+      'metadata', 'content_too_large', loadIssue('content exceeds the size limit'));
+    if (mode === 'stored-memory') return this.parseRawYaml(source, {maxSize: limit, schema: 'json', contentPolicy: mode});
+    const data = this.checkedDocument(source, limit, mode, {
+      schema: schema === 'default' ? yaml.DEFAULT_SCHEMA : this.rawYamlSchema(schema),
+    });
+    this.assertObjectRoot(data);
+    this.checkMappingKeys(data);
+    return data;
+  }
+
+  static checkMappingKeys(parsed: object): void {
+    if (Object.keys(parsed).some(key => key.includes('[object Object]') || key.includes('function'))) {
+      throw markContentRejection(new SecurityError('Invalid YAML structure detected', 'medium'), 'metadata',
+        undefined, loadIssue('metadata contains an invalid mapping key'));
+    }
+  }
+
+  private static assertObjectRoot(data: unknown, message = 'YAML must contain an object at root level'): asserts data is Record<string, any> {
     if (typeof data !== 'object' || data === null || Array.isArray(data)) {
-      throw markContentRejection(new SecurityError('YAML must contain an object at root level', 'medium'));
+      throw markContentRejection(new SecurityError(message, 'medium'), 'metadata', undefined, loadIssue('metadata must be a YAML mapping'));
     }
   }
 
@@ -300,7 +350,7 @@ export class SecureYamlParser {
   private static assertFieldValue(key: string, value: unknown): void {
     const fieldValidator = Object.hasOwn(this.FIELD_VALIDATORS, key) ? this.FIELD_VALIDATORS[key] : undefined;
     if (typeof fieldValidator === 'function' && !fieldValidator(value)) {
-      throw markContentRejection(new SecurityError(`Invalid value for field '${key}'`, 'medium'), key);
+      throw markContentRejection(new SecurityError(`Invalid value for field '${key}'`, 'medium'), key, {sourceReason: 'invalid_yaml_field'}, loadIssue(key + ' has an invalid field value'));
     }
   }
 
@@ -315,7 +365,7 @@ export class SecureYamlParser {
       if (options.validateContent) {
         data[key] = this.validateAndSanitizeParsedValue(
           value,
-          key,
+          [key],
           options.contentContext,
           visitedValues,
         );
@@ -327,27 +377,30 @@ export class SecureYamlParser {
     markdownContent: string,
     options: SecureParseOptions
   ): string {
+    markdownContent = options.storedMemory ? UnicodeValidator.normalizeProse(markdownContent) : this.checkBody(markdownContent, options.contentContext);
     if (!options.validateContent) return markdownContent;
 
-    const validation = ContentValidator.validateAndSanitize(markdownContent, {
+    const validation = ContentValidator.validateProse(markdownContent, {
       contentContext: options.contentContext,
     });
     if (!validation.isValid && validation.severity === 'critical') {
-      throw markContentRejection(new SecurityError('Security threat detected in content', 'critical'));
+      throw markContentRejection(new SecurityError('Security threat detected in content', 'critical'), 'content', undefined, loadIssue('content contains a blocked pattern'));
     }
-    return validation.sanitizedContent || markdownContent;
+    return validation.sanitizedContent ?? markdownContent;
   }
 
   private static validateAndSanitizeParsedValue(
     value: unknown,
-    path: string,
+    path: DiagnosticPath,
     contentContext: SecureParseOptions['contentContext'],
     visited: WeakSet<object>,
   ): unknown {
     if (typeof value === 'string') {
-      const validation = ContentValidator.validateAndSanitize(value, { contentContext });
+      const validation = ContentValidator.validateProse(value, { contentContext });
       if (!validation.isValid && validation.severity === 'critical') {
-        throw markContentRejection(new SecurityError(`Security threat detected in field '${path}'`, 'critical'));
+        const field = YamlValidation.displayPath(path);
+        throw markContentRejection(new SecurityError("Security threat detected in field '" + field + "'", 'critical'),
+          'metadata', undefined, loadIssue(field + ' contains a blocked pattern'));
       }
       return validation.sanitizedContent ?? value;
     }
@@ -361,7 +414,7 @@ export class SecureYamlParser {
       for (let index = 0; index < value.length; index += 1) {
         value[index] = this.validateAndSanitizeParsedValue(
           value[index],
-          `${path}[${index}]`,
+          [...path, index],
           contentContext,
           visited,
         );
@@ -373,7 +426,7 @@ export class SecureYamlParser {
     for (const [key, child] of Object.entries(record)) {
       record[key] = this.validateAndSanitizeParsedValue(
         child,
-        `${path}.${key}`,
+        [...path, key],
         contentContext,
         visited,
       );
@@ -492,25 +545,8 @@ export class SecureYamlParser {
 
     // Size validation
     if (yamlContent.length > options.maxSize) {
-      throw markContentRejection(new SecurityError('YAML content exceeds maximum allowed size', 'medium'), 'metadata', 'content_too_large');
-    }
-
-    // Fix #908: YAML bomb detection — previously skipped, allowing bomb payloads
-    // through MCP-AQL create dispatcher and web routes that use parseRawYaml().
-    // Issue #2329: pass maxSize through — validateYamlContent's own default cap is
-    // 64KB (frontmatter-sized), which rejected larger pure-YAML documents even
-    // when the caller allowed them.
-    const isValid = options.contentPolicy === 'structure-only'
-      ? ContentValidator.validateYamlStructure(yamlContent, options.maxSize)
-      : ContentValidator.validateYamlContent(yamlContent, options.maxSize);
-    if (!isValid) {
-      SecurityMonitor.logSecurityEvent({
-        type: 'YAML_INJECTION_ATTEMPT',
-        severity: 'CRITICAL',
-        source: 'SecureYamlParser.parseRawYaml',
-        details: 'Malicious YAML pattern detected in raw YAML content'
-      });
-      throw markContentRejection(new SecurityError('Malicious YAML content detected', 'critical'));
+      throw this.mappingFailure(markContentRejection(new SecurityError('YAML content exceeds maximum allowed size', 'medium'),
+        'metadata', 'content_too_large', loadIssue('content exceeds the size limit')));
     }
 
     const numericPolicy = typeof maxSizeOrOptions === 'number' ? undefined : maxSizeOrOptions.numericPolicy;
@@ -519,8 +555,7 @@ export class SecureYamlParser {
       throw new SecurityError('Unsupported YAML numeric policy or schema', 'YAML_NUMERIC_POLICY', 'medium');
     }
     let unqualifiedNumber = false;
-    // Parse only AFTER the same size and structure/content validation above.
-    const parsed = this.loadRawDocument(yamlContent, {
+    const parsed = this.checkedDocument(yamlContent, options.maxSize, options.contentPolicy, {
       schema: numericPolicy === 'read-fidelity' ? numericReadFidelitySchema() : this.rawYamlSchema(options.schema),
       json: false,
       listener: numericPolicy === 'safe-integers' ? (event, node) => {
@@ -535,14 +570,12 @@ export class SecureYamlParser {
     if (unqualifiedNumber) throw markContentRejection(new SecurityError('YAML numeric scalar must be a safe integer', 'YAML_NUMERIC_PRECISION', 'medium'));
 
     // Ensure result is an object
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      throw markContentRejection(new SecurityError('YAML content must parse to an object', 'medium'));
-    }
-    this.assertBoundedRawYamlStructure(parsed, yamlContent.length);
+    this.assertObjectRoot(parsed, 'YAML content must parse to an object');
+    if (options.contentPolicy === 'stored-memory') this.checkStoredMemoryFields(parsed);
     if (options.contentContext) {
       this.validateAndSanitizeParsedValue(
         parsed,
-        'frontmatter',
+        ['frontmatter'],
         options.contentContext,
         new WeakSet<object>(),
       );
@@ -551,46 +584,33 @@ export class SecureYamlParser {
     return parsed as Record<string, unknown>;
   }
 
-  private static assertBoundedRawYamlStructure(root: unknown, sourceLength: number): void {
-    const referenceVisits = new WeakMap<object, number>();
-    const visiting = new WeakSet<object>();
-    const maxExpandedTextCharacters = Math.max(sourceLength, 1) * this.RAW_YAML_MAX_TEXT_EXPANSION_RATIO;
-    let nodes = 0;
-    let expandedTextCharacters = 0;
+  private static checkStoredMemoryFields(parsed: Record<string, unknown>): void {
+    this.checkMappingKeys(parsed);
+    const fields = (parsed.metadata ?? parsed) as Record<string, unknown>;
+    for (const key of ['name', 'description']) {
+      // Preserve defaults for absent values and the loader's string length policy.
+      if (fields[key] && typeof fields[key] !== 'string') this.assertFieldValue(key, fields[key]);
+    }
+  }
 
-    const visit = (value: unknown, depth: number): void => {
-      nodes += 1;
-      if (nodes > this.RAW_YAML_MAX_EXPANDED_NODES || depth > this.RAW_YAML_MAX_DEPTH) {
-        throw markContentRejection(new SecurityError('YAML structure exceeds safe complexity limits', 'high'));
-      }
-      if (typeof value === 'string') {
-        expandedTextCharacters += value.length;
-        if (expandedTextCharacters > maxExpandedTextCharacters) {
-          throw markContentRejection(new SecurityError('YAML content expansion exceeds safe limits', 'high'));
-        }
-        return;
-      }
-      if (typeof value !== 'object' || value === null) return;
-      const referenceVisitCount = (referenceVisits.get(value) ?? 0) + 1;
-      referenceVisits.set(value, referenceVisitCount);
-      if (referenceVisitCount - 1 > this.RAW_YAML_MAX_REFERENCE_REUSE) {
-        throw markContentRejection(new SecurityError('YAML aliases exceed safe reuse limits', 'high'));
-      }
-      if (visiting.has(value)) {
-        throw markContentRejection(new SecurityError('YAML aliases may not create cyclic data', 'high'));
-      }
-      visiting.add(value);
-      for (const [key, child] of Object.entries(value)) {
-        expandedTextCharacters += key.length;
-        if (expandedTextCharacters > maxExpandedTextCharacters) {
-          throw markContentRejection(new SecurityError('YAML content expansion exceeds safe limits', 'high'));
-        }
-        visit(child, depth + 1);
-      }
-      visiting.delete(value);
-    };
+  private static readonly refusedMappings = new WeakMap<Error, {path: string; entry: boolean}>();
 
-    visit(root, 0);
+  static rejectedMappingPath(error: unknown): {path: string; entry: boolean} | undefined {
+    return error instanceof Error ? this.refusedMappings.get(error) : undefined;
+  }
+
+  private static mappingFailure(error: Error, segments: DiagnosticPath = []): Error {
+    let path = 'content';
+    for (const key of segments) {
+      if (typeof key === 'string' && !DIAGNOSTIC_FIELDS.has(key)) break;
+      path += typeof key === 'number' ? '[' + key + ']' : '.' + key;
+    }
+    this.refusedMappings.set(error, {path, entry: segments[0] === 'entries' && typeof segments[1] === 'number'});
+    return error;
+  }
+
+  static assertBoundedRawYamlStructure(root: unknown, sourceLength: number): void {
+    YamlValidation.assertBoundedRawYamlStructure(root, sourceLength);
   }
 
   private static rawYamlSchema(schema: SecureRawYamlParseOptions['schema']): yaml.Schema {

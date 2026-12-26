@@ -1,3 +1,4 @@
+import { prepareCreationName } from '../../storage/ElementNameKeys.js';
 /**
  * ValidationService - Centralized validation and sanitization for DollhouseMCP
  *
@@ -182,26 +183,16 @@ export class ValidationService {
 
     // Step 2: SANITIZE the input first (remove known threats)
     // This removes control chars, shell metacharacters, HTML tags, etc.
-    let cleaned = sanitizeInput(input, maxLength);
+    const pattern = this.getPatternForField(options);
+    const name = options.fieldType === 'name' && !options.skipUnicode
+      ? prepareCreationName(input, maxLength, pattern) : undefined;
+    let cleaned = name?.eligible ?? sanitizeInput(input, maxLength);
 
-    // Step 3: Unicode normalization (if not skipped)
     if (!options.skipUnicode) {
-      const unicodeResult = this.normalizeUnicode(cleaned);
-      cleaned = unicodeResult.normalizedContent;
-
-      if (!unicodeResult.isValid && unicodeResult.detectedIssues) {
-        warnings.push(...unicodeResult.detectedIssues.map(issue => `Unicode: ${issue}`));
-
-        // Log high/critical Unicode issues
-        if (unicodeResult.severity === 'high' || unicodeResult.severity === 'critical') {
-          SecurityMonitor.logSecurityEvent({
-            type: 'UNICODE_VALIDATION_ERROR',
-            severity: unicodeResult.severity.toUpperCase() as 'HIGH' | 'CRITICAL',
-            source: 'validation_service',
-            details: `Unicode validation detected: ${unicodeResult.detectedIssues.join(', ')}`,
-          });
-        }
-      }
+      const checked = options.fieldType === 'description' ? UnicodeValidator.withoutDirectionMarks(cleaned) : cleaned;
+      const unicodeResult = name?.unicode ?? this.normalizeUnicode(checked);
+      cleaned = name?.eligible ?? unicodeResult.normalizedContent;
+      this.collectUnicodeWarnings(unicodeResult, warnings);
     }
 
     // Step 4: Check if empty after sanitization
@@ -211,26 +202,46 @@ export class ValidationService {
     }
 
     // Step 5: VALIDATE the cleaned result against field-appropriate pattern
-    const pattern = this.getPatternForField(options);
-
     if (!pattern.test(cleaned)) {
-      const desc = this.getPatternDescription(options);
-      const invalidChars = desc ? this.findInvalidCharacters(cleaned, desc.charTest) : [];
-      const charDetail = invalidChars.length > 0 ? `: ${this.formatCharList(invalidChars)}` : '';
-      const allowedDetail = desc ? `. Allowed: ${desc.allowed}` : '';
-      const structDetail = desc?.structural ? ` (${desc.structural})` : '';
-      errors.push(`Input contains invalid characters${charDetail}${allowedDetail}${structDetail}`);
+      errors.push(this.invalidInputMessage(cleaned, options));
       return { isValid: false, errors, warnings };
     }
+
+    if (options.fieldType === 'description') cleaned = UnicodeValidator.restoreProseMarks(sanitizeInput(input, maxLength), cleaned);
 
     // Validation success is the normal path — only failures need logging.
     // Failures throw errors with full context upstream.
 
     return {
       isValid: true,
-      sanitizedValue: cleaned,
+      sanitizedValue: name?.display ?? cleaned,
       warnings: warnings.length > 0 ? warnings : undefined,
     };
+  }
+
+  private invalidInputMessage(cleaned: string, options: InputValidationOptions): string {
+    const desc = this.getPatternDescription(options);
+    const invalidChars = desc ? this.findInvalidCharacters(cleaned, desc.charTest) : [];
+    const charDetail = invalidChars.length > 0 ? `: ${this.formatCharList(invalidChars)}` : '';
+    const allowedDetail = desc ? `. Allowed: ${desc.allowed}` : '';
+    const structDetail = desc?.structural ? ` (${desc.structural})` : '';
+    return `Input contains invalid characters${charDetail}${allowedDetail}${structDetail}`;
+  }
+
+  private collectUnicodeWarnings(unicodeResult: UnicodeValidationResult, warnings: string[]): void {
+    if (!unicodeResult.isValid && unicodeResult.detectedIssues) {
+      warnings.push(...unicodeResult.detectedIssues.map(issue => `Unicode: ${issue}`));
+
+      // Log high/critical Unicode issues
+      if (unicodeResult.severity === 'high' || unicodeResult.severity === 'critical') {
+        SecurityMonitor.logSecurityEvent({
+          type: 'UNICODE_VALIDATION_ERROR',
+          severity: unicodeResult.severity.toUpperCase() as 'HIGH' | 'CRITICAL',
+          source: 'validation_service',
+          details: `Unicode validation detected: ${unicodeResult.detectedIssues.join(', ')}`,
+        });
+      }
+    }
   }
 
   /**
@@ -263,6 +274,14 @@ export class ValidationService {
     return options.allowSpaces
       ? VALIDATION_PATTERNS.SAFE_NAME  // Names/descriptions allow spaces and Unicode
       : VALIDATION_PATTERNS.SAFE_FILENAME_CREATE;  // No spaces = stricter filename pattern
+  }
+
+  private invalidMetadataMessage(pattern: RegExp, sanitized: string, fieldName: string): string {
+    const desc = this.getDescriptionForPattern(pattern);
+    const invalidChars = desc ? this.findInvalidCharacters(sanitized, desc.charTest) : [];
+    const charDetail = invalidChars.length > 0 ? `: ${this.formatCharList(invalidChars)}` : '';
+    const allowedDetail = desc ? `. Allowed: ${desc.allowed}` : '';
+    return `${fieldName}: Contains invalid characters${charDetail}${allowedDetail}`;
   }
 
   /**
@@ -329,12 +348,9 @@ export class ValidationService {
     // VALIDATE the sanitized result
     // Use provided pattern or default to SAFE_NAME which allows Unicode letters
     const pattern = options.pattern ?? VALIDATION_PATTERNS.SAFE_NAME;
-    if (!pattern.test(sanitized)) {
-      const desc = this.getDescriptionForPattern(pattern);
-      const invalidChars = desc ? this.findInvalidCharacters(sanitized, desc.charTest) : [];
-      const charDetail = invalidChars.length > 0 ? `: ${this.formatCharList(invalidChars)}` : '';
-      const allowedDetail = desc ? `. Allowed: ${desc.allowed}` : '';
-      errors.push(`${fieldName}: Contains invalid characters${charDetail}${allowedDetail}`);
+    const checked = fieldName === 'description' ? UnicodeValidator.withoutDirectionMarks(sanitized) : sanitized;
+    if (!pattern.test(checked)) {
+      errors.push(this.invalidMetadataMessage(pattern, checked, fieldName));
       return { isValid: false, errors, warnings, fieldName };
     }
 
@@ -585,12 +601,13 @@ export class ValidationService {
     const MAX_DISPLAY = 5;
     const display = chars.slice(0, MAX_DISPLAY).map(ch => {
       if (ch === ' ') return "' ' (space)";
-      if (ch === '\t') return "'\\t' (tab)";
-      if (ch === '\n') return "'\\n' (newline)";
-      if (ch === '\r') return "'\\r' (carriage return)";
+      if (ch === '\t') return String.raw`'\t' (tab)`;
+      if (ch === '\n') return String.raw`'\n' (newline)`;
+      if (ch === '\r') return String.raw`'\r' (carriage return)`;
       // Non-printable: show unicode codepoint
-      if (ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127) {
-        return `U+${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
+      const point = ch.codePointAt(0) ?? 0;
+      if (point < 32 || point === 127) {
+        return `U+${point.toString(16).toUpperCase().padStart(4, '0')}`;
       }
       return `'${ch}'`;
     });

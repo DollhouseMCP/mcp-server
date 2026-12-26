@@ -42,6 +42,7 @@ export interface UnindexedEntry {
   name: string;
   /** Process-local proof that unchanged bytes will be refused again. */
   contentRejected?: true;
+  loadIssue?: import('../security/contentRejection.js').LoadIssue;
 }
 
 /** A stored file's observed (mtime, size): the version a cached instance was built from. */

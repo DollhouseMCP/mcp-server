@@ -10,7 +10,7 @@ import { DatabaseMemoryStorageLayer } from '../../../../src/storage/DatabaseMemo
 import { observeDatabaseMemoryMaintenanceCatalog } from '../../../../src/storage/DatabaseMemoryMaintenanceCatalogVerifier.js';
 import type { MemoryEquivalentMaintenanceRequest } from '../../../../src/storage/DatabaseMemoryEquivalentReconciler.js';
 
-export async function makeEquivalentFixture() {
+export async function makeEquivalentFixture({ validatedEntry = false } = {}) {
   if (!process.env.CI || process.env.DOLLHOUSE_REQUIRE_TEST_DATABASE !== '1') {
     throw new Error('Equivalent mutation fixtures require the existing CI PostgreSQL service');
   }
@@ -85,7 +85,8 @@ export async function makeEquivalentFixture() {
     // Same canonical shape as buildMemoryContent, without importing its shared cleanup module.
     const raw = [`name: ${name}`, `description: Test memory ${name}`, 'author: test-author', 'version: 1.0.0',
       'memoryType: user', 'autoLoad: false', 'tags:', '  - test', 'entries:', '  - id: "one"',
-      '    content: "Preserved entry"', '    timestamp: "2026-09-28T12:00:00.000Z"'].join('\n');
+      '    content: "Preserved entry"', '    timestamp: "2026-09-28T12:00:00.000Z"',
+      ...(validatedEntry ? ['    trustLevel: validated'] : [])].join('\n');
     const memoryId = await layer.writeContent('memories', name, raw,
       { author: 'test-author', version: '1.0.0', description: '', tags: [] });
     await maintenance`UPDATE public.elements SET memory_entries_out_of_sync=true WHERE id=${memoryId}::uuid`;

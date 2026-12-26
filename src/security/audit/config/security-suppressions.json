@@ -416,6 +416,16 @@
       "reason": "Performance-only instrumentation wrapper. Concrete auth providers own TOKEN_VALIDATION_FAILURE audit logging with issuer/key/provider context, and this wrapper intentionally avoids duplicate security events."
     },
     {
+      "rule": "DMCP-SEC-006",
+      "file": "src/elements/base/ElementLoader.ts",
+      "reason": "Trial reconstruction calls element.validate() to check the reloaded definition's fields. Ordinary field errors are not security events. ContentValidator and SecureYamlParser log injection detections, and ElementPersister logs serialized YAML rejections, edits and deletions."
+    },
+    {
+      "rule": "DMCP-SEC-006",
+      "file": "src/elements/base/definitionAdmission.ts",
+      "reason": "Save admission calls element.validate() to check memory fields. Ordinary field errors are not security events. ContentValidator and SecureYamlParser log injection detections, and ElementPersister logs serialized YAML rejections, edits and deletions."
+    },
+    {
       "rule": "DMCP-SEC-004",
       "file": "src/server/sseTickets.ts",
       "reason": "SSE tickets are random base64url opaque credentials bound to a stream name and must be exact-match redeemed once. Normalizing ticket values would weaken token comparison semantics."

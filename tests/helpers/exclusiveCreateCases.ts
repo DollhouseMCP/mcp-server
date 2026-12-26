@@ -17,10 +17,10 @@ import { createRealManagerSuite } from './di-mocks.js';
 
 type Suite = ReturnType<typeof createRealManagerSuite>;
 type Backend = { storageLayerFactory: IStorageLayerFactory; getCurrentUserId?: UserIdResolver };
-const labels = ['skill', 'template', 'persona', 'ensemble', 'agent', 'memory'] as const;
+export const labels = ['skill', 'template', 'persona', 'ensemble', 'agent', 'memory'] as const;
 type Label = typeof labels[number];
 
-async function create(suite: Suite, label: Label, name: string, description: string) {
+export async function create(suite: Suite, label: Label, name: string, description: string) {
   const data = { name, description, content: 'Follow these detailed instructions.' };
   switch (label) {
     case 'skill': return suite.skillManager.create(data);
@@ -37,7 +37,7 @@ async function create(suite: Suite, label: Label, name: string, description: str
   }
 }
 
-async function dispose(suite: Suite) {
+export async function dispose(suite: Suite) {
   await Promise.all(labels.map(label => suite[`${label}Manager`].dispose()));
 }
 

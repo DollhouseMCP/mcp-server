@@ -1,3 +1,7 @@
+import type { DefinitionError } from '../../services/validation/definitionMessages.js';
+import type { SaveAttemptWitness } from '../../storage/IStorageLayer.js';
+import { checkMemory, refuseIssues } from '../base/definitionAdmission.js';
+import { memoryErrors } from '../base/definitionFields.js';
 import { initialMemoryEntryTrust } from './memoryEntryAuthoring.js';
 /**
  * Memory Element - Persistent context storage for continuity and learning
@@ -15,11 +19,11 @@ import { initialMemoryEntryTrust } from './memoryEntryAuthoring.js';
  */
 
 import { BaseElement, normalizeVersion } from '../BaseElement.js';
-import { IElement, ElementValidationResult, ValidationError } from '../../types/elements/index.js';
+import { IElement, ElementValidationResult } from '../../types/elements/index.js';
 import { ElementType } from '../../portfolio/types.js';
 import { IElementMetadata } from '../../types/elements/IElement.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
-import crypto from 'crypto';
+import crypto from 'node:crypto';
 import { SecurityMonitor, type SecurityEvent } from '../../security/securityMonitor.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
 import { MetadataService } from '../../services/MetadataService.js';
@@ -35,7 +39,7 @@ import DOMPurify from 'dompurify';
 import { JSDOM } from 'jsdom';
 import { LRUCache } from '../../cache/LRUCache.js';
 import { ContentValidator } from '../../security/contentValidator.js';
-import { markContentRejection } from '../../security/contentRejection.js';
+import { contentRejectionIssue, markContentRejection } from '../../security/contentRejection.js';
 
 /**
  * Maximum length for individual trigger words used in Enhanced Index
@@ -72,7 +76,7 @@ function sanitizeMemoryContent(content: string, maxLength: number): string {
   }
   
   // First normalize Unicode
-  const normalized = UnicodeValidator.normalize(content).normalizedContent;
+  const normalized = UnicodeValidator.normalizeProse(content);
   
   // Use DOMPurify to strip any HTML/XSS attempts but keep text
   const cleaned = purify.sanitize(normalized);
@@ -83,6 +87,20 @@ function sanitizeMemoryContent(content: string, maxLength: number): string {
     .replaceAll(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '') // NOSONAR
     .substring(0, maxLength)
     .trim();
+}
+
+// Mutate immediately and preserve the public promise rejection contract.
+function runMemoryOperation<T>(operation: () => T): Promise<T> {
+  try {
+    return Promise.resolve(operation());
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+function formatDateInput(value: unknown): string {
+  if (typeof value === 'string' || typeof value === 'number') return String(value);
+  return typeof value;
 }
 
 export interface MemoryMetadata extends IElementMetadata {
@@ -145,7 +163,7 @@ export interface MemorySearchOptions {
 /**
  * Memory Element Implementation
  *
- * TODO: Memory Sharding Strategy (Issue #981)
+ * Planned: Memory Sharding Strategy (Issue #981)
  * ---------------------------------------------
  * Current: Single Map<id, entry> for all memories
  * Problem: Large memory sets (>10K entries) cause performance degradation
@@ -162,7 +180,7 @@ export interface MemorySearchOptions {
  * - Better corruption resistance (one shard failure doesn't affect others)
  * - Efficient incremental updates
  *
- * TODO: Content Integrity Verification (Issue #982)
+ * Planned: Content Integrity Verification (Issue #982)
  * --------------------------------------------------
  * Add SHA-256 hashes to detect:
  * - Accidental corruption from disk errors
@@ -174,7 +192,7 @@ export interface MemorySearchOptions {
  * - Verify on load, warn on mismatch
  * - Option to auto-restore from backup on corruption
  *
- * TODO: Memory Capacity Management (Issue #983)
+ * Planned: Memory Capacity Management (Issue #983)
  * ---------------------------------------------
  * Current: Synchronous retention enforcement on each add
  * Better: Background cleanup with smart triggers:
@@ -288,10 +306,10 @@ export class Memory extends BaseElement implements IElement {
   private oversizedLegacyReadOnly = false;
 
   // Search index for performance (Issue #984)
-  private searchIndex: MemorySearchIndex;
+  private readonly searchIndex: MemorySearchIndex;
 
   // Sanitization cache to avoid redundant processing (with size limits)
-  private sanitizationCache: LRUCache<string>;
+  private readonly sanitizationCache: LRUCache<string>;
 
   // FIX #1320: Store file path for persistence
   private filePath?: string;
@@ -317,7 +335,7 @@ export class Memory extends BaseElement implements IElement {
         sanitizeInput(UnicodeValidator.normalize(metadata.name).normalizedContent, 100) :
         'Unnamed Memory',
       description: metadata.description ?
-        sanitizeInput(UnicodeValidator.normalize(metadata.description).normalizedContent, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH) :
+        sanitizeInput(UnicodeValidator.normalizeProse(metadata.description), SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH) :
         undefined,
       // FIX #1124: Preserve triggers for Enhanced Index
       // SECURITY: Validate BEFORE sanitization to reject invalid characters
@@ -327,7 +345,7 @@ export class Memory extends BaseElement implements IElement {
           .map(t => String(t).trim())
           .filter(t => t && TRIGGER_VALIDATION_REGEX.test(t)) // Validate format FIRST
           .map(t => sanitizeInput(t, MAX_TRIGGER_LENGTH)) // Then sanitize for length
-          .filter(t => t) : // Remove any that became empty after sanitization
+          .filter(Boolean) : // Remove any that became empty after sanitization
         []
     };
 
@@ -371,6 +389,7 @@ export class Memory extends BaseElement implements IElement {
     // This ensures they are preserved when serializeElement() is called
     // Per Todd's suggestion: store all runtime properties in metadata, not extensions
     const requestedOnFull = Memory.rawOnFullPolicy(metadata);
+    const explicitPolicy = Memory.isOnFullPolicy(requestedOnFull) ? requestedOnFull : 'error';
     this.metadata = {
       ...this.metadata,
       storageBackend: this.storageBackend,
@@ -382,9 +401,7 @@ export class Memory extends BaseElement implements IElement {
       // following retentionDays if that changes later.
       // A present but invalid policy must fail safe. Silently dropping a typo
       // here would make an expiring memory default to evict_oldest instead.
-      onFull: requestedOnFull === undefined
-        ? undefined
-        : Memory.isOnFullPolicy(requestedOnFull) ? requestedOnFull : 'error',
+      onFull: requestedOnFull === undefined ? undefined : explicitPolicy,
       autoLoad: metadata.autoLoad,
       priority: metadata.priority,
       encryptionEnabled: metadata.encryptionEnabled || false
@@ -430,14 +447,27 @@ export class Memory extends BaseElement implements IElement {
    * FIX: Refactored to reduce cognitive complexity (SonarCloud S3776)
    * FIX (PR #1313 review): Sanitize source parameter for log injection prevention
    */
-  public async addEntry(
+  public addEntry(
     content: string,
     tags?: string[],
     metadata?: Record<string, any>,
     source: string = 'unknown'
   ): Promise<MemoryEntry> {
+    return runMemoryOperation(() => this.appendEntry(content, tags, metadata, source));
+  }
+
+  private appendEntry(content: string, tags: string[] | undefined, metadata: Record<string, any> | undefined, source: string): MemoryEntry {
     if (this.oversizedLegacyReadOnly) {
       throw new Error('Oversized legacy memory is read-only; split it into smaller memories before adding entries.');
+    }
+    if (tags?.some(tag => typeof tag === 'string' && /\p{Bidi_Control}/u.test(tag))) {
+      throw markContentRejection(new Error('Memory tags cannot contain bidirectional controls'));
+    }
+    if (UnicodeValidator.hasBidiFormatting(content)) {
+      throw markContentRejection(new Error('Memory content contains bidirectional formatting controls'));
+    }
+    if (/[\u2028\u2029\uFEFF]|(?![\t\r\n])\p{Cc}/u.test(content)) {
+      throw markContentRejection(new Error('Memory content contains invalid control characters'));
     }
     // SECURITY: Sanitize source parameter before use
     const sanitizedSource = sanitizeInput(source, 50);
@@ -589,6 +619,8 @@ export class Memory extends BaseElement implements IElement {
     candidate.id = this.id;
     candidate.version = this.version;
     candidate.metadata = { ...this.metadata };
+    candidate.references = structuredClone(this.references);
+    candidate.ratings = structuredClone(this.ratings);
     candidate.extensions = { ...this.extensions };
     this.copyDefinitionExtensionsTo(candidate);
     candidate.instructions = this.instructions;
@@ -614,16 +646,17 @@ export class Memory extends BaseElement implements IElement {
   }
 
   /** Complete validated replacement on a quiet preview; constructor-derived config stays coherent. */
-  public applyPersistenceReplacement(metadata: MemoryMetadata, entries: unknown[], extensions: unknown, instructions: unknown): void {
+  public applyPersistenceReplacement(metadata: MemoryMetadata, entries: unknown[], extensions: unknown, instructions: unknown, attempt: SaveAttemptWitness = {}): void {
+    const refuse = (path: string, message: string) => refuseIssues(attempt, [{path, message, reason: 'definition_invalid'}]);
     if (!this.appendCandidate) throw new Error('Replacement requires a persistence preview');
     if (Object.hasOwn(metadata, 'version') && (typeof metadata.version !== 'string' || metadata.version.length === 0)) {
-      throw new Error('Version must be a non-empty string');
+      refuse('version', 'Version must be a non-empty string');
     }
     const configured = new Memory(structuredClone(metadata), this.metadataServiceRef,
       this._memoryManagerRef, this._retentionPolicyRef, true);
-    if (!Number.isFinite(configured.maxEntries)) throw new Error('Invalid memory: Max entries must be finite');
+    if (!Number.isFinite(configured.maxEntries)) refuse('metadata.maxEntries', 'Invalid memory: Max entries must be finite');
     // Finiteness only: retain legacy numeric-string representation and expiry behavior.
-    if (!Number.isFinite(Number(configured.retentionDays))) throw new Error('Invalid memory: Retention days must be finite');
+    if (!Number.isFinite(Number(configured.retentionDays))) refuse('metadata.retentionDays', 'Invalid memory: Retention days must be finite');
     // Persist the same canonical configuration the constructor uses at runtime,
     // while retaining raw aliases, unrelated metadata and absent fields.
     const canonical = configured.metadata as MemoryMetadata;
@@ -632,12 +665,17 @@ export class Memory extends BaseElement implements IElement {
       privacyLevel: canonical.privacyLevel, storageBackend: canonical.storageBackend, searchable: canonical.searchable};
     // Runtime uses the constructor discriminator; the loader strips this disk-only marker.
     delete (replacementMetadata as MemoryMetadata & {format_version?: unknown}).format_version;
-    configured.deserialize(JSON.stringify({id: this.id, type: this.type, version: configured.version,
-      metadata: replacementMetadata, entries, extensions: extensions ?? {}}), {suppressLoadPolicy: true});
-    if (configured.entriesSize !== entries.length) throw new Error('Replacement contains invalid or duplicate entries');
-    if (instructions !== undefined && typeof instructions !== 'string') throw new Error('Invalid memory instructions');
-    const validation = configured.validate();
-    if (!validation.valid) throw new Error(`Invalid memory: ${validation.errors?.map(error => error.message).join(', ')}`);
+    try {
+      configured.deserialize(JSON.stringify({id: this.id, type: this.type, version: configured.version,
+        metadata: replacementMetadata, entries, extensions: extensions ?? {}}), {suppressLoadPolicy: true});
+    } catch (cause) {
+      const issue = contentRejectionIssue(cause);
+      if (!issue) throw cause;
+      refuseIssues(attempt, [{path: issue.path, reason: 'definition_unreadable', message: 'The saved definition could not be loaded.'}]);
+    }
+    if (configured.entriesSize !== entries.length) refuse('entries', 'Replacement contains invalid or duplicate entries');
+    if (instructions !== undefined && typeof instructions !== 'string') refuse('instructions', 'Invalid memory instructions');
+    checkMemory(configured, attempt);
     this.version = configured.version;
     this.metadata = structuredClone(configured.metadata);
     this.extensions = structuredClone(configured.extensions);
@@ -657,6 +695,8 @@ export class Memory extends BaseElement implements IElement {
     copy.id = this.id;
     copy.version = this.version;
     copy.metadata = structuredClone(this.metadata);
+    copy.references = structuredClone(this.references);
+    copy.ratings = structuredClone(this.ratings);
     copy.extensions = structuredClone(this.extensions);
     this.copyDefinitionExtensionsTo(copy);
     copy.instructions = this.instructions;
@@ -829,7 +869,7 @@ export class Memory extends BaseElement implements IElement {
    * - Date index: Binary tree for efficient range queries ✓
    * - Privacy index: Pre-sorted entries by privacy level ✓
    *
-   * TODO: Advanced indexing features (Future enhancements):
+   * Planned: Advanced indexing features (Future enhancements):
    * - Composite indices: Combined indices for common query patterns
    * - Index-of-indexes pattern:
    *   - Master index file (meta.yaml) with pointers to shard indices
@@ -842,7 +882,11 @@ export class Memory extends BaseElement implements IElement {
    * - Previous: ~100ms for 10,000 entries (linear scan)
    * - Current: <5ms for same dataset (indexed search)
    */
-  public async search(options: MemorySearchOptions = {}): Promise<MemoryEntry[]> {
+  public search(options: MemorySearchOptions = {}): Promise<MemoryEntry[]> {
+    return runMemoryOperation(() => this.searchEntries(options));
+  }
+
+  private searchEntries(options: MemorySearchOptions): MemoryEntry[] {
     // SECURITY FIX: Sanitize search query (use regular sanitizeInput for queries)
     const sanitizedQuery = options.query ?
       sanitizeInput(UnicodeValidator.normalize(options.query).normalizedContent, 200) :
@@ -864,44 +908,12 @@ export class Memory extends BaseElement implements IElement {
     }
 
     // Fallback to linear search for small datasets
-    let results: MemoryEntry[] = [];
     const queryLower = sanitizedQuery?.toLowerCase();
     const searchTags = options.tags && options.tags.length > 0 ? this.sanitizeTags(options.tags) : null;
 
     // Use the same timestamp/insertion ordering as serialization and display.
-    for (const entry of this.getEntriesNewestFirst()) {
-      // Privacy level check
-      if (options.privacyLevel && 
-          !this.canAccessPrivacyLevel(entry.privacyLevel || MEMORY_CONSTANTS.DEFAULT_PRIVACY_LEVEL, options.privacyLevel)) {
-        continue;
-      }
-      
-      // Query text check
-      if (queryLower) {
-        const contentMatch = entry.content.toLowerCase().includes(queryLower);
-        const tagMatch = entry.tags?.some(tag => tag.toLowerCase().includes(queryLower));
-        if (!contentMatch && !tagMatch) {
-          continue;
-        }
-      }
-      
-      // Tag filter check
-      if (searchTags && !searchTags.some(searchTag => entry.tags?.includes(searchTag))) {
-        continue;
-      }
-      
-      // Date range checks
-      if (options.startDate && entry.timestamp < options.startDate) {
-        continue;
-      }
-      if (options.endDate && entry.timestamp > options.endDate) {
-        continue;
-      }
-      
-      // Entry passes all filters
-      results.push(entry);
-    }
-    
+    let results = this.getEntriesNewestFirst().filter(entry => this.matchesEntry(entry, options, queryLower, searchTags));
+
     // Apply limit
     if (options.limit && options.limit > 0) {
       results = results.slice(0, options.limit);
@@ -918,18 +930,30 @@ export class Memory extends BaseElement implements IElement {
     return results;
   }
   
+  private matchesEntry(entry: MemoryEntry, options: MemorySearchOptions, query: string | undefined, tags: string[] | null): boolean {
+    if (options.privacyLevel && !this.canAccessPrivacyLevel(entry.privacyLevel || MEMORY_CONSTANTS.DEFAULT_PRIVACY_LEVEL, options.privacyLevel)) return false;
+    if (query && !entry.content.toLowerCase().includes(query) && !entry.tags?.some(tag => tag.toLowerCase().includes(query))) return false;
+    if (tags && !tags.some(tag => entry.tags?.includes(tag))) return false;
+    if (options.startDate && entry.timestamp < options.startDate) return false;
+    return !(options.endDate && entry.timestamp > options.endDate);
+  }
+
   /**
    * Get a specific memory entry by ID
    */
-  public async getEntry(id: string): Promise<MemoryEntry | undefined> {
-    return this.entries.get(id);
+  public getEntry(id: string): Promise<MemoryEntry | undefined> {
+    return Promise.resolve(this.entries.get(id));
   }
   
   /**
    * Delete a memory entry
    * SECURITY: Validates permissions and logs deletion
    */
-  public async deleteEntry(id: string): Promise<boolean> {
+  public deleteEntry(id: string): Promise<boolean> {
+    return runMemoryOperation(() => this.deleteEntrySync(id));
+  }
+
+  private deleteEntrySync(id: string): boolean {
     const entry = this.entries.get(id);
     if (!entry) {
       return false;
@@ -1098,8 +1122,8 @@ export class Memory extends BaseElement implements IElement {
    * Only the add path reserves space for one incoming entry.
    * SECURITY: Ensures memory doesn't grow unbounded
    */
-  public async enforceRetentionPolicy(): Promise<number> {
-    return this.enforceRetentionPolicySync();
+  public enforceRetentionPolicy(): Promise<number> {
+    return runMemoryOperation(() => this.enforceRetentionPolicySync());
   }
 
   private enforceRetentionPolicySync(options: { makeRoomForOne?: boolean } = {}): number {
@@ -1144,7 +1168,11 @@ export class Memory extends BaseElement implements IElement {
    * Clear all memory entries
    * SECURITY: Requires confirmation and logs the action
    */
-  public async clearAll(confirm: boolean = false): Promise<void> {
+  public clearAll(confirm: boolean = false): Promise<void> {
+    return runMemoryOperation(() => this.clearEntries(confirm));
+  }
+
+  private clearEntries(confirm: boolean): void {
     if (!confirm) {
       throw new Error('Memory clear requires confirmation');
     }
@@ -1175,7 +1203,7 @@ export class Memory extends BaseElement implements IElement {
     // If already a Date, validate it
     if (value instanceof Date) {
       if (Number.isNaN(value.getTime())) {
-        throw new Error(`Invalid Date object provided`);
+      throw new TypeError('Invalid Date object provided');
       }
       return value;
     }
@@ -1183,14 +1211,14 @@ export class Memory extends BaseElement implements IElement {
     // Try to convert to Date (value must be string, number, or Date-compatible)
     const date = new Date(value as string | number | Date);
     if (Number.isNaN(date.getTime())) {
-      throw new Error(`Invalid date value: ${value}`);
+      throw new TypeError('Invalid date value: ' + formatDateInput(value));
     }
 
     // Check for unreasonable dates (before 1970 or more than 100 years in future)
     const now = Date.now();
     const timestamp = date.getTime();
     if (timestamp < 0 || timestamp > now + (100 * 365 * 24 * 60 * 60 * 1000)) {
-      throw new Error(`Date value out of reasonable range: ${value}`);
+      throw new RangeError('Date value out of reasonable range: ' + formatDateInput(value));
     }
 
     return date;
@@ -1246,6 +1274,10 @@ export class Memory extends BaseElement implements IElement {
     };
   }
   
+  public override definitionErrors() {
+    return [...super.definitionErrors(), ...memoryErrors(this.getRetentionDays(), this.maxEntries, MEMORY_CONSTANTS)];
+  }
+
   /**
    * Validate the memory element
    */
@@ -1253,36 +1285,18 @@ export class Memory extends BaseElement implements IElement {
     const result = super.validate();
     
     // Initialize errors array if not present
-    if (!result.errors) {
-      result.errors = [];
-    }
+    result.errors ??= [];
     
-    // Additional memory-specific validation
-    const retentionDays = this.getRetentionDays();
-    if (retentionDays < MEMORY_CONSTANTS.MIN_RETENTION_DAYS || retentionDays > MEMORY_CONSTANTS.MAX_RETENTION_DAYS) {
-      result.errors.push({
-        field: 'retentionDays',
-        message: `Retention days must be between ${MEMORY_CONSTANTS.MIN_RETENTION_DAYS} and ${MEMORY_CONSTANTS.MAX_RETENTION_DAYS}`,
-        severity: 'error'
-      } as ValidationError);
-    }
-    
-    if (this.maxEntries < 1 || this.maxEntries > MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT) {
-      result.errors.push({
-        field: 'maxEntries',
-        message: `Max entries must be between 1 and ${MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT}`,
-        severity: 'error'
-      } as ValidationError);
-    }
-    
+    result.errors.push(...memoryErrors(this.getRetentionDays(), this.maxEntries, MEMORY_CONSTANTS));
     // Check memory size
-    const stats = this.getStats();
+    const stats = {totalSize: Array.from(this.entries.values()).reduce((size, entry) => size + entry.content.length, 0)};
     if (stats.totalSize > MEMORY_CONSTANTS.MAX_MEMORY_SIZE) {
-      result.errors.push({
-        field: 'memory',
+      const sizeError: DefinitionError = {
+        field: 'memory', code: 'MEMORY_TOO_LARGE',
         message: `Total memory size (${stats.totalSize}) exceeds limit (${MEMORY_CONSTANTS.MAX_MEMORY_SIZE})`,
         severity: 'error'
-      } as ValidationError);
+      };
+      result.errors.push(sizeError);
     }
     
     // Update validity based on our checks
@@ -1332,7 +1346,7 @@ export class Memory extends BaseElement implements IElement {
    * FIX #1315: Reads trust level from metadata instead of re-validating
    * Returns true if entry was loaded, false if quarantined
    */
-  private processDeserializedEntry(entry: unknown): boolean {
+  private processDeserializedEntry(entry: unknown, index: number): boolean {
     if (!this.isValidEntry(entry)) {
       return false;
     }
@@ -1370,12 +1384,19 @@ export class Memory extends BaseElement implements IElement {
       : MEMORY_CONSTANTS.MAX_ENTRY_SIZE;
     entry.content = this.sanitizeWithCache(entry.content, loadedLimit);
     entry.tags = this.sanitizeTags(entry.tags || []);
-    entry.timestamp = new Date(entry.timestamp);
+    const readDate = (value: Date, field: string): Date => {
+      try {
+        return new Date(value);
+      } catch (cause) {
+        throw markContentRejection(new Error('Invalid entry date', {cause}), 'entries[' + index + '].' + field, {sourceReason: 'entry_date'});
+      }
+    };
+    entry.timestamp = readDate(entry.timestamp, 'timestamp');
     entry.trustLevel = trustLevel;  // Use trust level from file
     entry.source = entry.source || 'loaded';
 
     if (entry.expiresAt) {
-      entry.expiresAt = new Date(entry.expiresAt);
+      entry.expiresAt = readDate(entry.expiresAt, 'expiresAt');
     }
 
     this.entries.set(entry.id, entry);
@@ -1422,8 +1443,8 @@ export class Memory extends BaseElement implements IElement {
         // Serialized entries are newest-first, including insertion ties. Load
         // them oldest-first so Map order remains the eviction tie-breaker and
         // a subsequent save keeps the same persisted order.
-        for (const entry of [...parsed.entries].reverse()) {
-          const loaded = this.processDeserializedEntry(entry);
+        for (const [index, entry] of [...parsed.entries.entries()].reverse()) {
+          const loaded = this.processDeserializedEntry(entry, index);
           if (!loaded) {
             quarantinedCount++;
           }
@@ -1581,31 +1602,22 @@ export class Memory extends BaseElement implements IElement {
    * Attempts to build the index up to 3 times with exponential backoff
    * This ensures search functionality even if there are transient failures
    */
-  private async buildSearchIndexWithRetry(retries = 3): Promise<void> {
-    let lastError: Error | undefined;
-
-    for (let attempt = 1; attempt <= retries; attempt++) {
-      try {
-        await this.searchIndex.buildIndex(this.entries);
-        logger.debug(`Search index built successfully on attempt ${attempt}`);
-        return;
-      } catch (error) {
-        lastError = error instanceof Error ? error : new Error(String(error));
-        logger.warn(`Search index build attempt ${attempt} failed`, {
-          error: lastError.message,
-          entriesCount: this.entriesSize
-        });
-
-        if (attempt < retries) {
-          // Exponential backoff: 100ms, 200ms, 400ms
-          const delay = Math.pow(2, attempt - 1) * 100;
-          await new Promise(resolve => setTimeout(resolve, delay));
-        }
-      }
+  private async buildSearchIndexWithRetry(retries = 3, attempt = 1): Promise<void> {
+    if (attempt > retries) throw new Error('Failed to build search index');
+    try {
+      await this.searchIndex.buildIndex(this.entries);
+      logger.debug('Search index built successfully on attempt ' + attempt);
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error(String(error));
+      logger.warn('Search index build attempt ' + attempt + ' failed', {
+        error: failure.message,
+        entriesCount: this.entriesSize
+      });
+      if (attempt >= retries) throw failure;
+      const delay = Math.pow(2, attempt - 1) * 100;
+      await new Promise(resolve => setTimeout(resolve, delay));
+      return this.buildSearchIndexWithRetry(retries, attempt + 1);
     }
-
-    // If we get here, all retries failed
-    throw lastError || new Error('Failed to build search index');
   }
 
   /**

@@ -1,5 +1,6 @@
+import { displayName } from '../../services/validation/definitionDisplay.js';
 import { sanitizeStorageError, StorageScanError } from '../../storage/StorageScanError.js';
-import { isContentRejection, markContentRejection } from '../../security/contentRejection.js';
+import { contentLoadIssue, isContentRejection, markContentRejection, safeDescription, type LoadIssue } from '../../security/contentRejection.js';
 import { ValidationError } from '../../security/errors.js';
 import type { UnindexedEntry } from '../../storage/IStorageLayer.js';
 
@@ -7,6 +8,7 @@ export interface ElementReadFailure {
   readonly type?: string;
   readonly reference?: string;
   readonly reason: string;
+  readonly loadIssue?: LoadIssue;
   /**
    * The definition at this reference was read and its content rejected (its own bytes are the
    * failure). Absent for a storage, scan or indeterminate failure, which establishes nothing about
@@ -46,6 +48,24 @@ export class ElementReadError extends Error {
     // ENOENT from an auxiliary read must never masquerade as definition absence.
     if (typeof code === 'string' && (code !== 'ENOENT' || kind === 'absent')) this.code = code;
   }
+}
+
+function displayReference(reference?: string): string {
+  if (!reference) return 'collection';
+  const parts = reference.split(/[\\/]/u);
+  // Index rebuilds use type-relative paths. Never echo an absolute path or traversal.
+  if (parts.some(part => !part.trim() || part.trim() === '.' || displayName(part) !== part.trim())) return 'unnamed element';
+  return parts.map(part => part.trim()).join('/');
+}
+
+/** Preserve every reference, including storage failures, without trusting error text. */
+export function formatReadFailures(error: ElementReadError, fallbackReference?: string): string[] {
+  const failures = error.failures.length ? error.failures : [{reference: fallbackReference, loadIssue: undefined}];
+  return failures.map(({reference, loadIssue}) => {
+    const reason = safeDescription(loadIssue) ?? 'Local definition unavailable';
+    const label = reference ?? fallbackReference;
+    return label === undefined ? reason : displayReference(label) + ': ' + reason;
+  });
 }
 
 /** The identified definition could not be read or validated. */
@@ -105,7 +125,7 @@ export function clientReadFailureReason(cause: unknown): string {
     if (safe instanceof StorageScanError) return safe.message;
     current = (current as { cause?: unknown }).cause;
   }
-  return isContentRejection(cause) ? READ_FAILURE_REASONS.contentRejected : READ_FAILURE_REASONS.storage;
+  return safeDescription(contentLoadIssue(cause)) ?? (isContentRejection(cause) ? READ_FAILURE_REASONS.contentRejected : READ_FAILURE_REASONS.storage);
 }
 
 /**
@@ -131,7 +151,7 @@ export function elementReadFailure(cause: unknown, reference?: string): ElementR
   const code = (cause as NodeJS.ErrnoException | undefined)?.code;
   if (code && ['ESTALE', 'EHEADCONFLICT', 'EHEADOUTOFSYNC'].includes(code)) return new GuardedReadConflict(code, cause);
   return new ElementUnreadableError('Element read failed', { cause, failures: [{ reference,
-    reason: clientReadFailureReason(cause), ...(isContentRejection(cause) ? { contentRejected: true as const } : {}) }] });
+    reason: clientReadFailureReason(cause), loadIssue: contentLoadIssue(cause), ...(isContentRejection(cause) ? { contentRejected: true as const } : {}) }] });
 }
 
 /**
@@ -156,6 +176,6 @@ export function indexedReadFailure(reference: string, failure: UnindexedEntry): 
   const cause = failure.name === 'ValidationError'
     ? new ValidationError(failure.reason)
     : Object.assign(new Error(failure.reason), { name: failure.name, code: failure.code });
-  if (failure.contentRejected) markContentRejection(cause);
+  if (failure.contentRejected) markContentRejection(cause, undefined, undefined, failure.loadIssue);
   return elementReadFailure(cause, reference);
 }

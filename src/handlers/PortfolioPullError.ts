@@ -1,9 +1,8 @@
+import { displayName, displayRefusal } from '../services/validation/definitionDisplay.js';
 import type { ElementType } from '../portfolio/types.js';
-import { ElementReadError, clientReadFailureReason } from '../elements/base/ElementReadError.js';
+import { ElementMissingError, ElementReadError, clientReadFailureReason, formatReadFailures } from '../elements/base/ElementReadError.js';
 
 import { DefinitionIdentityChangeError } from '../elements/base/DefinitionIdentityChangeError.js';
-import { SECURITY_LIMITS } from '../security/constants.js';
-import * as path from 'node:path';
 
 export type PullMutation = 'add' | 'update' | 'delete';
 export interface PullCommittedElement { readonly type: ElementType; readonly name: string }
@@ -14,6 +13,7 @@ export interface PullProgress {
 }
 export interface PullFailedAction extends PullCommittedElement {
   readonly operation: PullMutation;
+  readonly refused?: boolean;
   readonly reason: string;
 }
 type PullFailure = {stage: 'action'; action: PullFailedAction}
@@ -65,13 +65,13 @@ export function pullFinalizationFailure(cause: unknown, progress?: PullProgress)
   if (cause instanceof PortfolioPullAbortedError || !progress
     || progress.committed.add.length + progress.committed.update.length + progress.committed.delete.length === 0) return cause;
   return new PortfolioPullAbortedError(progress.committed, progress.notices,
-    {stage: 'finalize', reason: safePullFailureReason(cause)}, cause);
+    {stage: 'finalize', reason: safePullFailureReason(cause, false)}, cause);
 }
 
 function formatAbortedPull(progress: PullProgress, counts: Record<PullMutation, number>, failure: PullFailure): string {
   const changed = counts.add + counts.update + counts.delete > 0;
   const rows = (['add', 'update', 'delete'] as const).map(operation => {
-    const elements = progress.committed[operation].map(element => `  - ${element.type}/${element.name}`);
+    const elements = progress.committed[operation].map(element => `  - ${element.type}/${displayName(element.name)}`);
     return [`Committed ${operation}: ${counts[operation]}`, ...elements].join('\n');
   });
   const detail = formatFailureDetail(failure, changed);
@@ -80,34 +80,45 @@ function formatAbortedPull(progress: PullProgress, counts: Record<PullMutation, 
 
 function formatFailureDetail(failure: PullFailure, changed: boolean): string[] {
   if (failure.stage === 'readback') return [
-    `Committed ${failure.action.operation} ${failure.action.type}/${failure.action.name}, but reading it back failed: ${failure.action.reason}. No later actions were run.`
+    `Committed ${failure.action.operation} ${failure.action.type}/${displayName(failure.action.name)}, but reading it back failed: ${failure.action.reason}. No later actions were run.`
+  ];
+  if (failure.stage === 'action' && failure.action.refused) return [
+    `Failed ${failure.action.operation}: ${failure.action.type}/${displayName(failure.action.name)}: ${failure.action.reason}`,
+    ...(changed ? ['⚠️ Portfolio was partially changed; the pull did not finish. Earlier changes remain committed.'] : []),
+    'No later actions were run.',
   ];
   return failure.stage === 'action' ? [
-    `Failed ${failure.action.operation}: ${failure.action.type}/${failure.action.name}: ${failure.action.reason}`,
+    `Failed ${failure.action.operation}: ${failure.action.type}/${displayName(failure.action.name)}: ${failure.action.reason}`,
     `⚠️ Portfolio ${changed ? 'was' : 'may be'} partially changed; the pull did not finish. No later actions were run.`,
     'The failing action may also have changed storage; its outcome is not confirmed.'
   ] : ['All planned actions ran.', `Finalization failed (index rebuild or operation check): ${failure.reason}`,
     '⚠️ Portfolio changes were committed, but finalization failed and the pull did not finish.'];
 }
 
+const missingDefinitionDetail = ': ENOENT (requested file or element was not found)';
+
 /** Preserve the existing optional diagnostic suffix for unbound per-record refusals. */
-export function pullFailureDetail(error: unknown): string {
-  if (error instanceof ElementReadError) return `: ${error.message}`;
-  if (error instanceof DefinitionIdentityChangeError) return `: ${error.message}`;
+export function pullFailureDetail(error: unknown, confirmed = true): string {
+  const refusal = displayRefusal(error);
+  if (refusal) return ': ' + refusal.field + ' — ' + refusal.message + (confirmed ? ' This definition was not saved.' : '');
+  if (error instanceof ElementMissingError) return missingDefinitionDetail;
+  if (error instanceof ElementReadError) return ': ' + formatReadFailures(error).join('\n');
+  if (error instanceof DefinitionIdentityChangeError) return `: EIDENTITYCHANGE (expected ${displayName(error.expectedName)}, received ${displayName(error.incomingName)})`;
   const failure = error as { code?: unknown; occupantName?: unknown } | null;
   const code = failure?.code;
   if (typeof code !== 'string' || !/^[A-Z0-9][A-Z0-9_]{0,63}$/.test(code)) return '';
+  if (code === 'ENOENT') return missingDefinitionDetail;
   if (code === 'ECONTENTCONFLICT') return ': ECONTENTCONFLICT (element content or identity changed)';
   const occupant = failure?.occupantName;
-  if (code === 'EEXIST' && typeof occupant === 'string' && !Array.from(occupant).some(character => (character.codePointAt(0) ?? 32) < 32)
-    && !path.isAbsolute(occupant) && !path.win32.isAbsolute(occupant)) {
-    return `: EEXIST (element '${occupant.slice(0, SECURITY_LIMITS.MAX_NAME_LENGTH)}' already exists)`;
+  if (code === 'EEXIST' && typeof occupant === 'string') {
+    return `: EEXIST (element '${displayName(occupant)}' already exists)`;
   }
   return `: ${code}`;
 }
 
 
 /** One client-safe reason for both action and finalization failures. */
-export function safePullFailureReason(cause: unknown): string {
-  return pullFailureDetail(cause).replace(/^: /, '') || clientReadFailureReason(cause);
+export function safePullFailureReason(cause: unknown, writing = true, confirmed = true): string {
+  if (!writing && displayRefusal(cause)) return 'Validation failed after publication';
+  return pullFailureDetail(cause, confirmed).replace(/^: /, '') || clientReadFailureReason(cause);
 }

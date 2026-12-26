@@ -30,6 +30,7 @@ export interface IElement {
   ratings?: ElementRatings;
   
   // Core operations
+  definitionErrors?(): ValidationError[];
   validate(): ElementValidationResult;
   serialize(): string;
   deserialize(data: string): void;
@@ -149,6 +150,10 @@ export interface ElementValidationResult {
 }
 
 export interface ValidationError {
+  /** Index of the ensemble member whose dependency edge failed. */
+  memberIndex?: number;
+  /** More specific request code when the public element validator shares a legacy code. */
+  validationCode?: string;
   field: string;
   message: string;
   code?: string;

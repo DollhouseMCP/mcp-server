@@ -43,7 +43,7 @@ describe('exact-reference repair deletion', () => {
       expect(response.content[0].text).toContain('Definition could not be read');
       await expect(readFile(absolute)).rejects.toMatchObject({ code: 'ENOENT' });
       if (type === 'agent') {
-        expect(stateDelete).toHaveBeenCalledWith({ name: 'broken', agentElementId: filename });
+        expect(stateDelete).toHaveBeenCalledWith({ name: 'broken', agentElementId: filename, definitionStem: 'broken', separate: false });
         expect(response.content[0].text).toContain('different metadata-derived key was not touched');
       }
     });
@@ -144,7 +144,7 @@ describe('exact-reference repair deletion', () => {
     const observer = jest.fn(() => { throw new Error('Observer unavailable'); });
     const report = await suite.agentManager.deleteResolved(target, observer);
     expect(observer).toHaveBeenCalledTimes(1);
-    expect(remove).toHaveBeenCalledWith({ name: 'orphan', agentElementId: 'orphan.md' });
+    expect(remove).toHaveBeenCalledWith({ name: 'orphan', agentElementId: 'orphan.md', definitionStem: 'orphan', separate: false });
     expect(report.notices.join(' ')).toContain('orphaned agent state');
     await expect(suite.agentManager.resolveDeletionTarget('absent.md')).rejects.toBeInstanceOf(ElementMissingError);
   });

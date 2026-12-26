@@ -1,3 +1,6 @@
+import { skillProcedureIssues } from '../../services/validation/SkillElementValidator.js';
+import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
+import { prepareCreationName } from '../../storage/ElementNameKeys.js';
 /**
  * FIX: DMCP-SEC-006 - Security audit suppression
  * This file delegates element creation to specialized managers.
@@ -6,7 +9,7 @@
  */
 
 import { ElementType } from '../../portfolio/PortfolioManager.js';
-import { SECURITY_LIMITS } from '../../security/constants.js';
+import { SECURITY_LIMITS, VALIDATION_PATTERNS } from '../../security/constants.js';
 import { sanitizeInput, validateContentSize, validateCategory } from '../../security/InputValidator.js';
 import {
   sanitizeMetadata,
@@ -314,9 +317,9 @@ async function createSkill(
 ): Promise<McpToolResponse> {
   try {
     const skill = await context.skillManager.create({
+      ...input.sanitized,
       name: input.validatedName,
       description: input.validatedDescription,
-      ...input.sanitized,
       instructions: input.instructions,
       content: input.content || '',
     });
@@ -367,9 +370,7 @@ async function createAgent(
       const failureReason = agent.message || 'Unknown error';
       return formatSimpleErrorResponse(`Failed to create agent: ${failureReason}`);
     }
-    const baseMessage = agent.message.toLowerCase().includes('created agent')
-      ? agent.message
-      : `Created agent '${input.validatedName}' successfully`;
+    const baseMessage = agent.element ? "Created agent '" + agent.element.metadata.name + "' successfully" : 'Agent created successfully';
     return formatCreatedResponse(context, input.warningText, baseMessage);
   } catch (error) {
     return formatCreateError(context, error, ElementType.AGENT, input.validatedName);
@@ -451,6 +452,18 @@ function createNormalizedElement(
   }
 }
 
+function createDisplayName(name: string): string {
+  if (!name || typeof name !== 'string') refuseElementRequest('name', 'Name is required');
+  const {eligible, display: validatedName} = prepareCreationName(name, SECURITY_LIMITS.MAX_NAME_LENGTH, VALIDATION_PATTERNS.SAFE_NAME);
+  if (!validatedName || !VALIDATION_PATTERNS.SAFE_NAME.test(eligible)) {
+    refuseElementRequest('name', 'Invalid element name: empty or contains invalid characters');
+  }
+  // Managers run authored script checks before folding. A folded Cyrillic
+  // spelling can contain Latin letters absent from the original request.
+  return name !== validatedName && !UnicodeValidator.hasMixedScripts(name) && UnicodeValidator.hasMixedScripts(validatedName)
+    ? name : validatedName;
+}
+
 export async function createElement(context: ElementCrudContext, args: CreateElementArgs) {
   await context.ensureInitialized();
 
@@ -465,16 +478,20 @@ export async function createElement(context: ElementCrudContext, args: CreateEle
 
     refuseElementRequestIssues(findRequestDescriptionIssues({description, metadata}), 'Description too large:');
 
-    const rawSecurity = validateRawRequestTextFields({name, description, category: metadata?.category}, normalizedType);
-    if (!rawSecurity.isValid) throw new ElementRequestValidationError(rawSecurity.errors, rawSecurity.issues?.map(issue => ({...issue,path:issue.path==='category'?'metadata.category':issue.path})));
-    const validatedName = sanitizeInput(name, SECURITY_LIMITS.MAX_FILENAME_LENGTH);
+    const rawSecurity = validateRawRequestTextFields({name, description, metadata: {name: metadata?.name, category: metadata?.category}}, normalizedType);
+    if (!rawSecurity.isValid) throw new ElementRequestValidationError(rawSecurity.errors, rawSecurity.issues);
+    const validatedName = createDisplayName(name);
     const validatedDescription = sanitizeInput(description, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH);
 
     validateCreateTextFields(content, instructions);
 
     // Element-specific fields (ensemble elements, agent V2 fields) are merged into
     // metadata by the dispatcher (MCPAQLHandler). createElement just sanitizes and delegates.
-    const sanitized = sanitizeMetadata(metadata);
+    const sanitized = {...sanitizeMetadata(metadata)};
+    delete sanitized.name;
+    if (normalizedType === ElementType.SKILL) {
+      refuseElementRequestIssues(skillProcedureIssues(args), 'Invalid skill instructions');
+    }
 
     const gatekeeperIssues = collectGatekeeperAuthoringIssues({ ...args }, sanitized);
     if (gatekeeperIssues.length > 0) {

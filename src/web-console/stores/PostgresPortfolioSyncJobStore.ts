@@ -118,7 +118,10 @@ export class PostgresPortfolioSyncJobStore implements IPortfolioSyncJobStore {
         started_at AS "startedAt",
         completed_at AS "completedAt"
     `));
-    return rows[0] ? fromRow(rows[0]) : null;
+    // Raw SQL bypasses Drizzle's bigint number mapping. Validate the
+    // converted version in fromRow before handing the claim to the worker.
+    const row = rows[0];
+    return row ? fromRow({...row, claimVersion: Number(row.claimVersion)}) : null;
   }
 
   async renewLease(input: PortfolioSyncJobRenewLeaseInput): Promise<boolean> {

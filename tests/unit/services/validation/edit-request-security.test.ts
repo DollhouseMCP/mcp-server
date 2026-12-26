@@ -10,9 +10,9 @@ const registry = new ValidationRegistry(new ValidationService(), new TriggerVali
 const element = { metadata: { name: 'Request fixture' } };
 
 describe('request content security versus completeness', () => {
-  it.each(['', '{{name}}', 'Be kind.', 'Summary'])('accepts short edit text %j but keeps create completeness', async content => {
+  it.each(['', '{{name}}', 'Be kind.', 'Summary'])('checks procedure presence separately from create completeness for %j', async content => {
     const validator = registry.getValidator(ElementType.SKILL);
-    expect((await validator.validateEdit(element, {content, instructions: content})).isValid).toBe(true);
+    expect((await validator.validateEdit(element, {content, instructions: content})).isValid).toBe(Boolean(content));
     const created = await validator.validateCreate({name: 'Request fixture', description: 'Request fixture description', content});
     expect(created.isValid).toBe(false);
     expect(created.errors).toEqual([content ? 'Content is too short (minimum 10 characters)' : 'Content is required']);

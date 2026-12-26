@@ -1,3 +1,4 @@
+import { authoredMemoryName, type MemoryPreview, type MemoryManager } from '../../elements/memories/MemoryManager.js';
 import { collectGatekeeperAuthoringIssues } from '../../services/validation/GenericElementValidator.js';
 import { normalizeAuthoredAgentGoals } from '../../elements/agents/agentGoalInput.js';
 import { indexMemoryEntries, memoryEntrySavedForm, memorySavedForm, prepareAuthoredMemoryEntry } from '../../elements/memories/memoryEntryAuthoring.js';
@@ -9,13 +10,15 @@ import { TenantMemoryOperationProvider } from '../../storage/TenantMemoryOperati
 import type { CollectionReport, CollectionFailure } from '../../elements/base/CollectionReport.js';
 import { visitSequentially } from '../../utils/visitSequentially.js';
 import type { ContextTracker } from '../../security/encryption/ContextTracker.js';
-import type { MemoryManager } from '../../elements/memories/MemoryManager.js';
 import type { Memory } from '../../elements/memories/Memory.js';
+import { foldedNameKey, definitionValidationFields, definitionNameSpelling, resolveNamedCandidate } from '../../storage/ElementNameKeys.js';
 import { matchesPortfolioName, portfolioFilenameStem } from '../../utils/portfolioName.js';
 import { createHash, randomUUID } from 'node:crypto';
 import yaml from 'js-yaml';
 import type { IElement } from '../../types/elements/IElement.js';
 import type { BaseElementManager } from '../../elements/base/BaseElementManager.js';
+import { contentRejectionSource, isContentRejection } from '../../security/contentRejection.js';
+import { ConsoleStoreValidationError } from './ConsoleStoreValidation.js';
 import { SecureYamlParser } from '../../security/secureYamlParser.js';
 import { logger } from '../../utils/logger.js';
 import {
@@ -52,8 +55,7 @@ type PortfolioElementManager = Pick<BaseElementManager<IElement>,
   | 'findForUpdate'
   | 'writeOrdinaryDefinitionContent'
   | 'writeDefinitionContent'
-  | 'validatePortableDefinition'
-  | 'estimateOrdinaryDefinitionBytes'
+  | 'prepareDefinitionImport'
   | 'getFileExtension'
   | 'importElement'
   | 'list'
@@ -207,12 +209,13 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     this.assertAmbientUser(input.userId);
     const manager = this.manager(input.type);
     if (this.guardedManager(input.type)) throw new Error('Guarded console memory CREATE is unavailable');
-    const canonicalName = canonicalizePortfolioElementName(input.name);
+    const canonicalName = input.displayName ?? input.name;
+    if (input.writeIntent === 'replication') assertStoredName(canonicalName);
     if (await this.findElement(input.type, canonicalName)) {
       throw new PortfolioElementAlreadyExistsError();
     }
     let raw = rawContentFromInput(input, input.type);
-    const write = {kind: 'create' as const, path: elementPath(manager, canonicalName)};
+    const write = {kind: 'create' as const, path: elementPath(manager, input.displayName ?? input.name)};
     if (input.writeIntent !== 'replication') raw = await this.prepareImportCreation(manager, input, write, raw);
     let element: IElement;
     this.assertOperationBinding();
@@ -238,11 +241,16 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     manager: PortfolioElementManager,
     input: ConsolePortfolioElementCreateInput,
     write: Extract<Parameters<PortfolioElementManager['validateDefinitionRequest']>[1], { kind: 'create' }>,
-    raw: string,
+    raw: string, importing = false,
   ): Promise<string> {
-    const request = consoleRequestFields(input, input.type);
+    if (input.type === 'memories') authoredMemoryName(input.displayName ?? input.name);
+    const variants = consoleFields(input, input.type);
+    let request = variants.request;
     if (!input.content) delete request.content;
-    await visitSequentially(consoleShadowedFields(input, input.type).entries(), async ([index, fields]) => {
+    if (importing && typeof request.name === 'string') {
+      request = definitionValidationFields(request, definitionNameSpelling(request.name) ?? request.name);
+    }
+    await visitSequentially(variants.shadowed.entries(), async ([index, fields]) => {
       await this.validateConsoleFields(manager, {metadata: {}} as IElement, fields, consoleFieldPrefix(index));
     });
     await this.validateConsoleFields(manager, {metadata: {}} as IElement, request);
@@ -267,6 +275,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     this.assertAmbientUser(input.userId);
     const manager = this.manager(input.type);
     const guarded = this.guardedManager(input.type);
+    assertStoredName(input.displayName ?? input.name);
     if (guarded) return this.prepareGuardedImport(guarded, input, existing);
     if (existing) return this.prepareImportReplacement(manager, input, existing, portable);
     const { importDates } = input;
@@ -274,8 +283,8 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
       created: importDates.created.toISOString(), modified: importDates.modified.toISOString() } };
     const raw = rawContentFromInput(portable ? { ...input, importDates: undefined } : input, input.type);
     const write = { kind: 'create' as const, importDates,
-      path: elementPath(manager, canonicalizePortfolioElementName(input.displayName ?? input.name)) };
-    const validated = await this.prepareImportCreation(manager, input, write, raw);
+      path: elementPath(manager, input.displayName ?? input.name) };
+    const validated = await this.prepareImportCreation(manager, input, write, raw, true);
     return this.preparedImportWrite(manager, write, input, portable, validated, null);
   }
 
@@ -283,7 +292,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     manager: PortfolioElementManager, input: ConsolePortfolioElementCreateInput,
     existing: ConsolePortfolioElementDetailRecord, portable: boolean,
   ): Promise<PreparedPortfolioImport> {
-    const target = await manager.findForUpdate(existing.canonicalName);
+    const target = await manager.findForUpdate(existing.name);
     if (!target) throw new PortfolioElementVersionConflictError();
     const current = await this.toRecord(input.userId, input.type, target.element, false, target.content);
     this.assertExpectedHash(existing.contentHash, current);
@@ -307,18 +316,13 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     // Validate as authored content first. Portable writes preserve source data that
     // ordinary manager serialization projects away. Keep storage identity server-owned.
     const raw = portable ? portableImportSource(input, validated, existing) : validated;
-    if (portable) await manager.validatePortableDefinition(raw, write);
-    const storageBytes = portable ? Buffer.byteLength(raw, 'utf8') : await manager.estimateOrdinaryDefinitionBytes(raw, write);
+    const prepared = await manager.prepareDefinitionImport(raw, write, portable);
     return {
-      storageBytes,
+      storageBytes: prepared.storageBytes,
       publish: async () => {
         this.assertAmbientUser(input.userId);
-        if (portable) {
-          const element = await manager.writeDefinitionContent(raw, write);
-          return this.toRecord(input.userId, input.type, element, false, raw);
-        }
-        const { element, publication } = await manager.writeOrdinaryDefinitionContent(raw, write);
-        return this.toRecord(input.userId, input.type, element, false, publication.content);
+        const {element, content} = await prepared.publish();
+        return this.toRecord(input.userId, input.type, element, false, content);
       },
     };
   }
@@ -339,10 +343,13 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     };
     const baseline = await this.toRecord(input.userId, input.type, target.memory, false, target.content);
     this.assertExpectedHash(existing.contentHash, baseline);
-    const candidate = await this.prepareGuardedConsoleReplacement(manager, target, baseline, update);
-    const raw = await this.rawContentFor('memories', candidate);
+    let storageBytes: number | undefined;
+    await this.prepareGuardedConsoleReplacement(manager, target, baseline, update, {
+      attempt: {}, admitted: raw => { storageBytes = Buffer.byteLength(raw, 'utf8'); },
+    });
+    if (storageBytes === undefined) throw new Error('Missing guarded preview');
     return {
-      storageBytes: Buffer.byteLength(raw, 'utf8'),
+      storageBytes,
       publish: async () => {
         const record = await this.update(update);
         return record && this.completeUpdatePublication(record, () => Promise.resolve(record));
@@ -360,20 +367,34 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     return persisted;
   }
 
+  private async exactUpdateTarget(manager: PortfolioElementManager, input: ConsolePortfolioElementUpdateInput) {
+    const selected = await this.findElement(input.type, input.canonicalName);
+    if (!selected) return null;
+    const reference = manager.storageReferenceOf(selected);
+    const target = await manager.findForUpdate(selected.metadata.name).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === 'ECONTENTCONFLICT') throw new PortfolioElementVersionConflictError();
+      throw error;
+    });
+    if (!target) return null;
+    const existing = target.element;
+    if (target.path !== reference || existing.metadata.name !== selected.metadata.name) {
+      throw new PortfolioElementVersionConflictError();
+    }
+    return target;
+  }
+
   async update(input: ConsolePortfolioElementUpdateInput): Promise<ConsolePortfolioElementDetailRecord | null> {
     this.assertAmbientUser(input.userId);
     const manager = this.manager(input.type);
     const guarded = this.guardedManager(input.type);
     if (guarded) return this.updateGuardedMemory(input, guarded);
-    const target = await manager.findForUpdate(input.canonicalName).catch(error => {
-      if ((error as NodeJS.ErrnoException).code === 'ECONTENTCONFLICT') throw new PortfolioElementVersionConflictError();
-      throw error;
-    });
-    const existing = target?.element;
-    if (!existing) return null;
+    const target = await this.exactUpdateTarget(manager, input);
+    if (!target) return null;
+    const existing = target.element;
     const existingRecord = await this.toRecord(input.userId, input.type, existing, false, target?.content);
     this.assertExpectedHash(input.expectedContentHash, existingRecord);
     const editedName = input.displayName === undefined ? existing.metadata.name : input.displayName ?? input.canonicalName;
+    if (input.writeIntent === 'replication') assertStoredName(editedName);
     if (editedName !== existing.metadata.name) throw new PortfolioElementRenameUnsupportedError();
 
     const candidateInput = {
@@ -521,10 +542,11 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     target: NonNullable<Awaited<ReturnType<MemoryManager['findGuardedMemoryForUpdate']>>>,
     baseline: ConsolePortfolioElementDetailRecord,
     input: ConsolePortfolioElementUpdateInput,
+    preview?: MemoryPreview,
   ): Promise<Memory> {
     // Scan submitted text before the structural YAML parser can reject or normalize it.
     if (input.writeIntent !== 'replication' && input.content !== undefined) {
-      await this.validateConsoleFields(manager, target.memory, changedMemoryContent(baseline.content, input.content));
+      await this.validateConsoleFields(manager, target.memory, changedMemoryContent(baseline.content, input.content, true));
     }
     let replacement = guardedMemoryYaml(input, target.replacementBaseline);
     if (input.writeIntent !== 'replication') await this.validateConsoleUpdate(manager, target.memory, baseline, {
@@ -533,7 +555,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
       tags: input.tags ?? baseline.tags,
     }, 'memories', replacement);
     if (input.writeIntent !== 'replication') replacement = prepareAuthoredConsoleContent('memories', replacement, target.replacementBaseline);
-    const candidate = await manager.prepareGuardedMemoryReplacement(target.memory, replacement);
+    const candidate = await manager.prepareGuardedMemoryReplacement(target.memory, replacement, preview);
     if (input.writeIntent !== 'replication') await this.validateNormalizedConsoleUpdate(manager, target.memory, manager.definitionRequestFields(candidate));
     validateGuardedMemoryTags(candidate.metadata as unknown as Record<string, unknown>);
     return candidate;
@@ -543,8 +565,10 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     manager: Pick<PortfolioElementManager, 'validateEditRequest'>, existing: IElement,
     before: ConsoleRequestDefinition, after: ConsoleRequestDefinition, type: ConsolePortfolioElementType, configurationContent?: string,
   ): Promise<void> {
-    const beforeVariants = [...consoleShadowedFields(before, type), consoleRequestFields(before, type)];
-    const afterVariants = [...consoleShadowedFields(after, type, configurationContent), consoleRequestFields(after, type, configurationContent)];
+    const baseline = consoleFields(before, type, before.content, 'stored-memory');
+    const proposal = consoleFields(after, type, configurationContent);
+    const beforeVariants = [...baseline.shadowed, baseline.request];
+    const afterVariants = [...proposal.shadowed, proposal.request];
     await visitSequentially(afterVariants.entries(), async ([index, fields]) => {
       const changes = consoleChangedFields(beforeVariants[index], fields, type === 'memories');
       await this.validateConsoleFields(manager, existing, changes, index < afterVariants.length - 1 ? consoleFieldPrefix(index) : undefined, false, beforeVariants[index]);
@@ -590,13 +614,18 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
 
   private async findElement(type: ConsolePortfolioElementType, canonicalName: string): Promise<IElement | undefined> {
     const normalizedName = canonicalizePortfolioElementName(canonicalName);
-    const normalizedFilename = filenameStem(canonicalName);
     const elements = await this.manager(type).list();
     this.assertOperationBinding();
-    return elements.find(element =>
-      canonicalizePortfolioElementName(element.metadata.name) === normalizedName ||
-      filenameStem(element.metadata.name) === normalizedFilename,
-    );
+    const exact = elements.filter(item => canonicalizePortfolioElementName(item.metadata.name) === normalizedName);
+    if (exact.length === 1) return exact[0];
+    // A lower-cased console identifier can itself be a confusable (Σ → σ → s).
+    if (!exact.length && normalizedName === canonicalName && foldedNameKey(canonicalName) !== canonicalName) return undefined;
+    const candidates = (exact.length ? exact : elements).map(element => ({
+      name: element.metadata.name, reference: '', element,
+    }));
+    const selection = resolveNamedCandidate(canonicalName, candidates);
+    if (selection.competitors.length) throw new PortfolioElementVersionConflictError();
+    return selection.selected?.element;
   }
 
   private assertAmbientUser(userId: string): void {
@@ -642,7 +671,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     this.assertOperationBinding();
     let parsed: ReturnType<typeof parseRawContent>;
     try {
-      if (type === 'memories') parsed = parseRawContent(type, rawContent);
+      if (type === 'memories') parsed = parseRawContent(rawContent);
       else {
         const definition = this.manager(type).parseDefinitionContent(rawContent);
         parsed = { metadata: jsonClone(definition.data), content: definition.content.trimStart() };
@@ -735,6 +764,23 @@ function editableGuardedMemoryYaml(baseline: Record<string, unknown>, rawMetadat
   return yaml.dump(editable, {lineWidth: -1, noRefs: true});
 }
 
+function assertStoredName(name: string): void {
+  if (definitionNameSpelling(name) === undefined) {
+    throw new PortfolioElementRequestValidationError(['Invalid mixed-script definition name']);
+  }
+}
+
+function parseGuardedMemoryInput(content: string): Record<string, unknown> {
+  try {
+    return SecureYamlParser.parseRawYaml(content, {
+      maxSize: PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES, schema: 'json', contentPolicy: 'structure-only',
+    });
+  } catch (error) {
+    if (contentRejectionSource(error) !== 'malicious_yaml') throw error;
+    throw new ConsoleStoreValidationError('Invalid memory YAML');
+  }
+}
+
 function guardedMemoryYaml(input: ConsolePortfolioElementUpdateInput, baseline: Record<string, unknown>): string {
   if (!isRecord(baseline) || !Array.isArray(baseline.entries)) throw new Error('Incomplete memory baseline');
   const originalMetadata = isRecord(baseline.metadata) ? baseline.metadata : Object.fromEntries(Object.entries(pickMemoryConfig(baseline)).filter(([key]) => key !== 'instructions'));
@@ -742,7 +788,7 @@ function guardedMemoryYaml(input: ConsolePortfolioElementUpdateInput, baseline: 
   const result = structuredClone(baseline);
   let body: Record<string, unknown> = {};
   if (input.content !== undefined) {
-    const parsed = SecureYamlParser.parseRawYaml(input.content, {maxSize: PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES, schema: 'json', contentPolicy: 'structure-only'});
+    const parsed = parseGuardedMemoryInput(input.content);
     if (!isRecord(parsed) || !Array.isArray(parsed.entries)) throw new Error('Guarded replacement requires structured memory entries');
     body = parsed;
     result.entries = structuredClone(parsed.entries);
@@ -773,23 +819,21 @@ interface ConsoleRequestDefinition {
   readonly tags: readonly string[];
 }
 
-/** Validate the submitted definition, before manager parsing can sanitize fields. */
-function consoleRequestFields(input: ConsoleRequestDefinition, type: ConsolePortfolioElementType, configurationContent = input.content): Record<string, unknown> {
+// Both the effective request and shadowed fields must use the same interpretation.
+function consoleFields(input: ConsoleRequestDefinition, type: ConsolePortfolioElementType, configurationContent = input.content,
+  mode: 'stored-memory' | 'proposed' = 'proposed') {
+  const shadowed = [shadowedMetadata(input.metadata)];
   let fields = { ...input.metadata };
   if (type === 'memories') {
-    const parsed = safeYamlLoad(configurationContent);
-    if (isRecord(parsed)) fields = { ...fields, ...parsed, ...(isRecord(parsed.metadata) ? parsed.metadata : {}) };
+    const parsed = safeYamlLoad(configurationContent, mode);
+    const root = isRecord(parsed) ? parsed : {};
+    const {metadata, ...rest} = root;
+    const nested = isRecord(metadata) ? metadata : {};
+    shadowed.push(shadowedMetadata(rest), shadowedMetadata(nested));
+    fields = {...fields, ...root, ...nested};
   }
-  return requestRepresentations(fields, {name: input.displayName ?? input.name, content: input.content, tags: [...input.tags]})[0];
-}
-
-/** Keep every serialized representation visible even when the effective projection shadows it. */
-function consoleShadowedFields(input: ConsoleRequestDefinition, type: ConsolePortfolioElementType, configurationContent = input.content): Record<string, unknown>[] {
-  if (type !== 'memories') return [shadowedMetadata(input.metadata)];
-  const parsed = safeYamlLoad(configurationContent);
-  const root = isRecord(parsed) ? parsed : {};
-  const {metadata: nested, ...fields} = root;
-  return [shadowedMetadata(input.metadata), shadowedMetadata(fields), shadowedMetadata(isRecord(nested) ? nested : {})];
+  const request = requestRepresentations(fields, {name: input.displayName ?? input.name, content: input.content, tags: [...input.tags]})[0];
+  return {request, shadowed};
 }
 
 function consoleFieldPrefix(index: number): string {
@@ -845,7 +889,7 @@ function prepareAuthoredConsoleContent(type: ConsolePortfolioElementType, conten
     maxSize: PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES, schema: 'json', contentPolicy: 'structure-only',
   });
   // Use the same stored definition as the console diff, including entries hidden by load policy.
-  const previous = typeof baseline === 'string' ? safeYamlLoad(baseline) : baseline;
+  const previous = typeof baseline === 'string' ? safeYamlLoad(baseline, 'stored-memory') : baseline;
   const stored = isRecord(previous) && Array.isArray(previous.entries) ? previous.entries.filter(isRecord) : [];
   const storedIndex = indexMemoryEntries(stored);
   if (Array.isArray(parsed.entries)) parsed.entries = parsed.entries.map(entry =>
@@ -854,9 +898,9 @@ function prepareAuthoredConsoleContent(type: ConsolePortfolioElementType, conten
 }
 
 /** Structure-only parsing preserves raw scalar text; only retained entry identities can be skipped. */
-function changedMemoryContent(before: unknown, after: string): Record<string, unknown> {
-  const previous = typeof before === 'string' ? safeYamlLoad(before) : undefined;
-  const next = safeYamlLoad(after);
+function changedMemoryContent(before: unknown, after: string, guarded = false): Record<string, unknown> {
+  const previous = typeof before === 'string' ? safeYamlLoad(before, 'stored-memory') : undefined;
+  const next = safeYamlLoad(after, guarded ? 'guarded' : 'proposed');
   if (!isRecord(next) || !Array.isArray(next.entries)) return {content: after};
   const changes = changedRequestFields(isRecord(previous) ? previous : {}, next, true);
   const policyIssues = collectGatekeeperAuthoringIssues(changes, changes.metadata, isRecord(previous) ? previous : {});
@@ -1003,53 +1047,39 @@ function coerceEntryContent(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function safeYamlLoad(value: string): unknown {
+function safeYamlLoad(value: string, mode: 'stored-memory' | 'proposed' | 'guarded' = 'proposed'): unknown {
   try {
     return SecureYamlParser.parseRawYaml(value, {
       maxSize: PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES,
       schema: 'json',
-      contentPolicy: 'structure-only',
+      contentPolicy: mode === 'stored-memory' ? mode : 'structure-only',
     });
-  } catch {
+  } catch (error) {
+    // A refused mapping is still a structured request. Reinterpreting it as
+    // prose would publish the serialized YAML as a single memory entry.
+    if (!isContentRejection(error)) throw error;
+    const rejected = SecureYamlParser.rejectedMappingPath(error);
+    if (rejected) {
+      if (mode === 'guarded' && !rejected.entry) throw new ConsoleStoreValidationError('Invalid memory YAML');
+      const message = 'Unsafe memory YAML';
+      throw new PortfolioElementRequestValidationError([message], [{path: rejected.path, message, reason: 'security_content_rejected'}]);
+    }
     return undefined;
   }
 }
 
-function parseRawContent(
-  type: ConsolePortfolioElementType,
-  rawContent: string,
-): { readonly metadata: Readonly<Record<string, unknown>>; readonly content: string } {
-  if (!rawContent.trimStart().startsWith('---')) {
-    return parsePureYamlExport(type, rawContent);
+function parseRawContent(rawContent: string): { readonly metadata: Readonly<Record<string, unknown>>; readonly content: string } {
+  if (rawContent.trimStart().startsWith('---')) {
+    const parsed = SecureYamlParser.parse(rawContent, {storedMemory: true, contentContext: 'memory',
+      maxContentSize: PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES, maxYamlSize: PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES});
+    return {metadata: jsonClone(parsed.data), content: parsed.content.trimStart()};
   }
-  const parsed = SecureYamlParser.parse(rawContent, { contentContext: contentContextForType(type) });
-  return { metadata: jsonClone(parsed.data), content: parsed.content.trimStart() };
-}
-
-function parsePureYamlExport(
-  type: ConsolePortfolioElementType,
-  rawContent: string,
-): { readonly metadata: Readonly<Record<string, unknown>>; readonly content: string } {
-  const parsed = SecureYamlParser.parseRawYaml(rawContent, {
-    maxSize: PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES,
-    schema: 'json',
-    contentPolicy: 'structure-only',
+  const record = SecureYamlParser.parseRawYaml(rawContent, {
+    maxSize: PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES, schema: 'json', contentPolicy: 'stored-memory',
   });
-  const record = isRecord(parsed) ? parsed : {};
-  const metadata = isRecord(record.metadata) ? record.metadata : record;
-  if (type === 'memories') {
-    // The serialized memory nests config under `metadata` and keeps `entries` at
-    // the top level; the bare projection would drop the entries entirely. Surface
-    // a flat memory document (config + entries) as `content` so the detail view
-    // and Raw/Download can render the memory, while `metadata` stays the config.
-    const memoryMetadata = isRecord(record.metadata) ? record.metadata
-      : Object.fromEntries(Object.entries(pickMemoryConfig(record)).filter(([key]) => key !== 'instructions'));
-    return { metadata: jsonClone(memoryMetadata), content: flatMemoryYaml(record, memoryMetadata) };
-  }
-  return {
-    metadata: jsonClone(metadata),
-    content: contentFromPureYamlExport(type, record),
-  };
+  const metadata = isRecord(record.metadata) ? record.metadata
+    : Object.fromEntries(Object.entries(pickMemoryConfig(record)).filter(([key]) => key !== 'instructions'));
+  return { metadata: jsonClone(metadata), content: flatMemoryYaml(record, metadata) };
 }
 
 function flatMemoryYaml(
@@ -1063,17 +1093,12 @@ function flatMemoryYaml(
   return yaml.dump(flat, { lineWidth: -1, noRefs: true });
 }
 
-function contentFromPureYamlExport(type: ConsolePortfolioElementType, record: Readonly<Record<string, unknown>>): string {
-  if (type === 'skills' && typeof record.instructions === 'string') return record.instructions;
-  if (typeof record.content === 'string') return record.content;
-  return '';
-}
-
 function managerFormatForType(type: ConsolePortfolioElementType): 'yaml' | 'markdown' {
   return type === 'memories' ? 'yaml' : 'markdown';
 }
 
-function elementPath(manager: PortfolioElementManager, canonicalName: string): string {
+function elementPath(manager: PortfolioElementManager, name: string): string {
+  const canonicalName = name.trim().replace(/\.md$|\.ya?ml$/iu, '');
   return `${filenameStem(canonicalName)}${manager.getFileExtension()}`;
 }
 
@@ -1083,14 +1108,6 @@ function parseUpdatedAt(value: string | undefined): Date {
   if (!value) return new Date(0);
   const timestamp = Date.parse(value);
   return Number.isFinite(timestamp) ? new Date(timestamp) : new Date(0);
-}
-
-function contentContextForType(type: ConsolePortfolioElementType): 'persona' | 'skill' | 'template' | 'agent' | 'memory' {
-  if (type === 'personas') return 'persona';
-  if (type === 'skills') return 'skill';
-  if (type === 'templates') return 'template';
-  if (type === 'agents') return 'agent';
-  return 'memory';
 }
 
 function jsonClone(value: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {

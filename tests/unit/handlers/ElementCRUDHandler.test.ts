@@ -6,7 +6,7 @@ import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
 import { createActivePolicyCollector } from '../../../src/services/policy/ActivePolicyCollector.js';
 import { PolicyUnavailableError } from '../../../src/services/policy/PolicyUnavailableError.js';
 import { ElementIndeterminateError, ElementUnreadableError, READ_FAILURE_REASONS, ambiguousNameError, elementReadFailure } from '../../../src/elements/base/ElementReadError.js';
-import { markContentRejection } from '../../../src/security/contentRejection.js';
+import { loadIssue, markContentRejection } from '../../../src/security/contentRejection.js';
 import { StorageScanError } from '../../../src/storage/StorageScanError.js';
 import path from 'node:path';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
@@ -386,6 +386,20 @@ describe('ElementCRUDHandler (DI)', () => {
   });
 
   describe('getElementDetails', () => {
+    it('keeps the repair hint and all reasons for mixed read failures', async () => {
+      const error = new ElementIndeterminateError('Incomplete', {failures: [
+        {reference: 'offline.md', reason: 'PRIVATE'},
+        {reference: 'broken.md', contentRejected: true, reason: 'PRIVATE', loadIssue: loadIssue('content is not valid YAML')},
+      ]});
+      (handler as any).strategies.set('skills', { getElementDetails: async () => { throw error; } });
+      const text = (await handler.getElementDetails('Broken Skill', 'skills')).content[0].text;
+      expect(text).toContain('Skill Invalid');
+      expect(text).toContain('Fix the file manually or re-create the element');
+      expect(text).toContain('offline.md: Local definition unavailable');
+      expect(text).toContain('broken.md: content is not valid YAML');
+      expect(text).not.toMatch(/PRIVATE|Retry the request/);
+    });
+
     it('shows an unreadable definition as invalid with its client-safe reason, never an ambiguous name', async () => {
       // A real content rejection of the definition's own bytes: typed provenance, not reason text.
       const unreadable = elementReadFailure(markContentRejection(new Error('bad yaml')), 'broken-skill.md');
@@ -427,7 +441,7 @@ describe('ElementCRUDHandler (DI)', () => {
           .mockRejectedValue(Object.assign(new Error('private storage path'), { code: 'EACCES' }));
         await expect(suite.skillManager.load('broken.md')).rejects.toThrow();
         const record = suite.skillManager.getInvalidElement('broken');
-        const expectedReason = failure === 'yaml' ? READ_FAILURE_REASONS.contentRejected : 'Cannot inspect storage path (EACCES)';
+        const expectedReason = failure === 'yaml' ? 'content is not valid YAML' : 'Cannot inspect storage path (EACCES)';
         expect(record).toMatchObject({ contentRejected: failure === 'yaml', clientSafeReason: expectedReason });
         (skillManager as any).getInvalidElement = () => record;
         (handler as any).strategies.set('skills', { getElementDetails: async () => {

@@ -79,18 +79,14 @@ it('preserves a skill reference body through console import and save', async () 
   expect((await store.findByName(USER_ID, 'skills', created.canonicalName))?.content.trim()).toBe('My edited reference');
 });
 
-it.each([''])('preserves a v2 skill body with instructions=%s', async instructions => {
-  const { store, managers } = fixture();
-  const created = await store.create({ userId: USER_ID, type: 'skills', name: 'body-only', displayName: null,
-    metadata: { description: 'Body-only skill', format_version: 'v2', instructions },
-    content: 'Reference without directives', tags: [], now: NOW });
-  expect(created.content.trim()).toBe('Reference without directives');
-  managers.skills.clearCache();
-  const loaded = await managers.skills.load('body-only.md');
-  expect(loaded.content.trim()).toBe('Reference without directives');
-  expect(loaded.instructions).toBe('');
+it('refuses an explicitly empty procedure on a v2 skill with reference content', async () => {
+  const { store } = fixture();
+  await expect(store.create({ userId: USER_ID, type: 'skills', name: 'body-only', displayName: null,
+    metadata: { description: 'Body-only skill', format_version: 'v2', instructions: '' },
+    content: 'Reference without directives', tags: [], now: NOW })).rejects.toMatchObject({
+      code: 'element_request_invalid', issues: [{message: 'Skill instructions cannot be empty'}],
+    });
 });
-
 
 it('promotes a legacy v2 skill body when instructions are absent', async () => {
   const { directory, managers, store } = fixture();

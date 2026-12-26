@@ -1,3 +1,5 @@
+import type { SaveAttemptWitness } from '../storage/IStorageLayer.js';
+import { displayName } from '../services/validation/definitionDisplay.js';
 import { DefinitionCommittedReadbackError } from '../elements/base/DefinitionCommittedReadbackError.js';
 import { PortfolioPullAbortedError, pullFailureDetail, safePullFailureReason, carryCompletedPull, pullFinalizationFailure, type PullProgress, type PullCommittedActions, type PullCommittedElement, type PullMutation } from './PortfolioPullError.js';
 /**
@@ -8,7 +10,7 @@ import { PortfolioPullAbortedError, pullFailureDetail, safePullFailureReason, ca
  * Supports multiple sync modes (additive, mirror, backup) and dry-run.
  */
 
-import { ElementIndeterminateError } from '../elements/base/ElementReadError.js';
+import { ElementIndeterminateError, ElementReadError, formatReadFailures } from '../elements/base/ElementReadError.js';
 import type { CollectionReport } from '../elements/base/CollectionReport.js';
 import { PortfolioRepoManager } from '../portfolio/PortfolioRepoManager.js';
 import { GitHubPortfolioIndexer } from '../portfolio/GitHubPortfolioIndexer.js';
@@ -16,7 +18,7 @@ import { PortfolioManager } from '../portfolio/PortfolioManager.js';
 import { PortfolioIndexManager } from '../portfolio/PortfolioIndexManager.js';
 import { ElementType } from '../portfolio/types.js';
 import { logger } from '../utils/logger.js';
-import { PortfolioSyncComparer, SyncMode, SyncAction, type SyncActions } from '../sync/PortfolioSyncComparer.js';
+import { inventoryFailureReason, PortfolioSyncComparer, SyncMode, SyncAction, type SyncActions } from '../sync/PortfolioSyncComparer.js';
 import { PortfolioDownloader } from '../sync/PortfolioDownloader.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
@@ -54,6 +56,27 @@ export interface PortfolioPullHandlerDependencies {
   managerLookup: ElementManagerLookup;
 }
 
+function pullLogError(error: unknown): unknown {
+  return error instanceof ElementReadError ? formatReadFailures(error) : error;
+}
+
+function logIdentity(name: string): string {
+  return JSON.stringify(name).replaceAll(/[\p{Cf}\p{Zl}\p{Zp}]/gu, c => String.raw`\u` + (c.codePointAt(0) ?? 0).toString(16).padStart(4, '0'));
+}
+
+function isCurrent(reason?: string): reason is 'up to date' | 'up-to-date' {
+  return reason === 'up to date' || reason === 'up-to-date';
+}
+
+function skipDetail({reason, type, unreadableReferences}: SyncAction): string {
+  if (unreadableReferences?.length) {
+    const references = unreadableReferences.map(reference => `${type}/${displayName(reference)}`);
+    return `local definition unreadable: ${references.join(', ')}`;
+  }
+  if (isCurrent(reason)) return reason;
+  return reason?.startsWith('local definition unreadable:') ? 'local definition unreadable' : 'skipped';
+}
+
 export class PortfolioPullHandler {
   private memoryOperation?: { readonly provider: TenantMemoryOperationProvider; readonly operation: BoundMemoryOperation };
 
@@ -74,7 +97,7 @@ export class PortfolioPullHandler {
   private preparedPull?: Readonly<{ mode: SyncMode; username: string; repository: string;
     totalElements: number; localCount: number; actions: SyncActions }>;
 
-  /** Guard BOTH before either direction mutates; retain only copied primitive decisions. */
+  /** Guard BOTH before either direction mutates; retain copied decisions and immutable verified issues. */
   async preflightCombinedPull(options: PullOptions, token: string): Promise<void> {
     this.assertMemoryOperation();
     if (!this.memoryOperation) throw new Error('Authentic selected portfolio pull operation required');
@@ -87,6 +110,7 @@ export class PortfolioPullHandler {
     const compared = this.syncComparer.compareElements(remote?.elements ?? new Map(), local.elements, mode, local.reports);
     const copy = (actions: SyncAction[]): SyncAction[] => {
       const result = actions.map(a => Object.freeze({type:a.type,name:a.name,path:a.path,action:a.action,
+        unreadableReferences:a.unreadableReferences && Object.freeze([...a.unreadableReferences]),
         reason:a.reason,localSha:a.localSha,remoteSha:a.remoteSha,localName:a.localName,localReference:a.localReference}));
       Object.freeze(result);
       return result;
@@ -233,15 +257,19 @@ export class PortfolioPullHandler {
       );
       
       this.appendInventoryNotices(syncActions, syncMode, progressMessages);
-
       // Step 5: Handle dry-run mode
       if (options.dryRun) {
         return this.formatDryRunResults(syncActions, progressMessages, personaIndicator);
       }
       
+      syncActions.toSkip.forEach(action => {
+        if (isCurrent(action.reason)) return;
+        progressMessages.push(`Skipped ${action.type}/${displayName(action.name)}: ${skipDetail(action)}`);
+      });
+
       // Step 6: Check for deletions requiring confirmation
       if (this.requiresDeletionConfirmation(syncActions, syncMode, options)) {
-        const deletionList = syncActions.toDelete.map(a => '  - ' + a.name).join('\n');
+        const deletionList = syncActions.toDelete.map((a, index) => `  ${index + 1}. ${displayName(a.name)}`).join('\n');
         return {
           content: [{
             type: "text",
@@ -273,11 +301,12 @@ export class PortfolioPullHandler {
       
     } catch (error) {
       if (this.memoryOperation) throw pullFinalizationFailure(error, completed);
-      logger.error('Portfolio pull failed', { error });
+      logger.error('Portfolio pull failed', { error: pullLogError(error) });
+      const detail = pullFailureDetail(error, false) || (error instanceof Error ? error.message : String(error));
       return {
         content: [{
           type: "text",
-          text: `${personaIndicator}❌ Failed to pull portfolio: ${error instanceof Error ? error.message : String(error)}`
+          text: `${personaIndicator}❌ Failed to pull portfolio: ${detail}`
         }]
       };
     }
@@ -334,10 +363,8 @@ export class PortfolioPullHandler {
     const notice = `${records} local records not compared` + (scopes ? `; ${scopes} type inventories unavailable` : '');
     messages.push(`⚠️ ${notice}.`);
     for (const failure of failures) {
-      messages.push(`Skipped local definition unreadable: ${failure.type}/${failure.reference || 'collection'} (${failure.reason})`);
-    }
-    for (const action of actions.toSkip) {
-      if (action.reason?.startsWith('local definition unreadable:')) messages.push(`Skipped ${action.type}/${action.name}: ${action.reason}`);
+      const reason = inventoryFailureReason(failure);
+      messages.push(`Skipped local definition unreadable: ${failure.type}/${displayName(failure.reference || 'collection')} — ${reason}`);
     }
     if (mode === 'mirror' || mode === 'backup') messages.push(`Mirroring incomplete: ${notice}.`);
   }
@@ -372,28 +399,28 @@ export class PortfolioPullHandler {
     if (syncActions.toAdd.length > 0) {
       lines.push(`\n📥 **To Add (${syncActions.toAdd.length}):**`);
       syncActions.toAdd.forEach(action => {
-        lines.push(`  - ${action.type}/${action.name}`);
+        lines.push(`  - ${action.type}/${displayName(action.name)}`);
       });
     }
     
     if (syncActions.toUpdate.length > 0) {
       lines.push(`\n🔄 **To Update (${syncActions.toUpdate.length}):**`);
       syncActions.toUpdate.forEach(action => {
-        lines.push(`  - ${action.type}/${action.name}`);
+        lines.push(`  - ${action.type}/${displayName(action.name)}`);
       });
     }
     
     if (syncActions.toDelete.length > 0) {
       lines.push(`\n🗑️ **To Delete (${syncActions.toDelete.length}):**`);
       syncActions.toDelete.forEach(action => {
-        lines.push(`  - ${action.type}/${action.name}`);
+        lines.push(`  - ${action.type}/${displayName(action.name)}`);
       });
     }
     
     if (syncActions.toSkip.length > 0) {
       lines.push(`\n🔗 **To Skip (${syncActions.toSkip.length}):**`);
       syncActions.toSkip.forEach(action => {
-        lines.push(`  - ${action.type}/${action.name} (${action.reason})`);
+        lines.push(`  - ${action.type}/${displayName(action.name)} (${skipDetail(action)})`);
       });
     }
     
@@ -432,13 +459,13 @@ export class PortfolioPullHandler {
     // Process deletions
     await visitSequentially(syncActions.toDelete.values(), async action => {
       try {
-        progressMessages.push(`🗑️ Deleting: ${action.type}/${action.name}`);
+        progressMessages.push(`🗑️ Deleting: ${action.type}/${displayName(action.name)}`);
         await this.deleteLocalElement(action);
         this.assertMemoryOperation();
         results.deleted++;
       } catch (error) {
-        logger.error(`Failed to delete ${action.type}/${action.name}`, { error });
-        progressMessages.push(`❌ Failed to delete: ${action.type}/${action.name}${pullFailureDetail(error)}`);
+        logger.error(`Failed to delete ${action.type}/${logIdentity(action.name)}`, { error: pullLogError(error) });
+        progressMessages.push(`❌ Failed to delete: ${action.type}/${displayName(action.name)}${pullFailureDetail(error)}`);
       }
     });
     
@@ -460,23 +487,24 @@ export class PortfolioPullHandler {
     const groups = [ ['add', actions.toAdd], ['update', actions.toUpdate], ['delete', actions.toDelete] ] as const;
     await visitSequentially(groups.values(), async ([operation, group]) => {
       await visitSequentially(group.values(), async action => {
+        const attempt: SaveAttemptWitness = {};
         try {
           this.assertMutationType(action.type);
-          messages.push(`${operation}: ${action.type}/${action.name}`);
+          messages.push(`${operation}: ${action.type}/${displayName(action.name)}`);
           if (operation === 'delete') await this.deleteLocalElement(action);
-          else await this.downloadAndSaveElement(action, username, repository, token);
+          else await this.downloadAndSaveElement(action, username, repository, token, attempt);
           committed[operation].push({type: action.type, name: action.name});
         } catch (cause) {
           if (cause instanceof DefinitionCommittedReadbackError) {
             committed[operation].push({ type: action.type, name: action.name });
-            messages.push(`Warning: ${action.type}/${action.name}: ${cause.message}`);
+            messages.push(`Warning: ${action.type}/${displayName(action.name)}: ${cause.message}`);
             throw new PortfolioPullAbortedError(committed, messages,
-              { stage: 'readback', action: { operation, type: action.type, name: action.name, reason: safePullFailureReason(cause.cause) } }, cause);
+              { stage: 'readback', action: { operation, type: action.type, name: action.name, reason: safePullFailureReason(cause.cause, false) } }, cause);
           }
 
           throw new PortfolioPullAbortedError(committed, messages,
             {stage: 'action', action: {operation, type: action.type, name: action.name,
-              reason: safePullFailureReason(cause)}}, cause);
+              refused: attempt.refusedBeforeWrite, reason: safePullFailureReason(cause, true, !!attempt.refusedBeforeWrite)}}, cause);
         }
       });
     });
@@ -498,7 +526,7 @@ export class PortfolioPullHandler {
     } catch (error) {
       this.assertMemoryOperation();
       if (!(error instanceof ElementIndeterminateError)) throw error;
-      messages.push(`⚠️ Index rebuild incomplete: ${error.message}`);
+      messages.push(`⚠️ Index rebuild incomplete${pullFailureDetail(error)}`);
       return false;
     }
   }
@@ -510,11 +538,12 @@ export class PortfolioPullHandler {
     const offsets = Array.from({ length: Math.ceil(actions.length / batchSize) }, (_, index) => index * batchSize);
     await visitSequentially(offsets.values(), async offset => {
       const batch = actions.slice(offset, offset + batchSize);
-      const results = await Promise.allSettled(batch.map(async action => {
+      const attempts: SaveAttemptWitness[] = batch.map(() => ({}));
+      const results = await Promise.allSettled(batch.map(async (action, index) => {
         this.assertMutationType(action.type);
         const verb = operation === 'add' ? '📥 Downloading' : '🔄 Updating';
-        messages.push(`${verb}: ${action.type}/${action.name}`);
-        await this.downloadAndSaveElement(action, username, repository, token);
+        messages.push(`${verb}: ${action.type}/${displayName(action.name)}`);
+        await this.downloadAndSaveElement(action, username, repository, token, attempts[index]);
         this.assertMemoryOperation();
       }));
       this.assertMemoryOperation();
@@ -522,12 +551,12 @@ export class PortfolioPullHandler {
         if (result.status === 'fulfilled') completed++;
         else if (result.reason instanceof DefinitionCommittedReadbackError) {
           completed++;
-          messages.push(`Warning: ${batch[index].type}/${batch[index].name}: ${result.reason.message}`);
+          messages.push(`Warning: ${batch[index].type}/${displayName(batch[index].name)}: ${result.reason.message}`);
         }
         else {
           const action = batch[index];
-          logger.error(`Failed to ${operation} ${action.type}/${action.name}`, { error: result.reason });
-          messages.push(`❌ Failed to ${operation}: ${action.type}/${action.name}${pullFailureDetail(result.reason)}`);
+          logger.error(`Failed to ${operation} ${action.type}/${logIdentity(action.name)}`, { error: pullLogError(result.reason) });
+          messages.push(`❌ Failed to ${operation}: ${action.type}/${displayName(action.name)}${pullFailureDetail(result.reason, !!attempts[index].refusedBeforeWrite)}`);
         }
       });
     });
@@ -542,7 +571,8 @@ export class PortfolioPullHandler {
     action: SyncAction,
     username: string,
     repository: string,
-    token: string
+    token: string,
+    attempt: SaveAttemptWitness = {},
   ): Promise<void> {
     this.assertMutationType(action.type);
     // SECURITY: Log the download operation for audit trail
@@ -550,7 +580,7 @@ export class PortfolioPullHandler {
       type: 'PORTFOLIO_FETCH_SUCCESS',
       severity: 'LOW',
       source: 'PortfolioPullHandler.downloadAndSaveElement',
-      details: `Downloading element: ${action.type}/${action.name} from ${username}/${repository}`
+      details: `Downloading element: ${action.type}/${logIdentity(action.name)} from ${username}/${repository}`
     });
     
     const manager = this.managerLookup.managerFor(action.type);
@@ -572,7 +602,7 @@ export class PortfolioPullHandler {
     const fileName = path.basename(action.path);
     await manager.writeDefinitionContent(elementData.content, target
       ? { kind: 'replace', target }
-      : { kind: 'create', path: fileName });
+      : { kind: 'create', path: fileName }, attempt);
     this.assertMemoryOperation();
     // SECURITY: Log successful save for audit trail
     SecurityMonitor.logSecurityEvent({

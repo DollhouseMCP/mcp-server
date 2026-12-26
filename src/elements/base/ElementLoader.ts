@@ -1,3 +1,4 @@
+import { refusedField } from './refusedField.js';
 /**
  * ElementLoader - Load pipeline for element managers.
  *
@@ -11,9 +12,9 @@
 
 import { withOrdinaryReadPolicy } from '../../security/reviewedImportRules.js';
 import { contentRejectionIssue } from '../../security/contentRejection.js';
-import { refusedElementContent } from '../../services/validation/ElementRequestValidationError.js';
-import { ApplicationError, ErrorCategory } from '../../utils/ErrorHandler.js';
-import { ValidationErrorCodes } from '../../utils/errorCodes.js';
+import { checkResult, refuseFault } from './definitionAdmission.js';
+import { definitionMessage, neutralMessage } from '../../services/validation/definitionMessages.js';
+import { refusedElementContent, ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
 import { randomUUID } from 'node:crypto';
 import { ElementMissingError, ElementReadError, clientReadFailureReason, elementReadFailure, isRejectedDefinition } from './ElementReadError.js';
 import { assertExactReferenceEvidence, couldHoldElementName } from './ElementNameEvidence.js';
@@ -21,7 +22,7 @@ import { BoundedDiagnosticMap } from '../../utils/BoundedDiagnosticMap.js';
 import { IElement } from '../../types/elements/IElement.js';
 import { ElementType } from '../../portfolio/types.js';
 import { logger } from '../../utils/logger.js';
-import type { IStorageLayer } from '../../storage/IStorageLayer.js';
+import type { IStorageLayer, SaveAttemptWitness } from '../../storage/IStorageLayer.js';
 import type { InvalidElementRecord } from './BaseElementManager.js';
 import { type ElementCache, type CachePublicationLease, evictChangedReferences } from './ElementCache.js';
 import type { ElementEventCoordinator } from './ElementEventCoordinator.js';
@@ -37,6 +38,7 @@ export type ElementTypeToContext = Partial<Record<ElementType, 'persona' | 'skil
 export interface ElementLoaderHost<T extends IElement> {
   readonly elementType: ElementType;
   readonly elementDir: string;
+  parseStoredContent?(source: string): { data: Record<string, unknown>; content: string };
   parseContent(content: string, observe?: ReaderObserver): { data: Record<string, unknown>; content: string };
   migrateMetadataDefaults(data: Record<string, unknown>, filePath: string): void;
   parseMetadata(data: any, trial?: boolean): Promise<T['metadata']>;
@@ -53,10 +55,12 @@ export interface ElementLoaderHost<T extends IElement> {
 // records the failure again. Bound namespace churn without retaining every user.
 export const MAX_LOAD_FAILURE_NAMESPACES = 128;
 
-export type DefinitionAdmission = (type: string, content: string, reference: string) => Promise<void>;
+export type DefinitionAdmission = (type: string, content: string, reference: string, attempt?: SaveAttemptWitness) => Promise<void>;
 
 export type ReaderObserver = (stage: 'agent-file-size' | 'frontmatter') => void;
-interface ReconstructionOptions {
+export interface ReconstructionOptions {
+  stored?: boolean;
+  captureDefinition?: (parsed: { data: Record<string, unknown>; content: string }) => void;
   quietMemory?: boolean;
   suppressLoadPolicy?: boolean;
   captureReadSnapshot?: boolean;
@@ -66,11 +70,13 @@ interface ReconstructionOptions {
 }
 
 export type DefinitionReader<T extends IElement> = Pick<ElementLoaderHost<T>,
-  'parseContent' | 'migrateMetadataDefaults' | 'parseMetadata' | 'createElement' | 'captureLoadedContent' | 'afterLoad'>;
+  'parseStoredContent' | 'parseContent' | 'migrateMetadataDefaults' | 'parseMetadata' | 'createElement' | 'captureLoadedContent' | 'afterLoad'>;
 
 async function reconstructDefinition<T extends IElement>(host: DefinitionReader<T>, content: string,
   reference: string, options?: ReconstructionOptions): Promise<T> {
-  const parsed = host.parseContent(content, options?.observe);
+  const parsed = options?.stored && host.parseStoredContent
+    ? host.parseStoredContent(content) : host.parseContent(content, options?.observe);
+  options?.captureDefinition?.(parsed);
   host.migrateMetadataDefaults(parsed.data, reference);
   const metadata = await host.parseMetadata(parsed.data, options?.trial);
   const element = host.createElement(metadata, parsed.content, options);
@@ -80,33 +86,45 @@ async function reconstructDefinition<T extends IElement>(host: DefinitionReader<
   return element;
 }
 
-function refusalField(error: unknown, checkingSize: boolean): string | undefined {
-  if (checkingSize) return 'content';
-  const marked = contentRejectionIssue(error);
-  if (marked) return marked.path;
-  if (!(error instanceof ApplicationError) || error.category !== ErrorCategory.VALIDATION_ERROR) return undefined;
-  switch (error.code) {
-    case ValidationErrorCodes.TEMPLATE_TOO_LARGE: return 'content';
-    case ValidationErrorCodes.INVALID_INCLUDE_PATH: return 'metadata.includes';
-    case ValidationErrorCodes.TOO_MANY_VARIABLES: return 'metadata.variables';
-    default: return undefined;
-  }
+function refusalField(error: unknown, checkingSize: boolean): ReturnType<typeof refusedField> {
+  if (checkingSize) return {path: 'content'};
+  const marked = refusedField(error);
+  if (marked) return marked;
+  const issue = contentRejectionIssue(error);
+  return issue && {path: issue.path};
 }
 
 export async function assertDefinitionReadable<T extends IElement>(host: DefinitionReader<T>, content: string,
-  reference: string): Promise<void> {
+  reference: string, attempt: SaveAttemptWitness = {}): Promise<void> {
+  let validating = false;
   let checkingSize = false;
   try {
     // Read the text as UTF-8 storage returns it, with unpaired surrogates replaced by U+FFFD.
-    await withOrdinaryReadPolicy(() => reconstructDefinition(host, Buffer.from(content).toString(), reference, {
-      trial: true, quietMemory: true, captureReadSnapshot: false, suppressLoadPolicy: true,
-      observe: stage => { checkingSize = stage === 'agent-file-size'; },
-    }));
+    await withOrdinaryReadPolicy(async () => {
+      const element = await reconstructDefinition(host, Buffer.from(content).toString(), reference, {
+        trial: true, quietMemory: true, captureReadSnapshot: false, suppressLoadPolicy: true,
+        observe: stage => { checkingSize = stage === 'agent-file-size'; },
+      });
+      validating = true;
+      checkResult(await Promise.resolve(element.validate()), attempt);
+    });
   } catch (error) {
-    const path = refusalField(error, checkingSize);
-    if (!path) throw error;
-    throw refusedElementContent({path, reason: 'definition_unreadable', message: 'The saved definition could not be loaded.'});
+    attempt.refusedBeforeWrite = true;
+    if (error instanceof ElementRequestValidationError) throw error;
+    if (validating) refuseFault(attempt, error, 'trial validation');
+    refuseReadFailure(error, attempt, checkingSize);
   }
+}
+
+export function refuseReadFailure(error: unknown, attempt: SaveAttemptWitness, checkingSize = false): never {
+  attempt.refusedBeforeWrite = true;
+  if (error instanceof ElementRequestValidationError) throw error;
+  const field = refusalField(error, checkingSize);
+  if (!field) refuseFault(attempt, error, 'reconstruction', true);
+  const message = field.validationCode
+    ? definitionMessage(field.validationCode) ?? neutralMessage
+    : 'The saved definition could not be loaded.';
+  throw refusedElementContent({...field, reason: 'definition_unreadable', message});
 }
 
 export class ElementLoader<T extends IElement> {
@@ -202,7 +220,7 @@ export class ElementLoader<T extends IElement> {
       // Observed before the bytes are read: a later change makes the check fail, never pass stale.
       const version = await this.storageLayer.readCacheVersion(relativePath);
       const content = await this.readContent(relativePath);
-      const element = await reconstructDefinition(this.host, content, relativePath);
+      const element = await reconstructDefinition(this.host, content, relativePath, {stored: true});
 
       this.cache.cacheElement(element, relativePath, lease, version);
 
@@ -258,18 +276,18 @@ export class ElementLoader<T extends IElement> {
   /** Hydrate the exact bytes paired with a guarded update snapshot. */
   async loadDefinitionFromContent(content: string, relativePath: string): Promise<T> {
     try {
-      return await reconstructDefinition(this.host, content, relativePath, { partial: true });
+      return await reconstructDefinition(this.host, content, relativePath, { partial: true, stored: true });
     } catch (cause) {
       throw elementReadFailure(cause, relativePath);
     }
   }
 
-  assertDefinitionReadable(content: string, reference: string): Promise<void> {
-    return assertDefinitionReadable(this.host, content, reference);
+  assertDefinitionReadable(content: string, reference: string, attempt?: SaveAttemptWitness): Promise<void> {
+    return assertDefinitionReadable(this.host, content, reference, attempt);
   }
 
   /** Hydrate a same-read snapshot completely without reading storage or publishing cache state. */
-  async hydrateDefinitionFromContent(content: string, relativePath: string, options?: { captureReadSnapshot?: boolean; suppressLoadPolicy?: boolean; quietMemory?: boolean }): Promise<T> {
+  async hydrateDefinitionFromContent(content: string, relativePath: string, options?: ReconstructionOptions): Promise<T> {
     try {
       return await reconstructDefinition(this.host, content, relativePath, options);
     } catch (cause) {
@@ -369,7 +387,7 @@ export class ElementLoader<T extends IElement> {
       if (cached) return cached;
 
       const raw = await this.readContent(reference);
-      return await reconstructDefinition(this.host, raw, reference, { partial: true });
+      return await reconstructDefinition(this.host, raw, reference, { partial: true, stored: true });
     } catch (cause) {
       throw elementReadFailure(cause, reference);
     }

@@ -1,4 +1,7 @@
+import { definitionNameSpelling } from '../../../storage/ElementNameKeys.js';
+import { displayName, displayRefusal } from '../../../services/validation/definitionDisplay.js';
 import { visitSequentially } from '../../../utils/visitSequentially.js';
+import { ElementReadError, elementReadFailure, formatReadFailures } from '../../../elements/base/ElementReadError.js';
 import { requireCompleteCollection } from '../../../elements/base/CollectionReport.js';
 import * as yaml from 'js-yaml';
 
@@ -7,6 +10,7 @@ import type { ContextTracker } from '../../../security/encryption/ContextTracker
 import { SecureYamlParser } from '../../../security/secureYamlParser.js';
 import type { SessionActivationRegistry } from '../../../state/SessionActivationState.js';
 import {
+  PortfolioElementUnreadableError,
   canonicalizePortfolioElementName,
   CONSOLE_PORTFOLIO_ELEMENT_TYPES,
   type ConsolePortfolioElementDetailRecord,
@@ -16,6 +20,7 @@ import {
 import { type IUserIntegrationStore, type UserIntegrationProvider, type UserIntegrationRecord, isIntegrationConnected } from '../../stores/IUserIntegrationStore.js';
 import type { ISecretEncryptionService } from '../../security/SecretEncryption.js';
 import {
+  PORTFOLIO_SYNC_RESULT_SUMMARY_MAX_BYTES,
   PORTFOLIO_SYNC_SUMMARY_REPOSITORY_KEY,
   PORTFOLIO_SYNC_SUMMARY_REPOSITORY_REACHED_KEY,
   type PortfolioSyncJobRecord,
@@ -134,6 +139,10 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
         await this.pushToGitHub(job, client, counters);
       }
     } catch (error) {
+      if (error instanceof ElementReadError) return failedRead(job, counters, error);
+      if (error instanceof SyncDefinitionRefusal) {
+        return failed('portfolio_sync_definition_invalid', {...summary(job, counters), ...error.detail});
+      }
       if (error instanceof PortfolioSyncConflictError) {
         return failed('portfolio_sync_conflict', summary(job, counters));
       }
@@ -161,6 +170,15 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
     };
   }
 
+  private async readLocal(userId: string, type: ConsolePortfolioElementType, name: string) {
+    try {
+      return await this.options.portfolioStore.findByName(userId, type, name);
+    } catch (error) {
+      if (error instanceof PortfolioElementUnreadableError) throw elementReadFailure(error.cause, name);
+      throw error;
+    }
+  }
+
   private async pullFromGitHub(
     job: PortfolioSyncJobRecord,
     client: GitHubPortfolioContentsClient,
@@ -171,7 +189,7 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
       await visitSequentially(files.values(), async file => {
         const parsed = await client.readElementFile(file);
         if (!parsed) return;
-        const existing = await this.options.portfolioStore.findByName(job.userId, type, parsed.canonicalName);
+        const existing = await this.readLocal(job.userId, type, parsed.canonicalName);
         if (existing) {
           await this.applyRemoteUpdate(job, type, existing, parsed, counters);
           return;
@@ -185,7 +203,7 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
           content: parsed.content,
           tags: parsed.tags,
           now: this.now(),
-        });
+        }).catch(error => refuseSyncWrite(error, type, parsed.name, 'create'));
         counters.pulled += 1;
       });
     });
@@ -221,7 +239,7 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
       content: parsed.content,
       tags: parsed.tags,
       now: this.now(),
-    });
+    }).catch(error => refuseSyncWrite(error, type, parsed.name, 'update'));
     counters.updated += 1;
   }
 
@@ -232,7 +250,7 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
   ): Promise<void> {
     const summaries = requireCompleteCollection(await this.options.portfolioStore.listByUser(job.userId));
     await visitSequentially(summaries.values(), async local => {
-      const detail = await this.options.portfolioStore.findByName(job.userId, local.type, local.canonicalName);
+      const detail = await this.readLocal(job.userId, local.type, local.canonicalName);
       if (!detail) return;
       const path = elementPath(detail.type, detail.canonicalName);
       const remote = await client.getFile(path);
@@ -376,6 +394,18 @@ class GitHubPortfolioContentsClient {
   }
 }
 
+class SyncDefinitionRefusal extends Error {
+  constructor(readonly detail: Record<string, unknown>) {
+    super('Sync stopped before saving the definition');
+  }
+}
+
+function refuseSyncWrite(error: unknown, type: ConsolePortfolioElementType, name: string, operation: 'create' | 'update'): never {
+  const refusal = displayRefusal(error);
+  if (!refusal) throw error;
+  throw new SyncDefinitionRefusal({...refusal, blocking_element: {type, name: displayName(name), operation}});
+}
+
 class PortfolioSyncConflictError extends Error {}
 
 function mapEntitlementErrorToSyncCode(code: EntitlementErrorCode): string {
@@ -415,9 +445,18 @@ function isUsableIntegration(
 }
 
 function parseRemoteElement(fileName: string, content: string): ParsedRemoteElement {
-  const parsed = SecureYamlParser.parse(content, { validateFields: false });
+  const checkName = (name: string) => {
+    if (definitionNameSpelling(name) === undefined) {
+      throw new SyncDefinitionRefusal({field: 'name', message: 'Invalid mixed-script definition name'});
+    }
+  };
+  const parsed = SecureYamlParser.parse(content, {
+    validateFields: false,
+    checkDecodedName: checkName,
+  });
   const metadata = sanitizeMetadata(parsed.data);
   const name = stripElementExtension(fileName);
+  if (typeof metadata.name !== 'string' || !metadata.name.trim()) checkName(name);
   return {
     name,
     canonicalName: canonicalizePortfolioElementName(name),
@@ -494,6 +533,27 @@ function baseSummary(
     conflict_policy: job.conflictPolicy,
     ...extra,
   };
+}
+
+function failedRead(job: PortfolioSyncJobRecord, counters: SyncCounters, error: ElementReadError): PortfolioSyncWorkerOutcome {
+  const lines = formatReadFailures(error);
+  const failures: string[] = [];
+  const progress = summary(job, counters);
+  // Reserve space for the overflow count so a large inventory cannot invalidate the job.
+  const result = {...progress, failures, omitted_failures: lines.length};
+  const compact = JSON.stringify(result);
+  let bytes = Buffer.byteLength(compact);
+  // PostgreSQL checks jsonb::text characters. This flat object adds a space
+  // after every colon and comma, and the failures array uses ", " between lines.
+  let characters = Array.from(compact).length + 2 * Object.keys(result).length - 1;
+  for (const line of lines) {
+    const encoded = JSON.stringify(line);
+    bytes += Buffer.byteLength(encoded) + (failures.length ? 1 : 0);
+    characters += Array.from(encoded).length + (failures.length ? 2 : 0);
+    if (Math.max(bytes, characters) > PORTFOLIO_SYNC_RESULT_SUMMARY_MAX_BYTES) break;
+    failures.push(line);
+  }
+  return failed('portfolio_sync_worker_failed', {...progress, failures, omitted_failures: lines.length - failures.length});
 }
 
 function failed(

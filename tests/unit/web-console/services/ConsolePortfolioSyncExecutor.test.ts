@@ -1,15 +1,21 @@
+import { refusalDisplays } from '../../../helpers/definitionRefusals.js';
+import { refusedElementContent } from '../../../../src/services/validation/ElementRequestValidationError.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRealManagerSuite } from '../../../helpers/di-mocks.js';
 import { ManagerBackedPortfolioElementStore } from '../../../../src/web-console/stores/ManagerBackedPortfolioElementStore.js';
 import { CONSOLE_PORTFOLIO_ELEMENT_TYPES } from '../../../../src/web-console/stores/IPortfolioElementStore.js';
-import { ElementUnreadableError } from '../../../../src/elements/base/ElementReadError.js';
+import { requireCompleteCollection } from '../../../../src/elements/base/CollectionReport.js';
+import { SecureYamlParser } from '../../../../src/security/secureYamlParser.js';
+import { elementReadFailure, ElementUnreadableError } from '../../../../src/elements/base/ElementReadError.js';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 
 import {
   AeadSecretEncryptionService,
   ConsolePortfolioSyncExecutor,
+  ConsolePortfolioSyncWorker,
+  InMemoryPortfolioSyncJobStore,
   InMemoryPortfolioElementStore,
   InMemoryUserIntegrationStore,
   integrationSecretContext,
@@ -34,6 +40,62 @@ afterEach(async () => {
 });
 
 describe('ConsolePortfolioSyncExecutor', () => {
+  it.each(['pull', 'push'] as const)('persists mixed local read failures and aborts %s', async direction => {
+    const portfolioStore = new InMemoryPortfolioElementStore();
+    const jobs = new InMemoryPortfolioSyncJobStore();
+    const queued = await jobs.create({userId: USER_ID, integrationId: INTEGRATION_ID, direction, conflictPolicy: 'fail', createdAt: NOW});
+    let parseError: unknown;
+    try { SecureYamlParser.parse('---\nname: [PRIVATE_MARKER\n---\nBody'); } catch (error) { parseError = error; }
+    const error = elementReadFailure(parseError, 'bad.md');
+    if (!(error instanceof ElementUnreadableError)) throw parseError;
+    const report = {complete: false, items: [], failures: [
+      {reference: 'bad.md', error},
+      {reference: 'other.md', error: new ElementUnreadableError('PRIVATE_STORAGE')},
+      {reference: '../PRIVATE', error: new ElementUnreadableError('PRIVATE', {failures: [
+        {reference: '../PRIVATE', reason: 'PRIVATE', loadIssue: {description: 'PRIVATE'}},
+      ]})},
+    ]};
+    const listing = jest.spyOn(portfolioStore, 'listByUser').mockResolvedValue(report);
+    const lookup = jest.spyOn(portfolioStore, 'findByName').mockImplementation(async () => {
+      requireCompleteCollection(report);
+      return null;
+    });
+    const root = '/repos/alice/dollhouse-portfolio/contents/personas';
+    const fetchMock = createFetchMock([
+      route('GET', root, 200, [{type: 'file', name: 'remote.md', path: 'personas/remote.md'}]),
+      route('GET', root + '/remote.md', 200, {content: Buffer.from('---\nname: Reporter\n---\nBody').toString('base64'), sha: 'remote'}),
+    ]);
+    const executor = new ConsolePortfolioSyncExecutor({portfolioStore, secretEncryption, fetch: fetchMock, now: () => NOW,
+      integrationStore: new InMemoryUserIntegrationStore([integrationRecord()])});
+    const worker = new ConsolePortfolioSyncWorker({store: jobs, executor, workerId: 'worker', now: () => NOW});
+    expect(await worker.runOnce()).toMatchObject({claimed: 1, failed: 1, succeeded: 0});
+    const saved = await jobs.findById(USER_ID, queued.id);
+    expect(saved).toMatchObject({status: 'failed', operationalErrorCode: 'portfolio_sync_worker_failed',
+      resultSummary: {direction, pulled: 0, pushed: 0, updated: 0, skipped: 0, conflicts: 0, failures: [
+        'bad.md: content is not valid YAML', 'other.md: Local definition unavailable', 'unnamed element: Local definition unavailable',
+      ]}});
+    expect(JSON.stringify(saved)).not.toContain('PRIVATE');
+    expect(listing).toHaveBeenCalledTimes(direction === 'push' ? 1 : 0);
+    expect(lookup).toHaveBeenCalledTimes(direction === 'pull' ? 1 : 0);
+    expect(fetchMock).toHaveBeenCalledTimes(direction === 'pull' ? 2 : 0);
+  });
+
+  it('keeps a large failure summary within the job store limit and counts omitted failures', async () => {
+    const portfolioStore = new InMemoryPortfolioElementStore();
+    const failures = Array.from({length: 120}, (_, index) => ({
+      reference: '日本語' + index + '.md', error: new ElementUnreadableError('unavailable'),
+    }));
+    jest.spyOn(portfolioStore, 'listByUser').mockResolvedValue({complete: false, items: [], failures});
+    const executor = new ConsolePortfolioSyncExecutor({portfolioStore, secretEncryption, now: () => NOW,
+      integrationStore: new InMemoryUserIntegrationStore([integrationRecord()]), fetch: createFetchMock([])});
+    const outcome = await executor.execute(syncJob({direction: 'push', conflictPolicy: 'fail'}));
+    const result = outcome.resultSummary as {failures: string[]; omitted_failures: number};
+    expect(result.failures.length).toBeGreaterThan(0);
+    expect(result.omitted_failures).toBeGreaterThan(0);
+    expect(result.failures.length + result.omitted_failures).toBe(failures.length);
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(4096);
+  });
+
   it('refuses to push an incomplete local collection before any remote write', async () => {
     const portfolioStore = new InMemoryPortfolioElementStore();
     jest.spyOn(portfolioStore, 'listByUser').mockResolvedValue({ items: [], complete: false,
@@ -42,7 +104,7 @@ describe('ConsolePortfolioSyncExecutor', () => {
     const executor = new ConsolePortfolioSyncExecutor({ portfolioStore, secretEncryption,
       integrationStore: new InMemoryUserIntegrationStore([integrationRecord()]), fetch: fetchMock, now: () => NOW });
     await expect(executor.execute(syncJob({ direction: 'push', conflictPolicy: 'prefer_local' })))
-      .rejects.toThrow('Definition storage unavailable');
+      .resolves.toMatchObject({status: 'failed', resultSummary: {pushed: 0, failures: ['broken.md: Local definition unavailable']}});
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -181,6 +243,63 @@ describe('ConsolePortfolioSyncExecutor', () => {
     });
     const body = JSON.parse(bodyString(put?.[1]?.body)) as { content: string };
     expect(Buffer.from(body.content, 'base64').toString('utf8')).toContain('You are helpful.');
+  });
+
+  const namedRefusals = ['bad\u202ename', '../private', 'safe-name'].flatMap(name =>
+    (['definition_invalid', 'security_content_rejected'] as const).map(reason => ({
+      name, reason, path: 'instructions', field: 'metadata.instructions', validationCode: 'EMPTY_PERSONA_INSTRUCTIONS',
+      message: 'Persona instructions cannot be empty',
+      expected: reason === 'definition_invalid' ? 'Persona instructions cannot be empty' : 'The definition did not pass validation.',
+    })));
+  const codedRefusals = refusalDisplays.map(({message, ...rule}) => ({
+    ...rule, name: 'safe-name', reason: 'definition_invalid' as const, message: 'private diagnostic', expected: message,
+  }));
+  it.each([...namedRefusals, ...codedRefusals])('keeps only a safe name and matching remedy for $reason ($validationCode, %#)', async row => {
+    const {name, reason, path: issuePath, field, validationCode, message, expected} = row;
+    const portfolioStore = new InMemoryPortfolioElementStore();
+    const create = jest.spyOn(portfolioStore, 'create').mockRejectedValueOnce(refusedElementContent({
+      reason, path: issuePath, message, validationCode,
+    }));
+    const root = '/repos/alice/dollhouse-portfolio/contents/personas';
+    const fetchMock = createFetchMock([
+      route('GET', root, 200, [{type: 'file', name: name + '.md', path: 'personas/remote.md'}]),
+      route('GET', root + '/remote.md', 200, {content: Buffer.from('---\nname: Reporter\n---\nRemote body.').toString('base64'), sha: 'remote'}),
+    ]);
+    const executor = new ConsolePortfolioSyncExecutor({
+      integrationStore: new InMemoryUserIntegrationStore([integrationRecord()]),
+      portfolioStore, secretEncryption, fetch: fetchMock, now: () => NOW,
+    });
+    const result = await executor.execute(syncJob({direction: 'bidirectional', conflictPolicy: 'prefer_remote'}));
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({name, writeIntent: 'replication'}));
+    expect(result).toMatchObject({
+      status: 'failed', operationalErrorCode: 'portfolio_sync_definition_invalid',
+      resultSummary: {pulled: 0, pushed: 0, updated: 0, conflicts: 0, skipped: 0,
+        blocking_element: {type: 'personas', name: name === 'safe-name' ? name : 'unnamed element', operation: 'create'},
+        field, message: expected, remedy: expect.stringContaining('remote definition')},
+    });
+    expect(JSON.stringify(result)).not.toMatch(/\u202e|private/u);
+  });
+
+  it.each([[false, false], [true, false], [false, true]])('refuses the decoded spelling before a pull can write, existing %s filename %s', async (existing, filename) => {
+    const portfolioStore = new InMemoryPortfolioElementStore();
+    if (existing) await portfolioStore.create({userId: USER_ID, type: 'personas', name: 'admin', displayName: 'Admin',
+      content: 'Original body.', metadata: {}, tags: [], now: NOW});
+    const create = jest.spyOn(portfolioStore, 'create');
+    const update = jest.spyOn(portfolioStore, 'update');
+    const root = '/repos/alice/dollhouse-portfolio/contents/personas';
+    const source = filename ? 'Remote body.' : '---\nname: "\\u0410dmin"\n---\nReplacement body.';
+    const fetchMock = createFetchMock([
+      route('GET', root, 200, [{type: 'file', name: filename ? 'Аdmin.md' : 'admin.md', path: 'personas/admin.md'}]),
+      route('GET', root + '/admin.md', 200, {content: Buffer.from(source).toString('base64'), sha: 'remote'}),
+    ]);
+    const executor = new ConsolePortfolioSyncExecutor({
+      integrationStore: new InMemoryUserIntegrationStore([integrationRecord()]),
+      portfolioStore, secretEncryption, fetch: fetchMock, now: () => NOW,
+    });
+    const result = await executor.execute(syncJob({direction: 'pull', conflictPolicy: 'prefer_remote'}));
+    expect(result).toMatchObject({status: 'failed', resultSummary: {field: 'name'}});
+    expect(create).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
   });
 
   it('pulls remote portfolio files into the owner portfolio store', async () => {

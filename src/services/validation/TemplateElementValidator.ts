@@ -7,6 +7,7 @@
  * - Template syntax validation
  */
 
+import { scanPlaceholders, splitTemplateSections } from '../../elements/templates/templateLints.js';
 import { ElementType } from '../../portfolio/types.js';
 import { GenericElementValidator } from './GenericElementValidator.js';
 import { ValidationResult, ValidatorHelpers } from './ElementValidator.js';
@@ -16,9 +17,6 @@ import { MetadataService } from '../MetadataService.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 
 const VALID_OUTPUT_FORMATS = ['text', 'markdown', 'json', 'yaml', 'html', 'xml'];
-// Issue #705: Module-level constants so regex objects are compiled once, not per validation call
-const SECTION_DETECTION_REGEX = /<(?:template|style|script)>[\s\S]*?<\/(?:template|style|script)>/i;
-const TEMPLATE_SECTION_EXTRACT_REGEX = /<template>([\s\S]*?)<\/template>/i;
 
 export class TemplateElementValidator extends GenericElementValidator {
   protected override readonly typeControlFields = ['output_format', 'variables.[].name', 'variables.[].type'];
@@ -60,7 +58,7 @@ export class TemplateElementValidator extends GenericElementValidator {
     return baseResult;
   }
 
-  protected override validateTypeFields(record: Record<string, unknown>, errors: string[], warnings: string[]): void {
+  protected override validateTypeFields(record: Record<string, unknown>, errors: string[], warnings: string[], issues: {path: string; message: string}[] = []): void {
     // Validate output format if present
     if (record.output_format !== undefined) {
       const formatResult = this.validateOutputFormat(record.output_format);
@@ -71,6 +69,7 @@ export class TemplateElementValidator extends GenericElementValidator {
     if (record.content && typeof record.content === 'string') {
       const syntaxResult = this.validateTemplateSyntax(record.content);
       this.appendValidationResult(syntaxResult, errors, warnings);
+      for (const message of syntaxResult.errors) issues.push({path: 'content', message});
     }
 
     // Validate variables if present
@@ -118,54 +117,17 @@ export class TemplateElementValidator extends GenericElementValidator {
 
     // Issue #705: In section mode, only validate {{ }} balance within the <template> section.
     // <style> and <script> sections are raw passthrough — }} is intentional there.
-    // Uses module-level constants so regex objects are compiled once, not per validation call.
-    const hasSections = SECTION_DETECTION_REGEX.test(content);
-    const templateMatch = hasSections ? TEMPLATE_SECTION_EXTRACT_REGEX.exec(content) : null;
-    const sectionContent = templateMatch ? templateMatch[1] : '';
-    const checkContent = hasSections ? sectionContent : content;
+    const {isSectionMode, templateSection} = splitTemplateSections(content);
+    const checkContent = isSectionMode ? templateSection : content;
 
-    // Find all variable placeholders
-    const uniquePlaceholders = this.findVariablePlaceholders(checkContent);
-
-    if (uniquePlaceholders.size > 0) {
-      // Check for unbalanced braces
-      const openCount = (checkContent.match(/\{\{/g) || []).length;
-      const closeCount = (checkContent.match(/\}\}/g) || []).length;
-
-      if (openCount !== closeCount) {
-        return ValidatorHelpers.fail(['Template has unbalanced variable placeholders (mismatched {{ and }})']);
-      }
-
-      // Warn about many variables
-      if (uniquePlaceholders.size > 10) {
-        warnings.push(`Template has ${uniquePlaceholders.size} unique variables - consider simplifying`);
-      }
+    const {placeholders, unmatched} = scanPlaceholders(checkContent);
+    if (unmatched) {
+      return ValidatorHelpers.fail(['Template has unbalanced variable placeholders (mismatched {{ and }})']);
     }
-
-    return {
-      isValid: true,
-      errors: [],
-      warnings
-    };
-  }
-
-  /** Scan once: a failed closing brace cannot belong to a later placeholder. */
-  private findVariablePlaceholders(content: string): Set<string> {
-    const placeholders = new Set<string>();
-    let cursor = 0;
-    while (cursor < content.length) {
-      const start = content.indexOf('{{', cursor);
-      if (start < 0) break;
-      const close = content.indexOf('}', start + 2);
-      if (close < 0) break;
-      if (close > start + 2 && content[close + 1] === '}') {
-        placeholders.add(content.slice(start, close + 2));
-        cursor = close + 2;
-      } else {
-        cursor = close + 1;
-      }
+    if (placeholders.size > 10) {
+      warnings.push(`Template has ${placeholders.size} unique variables - consider simplifying`);
     }
-    return placeholders;
+    return {isValid: true, errors: [], warnings};
   }
 
   /**

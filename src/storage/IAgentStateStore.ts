@@ -7,6 +7,10 @@ import type { AgentState } from '../elements/agents/types.js';
 export interface AgentStateKey {
   readonly name: string;
   readonly agentElementId: string;
+  /** Attached file definitions keep the historical mapping of their actual basename. */
+  readonly definitionStem?: string;
+  /** Distinguish attached definitions sharing a historical state stem. */
+  readonly separate?: boolean;
 }
 
 export interface AgentStateLoadOptions {

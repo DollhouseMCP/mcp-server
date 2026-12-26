@@ -8,9 +8,57 @@ export { ELEMENT_FILE_EXTENSIONS, acceptedExtensions } from './elementFileExtens
 import { basename, extname } from 'node:path';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { sanitizeInput } from '../security/InputValidator.js';
-import { normalizeElementFilename } from '../utils/filesystem.js';
+import { createHash } from 'node:crypto';
 import { PathValidator } from '../security/pathValidator.js';
 import { DEFAULT_MEMORY_NAME } from '../elements/memories/constants.js';
+
+export function definitionNameSpelling(name: string): string | undefined {
+  if (/\p{Bidi_Control}/u.test(name)) return undefined;
+  return UnicodeValidator.definitionSpelling(name, canonicalElementName(name));
+}
+
+// The skill exporter repeats the stored name in a Markdown heading. Validate
+// the rest of the body independently of that already checked identifier.
+export function definitionValidationFields(fields: Record<string, unknown>, name: string): Record<string, unknown> {
+  const content = fields.content;
+  if (typeof content !== 'string' || name === fields.name) return {...fields, name};
+  const heading = '# ' + fields.name;
+  const body = content.trimStart();
+  if (body !== heading && !body.startsWith(heading + '\n') && !body.startsWith(heading + '\r\n')) return {...fields, name};
+  return {...fields, name, content: '# Name' + body.slice(heading.length)};
+}
+
+export function prepareCreationName(raw: string, limit: number, pattern: RegExp) {
+  const unicode = UnicodeValidator.normalize(sanitizeInput(raw, raw.length));
+  // A direction control must never disappear before the identity check.
+  const eligible = /\p{Bidi_Control}/u.test(raw) ? raw : eligibleNameText(raw, unicode.normalizedContent.trim(), limit, pattern);
+  return {unicode, eligible, display: normalizeDisplayName(raw, limit)};
+}
+
+/**
+ * The bounded legacy spelling must pass unless the cut split a pair, the normalized
+ * window before trimming must contain nothing the second sanitizer strips or the
+ * name pattern rejects, and the final stored spelling must pass.
+ */
+export function eligibleNameText(raw: string, normalized: string, limit: number, pattern: RegExp): string {
+  const bounded = sanitizeInput(raw, limit);
+  if (bounded === raw && normalized === raw) return raw;
+  const legacy = UnicodeValidator.normalize(bounded).normalizedContent.trim();
+  if (!pattern.test(legacy)) {
+    // Sanitization cuts before trimming. Extend that same cut by one unit to verify the pair.
+    const extended = sanitizeInput(raw, limit + 1);
+    const split = extended.startsWith(bounded) && (extended.codePointAt(bounded.length - 1) ?? 0) > 0xffff;
+    if (!split || !pattern.test(legacy.slice(0, -1))) return legacy;
+  }
+  if (!pattern.test(normalized)) {
+    // Keep leading spaces through the first sanitizer so they count toward the storage limit.
+    // Remove the guard before normalization, which can shrink the prefix or create punctuation.
+    const untrimmed = sanitizeInput('x' + raw, raw.length + 1).slice(1);
+    const window = UnicodeValidator.normalize(untrimmed).normalizedContent.slice(0, limit).trim();
+    if (!pattern.test(window)) return window;
+  }
+  return normalizeDisplayName(raw, limit);
+}
 
 /** The longest element name any element keeps; longer names are truncated by canonicalisation. */
 export const MAX_ELEMENT_NAME_LENGTH = 100;
@@ -19,8 +67,8 @@ export const MAX_ELEMENT_NAME_LENGTH = 100;
 export interface NamedCandidate { reference: string; name: string }
 
 /** One canonicalisation pass; a pass can expose text the next pass changes (a stripped quote before a combining mark). */
-function canonicalPass(raw: string): string {
-  return sanitizeInput(UnicodeValidator.normalize(raw).normalizedContent, MAX_ELEMENT_NAME_LENGTH);
+function canonicalPass(raw: string, limit: number): string {
+  return sanitizeInput(UnicodeValidator.normalize(raw).normalizedContent, limit);
 }
 
 /** Passes needed to reach the fixed point for any input; each pass only removes or composes characters. */
@@ -34,9 +82,13 @@ const MAX_CANONICAL_PASSES = 4;
  * that collide after canonicalising are ambiguity the certification refuses.
  */
 export function canonicalElementName(raw: string): string {
-  let current = canonicalPass(raw);
+  return normalizeDisplayName(raw);
+}
+
+export function normalizeDisplayName(raw: string, limit = MAX_ELEMENT_NAME_LENGTH): string {
+  let current = canonicalPass(raw, limit);
   for (let pass = 1; pass < MAX_CANONICAL_PASSES; pass++) {
-    const next = canonicalPass(current);
+    const next = canonicalPass(current, limit);
     if (next === current) return current;
     current = next;
   }
@@ -64,6 +116,24 @@ export function storedElementName(raw: unknown, elementType?: string, missingNam
   return (typeof source === 'string' ? canonicalElementName(source) : '') || defaultElementName(elementType);
 }
 
+/** Historical ASCII mapping of attached filenames, before name folding or hashing. */
+export function legacyFilenameStem(name: string): string {
+  return name.replaceAll(/([a-z])([A-Z])/gu, '$1-$2').toLowerCase()
+    .split(/[^a-z0-9]+/u).filter(Boolean).join('-');
+}
+
+function canonicalStem(canonical: string): string {
+  if (!canonical) return '';
+  const key = canonical.toLowerCase();
+  const slug = legacyFilenameStem(canonical);
+  if (slug && !/(?![a-z0-9])[\p{L}\p{N}\p{M}]/u.test(key)) return slug;
+  // First 16 hex digits of SHA-256 over the folded, lower-cased name.
+  // 64 bits make accidental collisions within one portfolio unlikely while keeping paths short.
+  const suffix = createHash('sha256').update(key).digest('hex').slice(0, 16);
+  const prefix = legacyFilenameStem(key);
+  return prefix ? prefix + '-' + suffix : suffix;
+}
+
 interface NameKeys { folded: string; slug: string }
 
 /** Distinct names whose keys are kept; the keys are pure, so a bounded memo only saves recomputation. */
@@ -75,7 +145,7 @@ function nameKeys(name: string): NameKeys {
   const known = memoisedKeys.get(name);
   if (known) return known;
   const canonical = canonicalElementName(name);
-  const keys = { folded: canonical.toLowerCase(), slug: canonical === '' ? '' : normalizeElementFilename(canonical) };
+  const keys = { folded: canonical.toLowerCase(), slug: canonicalStem(canonical) };
   if (memoisedKeys.size >= MAX_MEMOISED_NAMES) {
     const oldest = memoisedKeys.keys().next();
     if (!oldest.done) memoisedKeys.delete(oldest.value);
@@ -101,12 +171,12 @@ export function slugNameKey(name: string): string {
  */
 function askedFilenameKey(identifier: string): string {
   const normalized = UnicodeValidator.normalize(identifier).normalizedContent;
-  return normalized.trim() === '' ? '' : normalizeElementFilename(normalized);
+  return canonicalStem(normalized.trim());
 }
 
 /** Filename-derived key of a storage reference, extension removed. */
 export function filenameKey(reference: string): string {
-  return normalizeElementFilename(basename(reference, extname(reference)));
+  return canonicalStem(basename(reference, extname(reference)));
 }
 
 /**

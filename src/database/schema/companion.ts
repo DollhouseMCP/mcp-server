@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { boolean, check, index, jsonb, pgTable, text, timestamp, unique, uuid } from 'drizzle-orm/pg-core';
+import { boolean, check, index, jsonb, pgTable, primaryKey, text, timestamp, unique, uuid } from 'drizzle-orm/pg-core';
 import { users } from './users.js';
 
 export const companionPushDevices = pgTable('companion_push_devices', {
@@ -37,6 +37,34 @@ export const companionIngestTokens = pgTable('companion_ingest_tokens', {
   index('companion_ingest_tokens_user_idx').on(t.userId),
   check('companion_ingest_tokens_token_hash_check', sql`${t.tokenHash} ~ '^[a-f0-9]{64}$'`),
   check('companion_ingest_tokens_check', sql`${t.expiresAt} > ${t.createdAt}`),
+]);
+
+export const companionAlertReplies = pgTable('companion_alert_replies', {
+  replyId: uuid('reply_id').notNull(),
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  alertId: uuid('alert_id').notNull(),
+  source: text('source', { enum: ['zulip', 'agent', 'webhook', 'generic'] }).notNull(),
+  keyId: text('key_id').notNull(),
+  alg: text('alg').notNull(),
+  epk: text('epk'),
+  nonce: text('nonce'),
+  ct: text('ct'),
+  status: text('status', { enum: ['queued', 'acked'] }).notNull().default('queued'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  ackedAt: timestamp('acked_at', { withTimezone: true }),
+}, t => [
+  primaryKey({ columns: [t.userId, t.replyId] }),
+  index('companion_alert_replies_poll_idx').on(t.userId, t.status, t.createdAt),
+  index('companion_alert_replies_alert_idx').on(t.userId, t.alertId, t.createdAt.desc()),
+  index('companion_alert_replies_expiry_idx').on(t.expiresAt),
+  check('companion_alert_replies_source_check', sql`${t.source} IN ('zulip', 'agent', 'webhook', 'generic')`),
+  check('companion_alert_replies_status_check', sql`${t.status} IN ('queued', 'acked')`),
+  check('companion_alert_replies_expiry_check', sql`${t.expiresAt} > ${t.createdAt}`),
+  check('companion_alert_replies_envelope_check', sql`
+    (${t.status} = 'queued' AND ${t.epk} IS NOT NULL AND ${t.nonce} IS NOT NULL AND ${t.ct} IS NOT NULL AND ${t.ackedAt} IS NULL)
+    OR (${t.status} = 'acked' AND ${t.epk} IS NULL AND ${t.nonce} IS NULL AND ${t.ct} IS NULL AND ${t.ackedAt} IS NOT NULL)
+  `),
 ]);
 
 export const companionAuthChallenges = pgTable('companion_auth_challenges', {

@@ -342,7 +342,7 @@ describe('Portfolio export (GET /api/v1/me/portfolio/export)', () => {
       expect(serialized).not.toContain('/srv/dollhouse');
       expect(serialized).not.toContain('SELECT');
       expect(serialized).not.toContain('ENOENT');
-      // Raw detail is retained server-side only.
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(RAW_SECRET);
       expect(warn).toHaveBeenCalledWith(
         '[PortfolioExport] element could not be exported',
         expect.objectContaining({ reason }),

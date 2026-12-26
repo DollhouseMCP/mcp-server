@@ -1,3 +1,4 @@
+import { graphErrors } from '../base/definitionFields.js';
 import { effectiveEnsembleMemberName, sequentialActivationOrder } from './ensembleConfiguration.js';
 /**
  * Ensemble Element - Orchestrates multiple elements working together
@@ -25,7 +26,6 @@ import { visitSequentially } from '../../utils/visitSequentially.js';
 import {
   IElement,
   ElementValidationResult,
-  ValidationError,
   ValidationWarning,
   ElementStatus
 } from '../../types/elements/index.js';
@@ -179,7 +179,9 @@ export class Ensemble extends BaseElement implements IElement {
     const sanitizedMetadata: Partial<EnsembleMetadata> = {
       ...metadata,
       name: Ensemble.sanitizeMetadataText(metadata.name, 100),
-      description: Ensemble.sanitizeMetadataText(metadata.description, SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH)
+      description: metadata.description
+        ? sanitizeInput(UnicodeValidator.normalizeProse(metadata.description), SECURITY_LIMITS.MAX_DESCRIPTION_LENGTH)
+        : metadata.description
     };
 
     // Validate activation strategy
@@ -882,6 +884,11 @@ export class Ensemble extends BaseElement implements IElement {
     return Promise.resolve();
   }
 
+  /** Check live members before serialization can replace them with metadata. */
+  public override definitionErrors() {
+    return [...super.definitionErrors(), ...graphErrors(this.elements)];
+  }
+
   /**
    * Validate the ensemble configuration
    * Overrides BaseElement.validate() to add ensemble-specific checks
@@ -894,15 +901,7 @@ export class Ensemble extends BaseElement implements IElement {
     result.errors ??= [];
     result.warnings ??= [];
 
-    // Check for circular dependencies
-    const circular = this.detectAllCircularDependencies();
-    for (const cycle of circular) {
-      result.errors.push({
-        field: 'dependencies',
-        message: cycle.message,
-        severity: 'high'
-      } as ValidationError);
-    }
+    result.errors.push(...graphErrors(this.elements));
 
     // Validate element count
     if (this.elements.length === 0) {
@@ -912,19 +911,6 @@ export class Ensemble extends BaseElement implements IElement {
         suggestion: 'Add elements using addElement()',
         severity: 'low'
       } as ValidationWarning);
-    }
-
-    // Check for orphaned dependencies
-    for (const element of this.elements) {
-      for (const dep of element.dependencies ?? []) {
-        if (!this.hasElement(dep)) {
-          result.errors.push({
-            field: `${element.element_name}.dependencies`,
-            message: `Dependency '${dep}' not found in ensemble`,
-            severity: 'medium'
-          } as ValidationError);
-        }
-      }
     }
 
     // Update valid flag based on errors
@@ -1398,52 +1384,6 @@ export class Ensemble extends BaseElement implements IElement {
       path: [elementName],
       message: 'Circular dependency detected'
     };
-  }
-
-  /**
-   * Detect all circular dependencies in the ensemble
-   */
-  private detectAllCircularDependencies(): CircularDependency[] {
-    const cycles: CircularDependency[] = [];
-    const visited = new Set<string>();
-    const recursionStack = new Set<string>();
-    const pathStack: string[] = [];
-
-    const findCycles = (node: string): void => {
-      visited.add(node);
-      recursionStack.add(node);
-      pathStack.push(node);
-
-      const element = this.findElementByName(node);
-      if (element?.dependencies) {
-        for (const dep of element.dependencies) {
-          if (!this.hasElement(dep)) continue;
-
-          if (!visited.has(dep)) {
-            findCycles(dep);
-          } else if (recursionStack.has(dep)) {
-            // Found a cycle
-            const cycleStart = pathStack.indexOf(dep);
-            const cyclePath = [...pathStack.slice(cycleStart), dep];
-            cycles.push({
-              path: cyclePath,
-              message: `circular dependency: ${cyclePath.join(' -> ')}`
-            });
-          }
-        }
-      }
-
-      pathStack.pop();
-      recursionStack.delete(node);
-    };
-
-    for (const element of this.elements) {
-      if (!visited.has(element.element_name)) {
-        findCycles(element.element_name);
-      }
-    }
-
-    return cycles;
   }
 
   /**

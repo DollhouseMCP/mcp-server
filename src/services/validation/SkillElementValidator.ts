@@ -13,13 +13,26 @@ import { isElementVersion } from '../../utils/elementVersion.js';
 
 import { ElementType } from '../../portfolio/types.js';
 import { GenericElementValidator } from './GenericElementValidator.js';
-import { ValidationResult, ValidatorHelpers, MetadataValidationOptions } from './ElementValidator.js';
+import { type ElementValidationOptions, ValidationResult, ValidatorHelpers, MetadataValidationOptions } from './ElementValidator.js';
 import { ValidationService } from './ValidationService.js';
 import { TriggerValidationService } from './TriggerValidationService.js';
 import { MetadataService } from '../MetadataService.js';
 
 const VALID_COMPLEXITY_LEVELS = ['beginner', 'intermediate', 'advanced', 'expert'] as const;
 const VALID_PARAMETER_TYPES = ['string', 'number', 'boolean', 'enum', 'array'] as const;
+
+export function skillProcedureIssues(input: unknown) {
+  const record = input as {instructions?: unknown; metadata?: {instructions?: unknown}} | undefined;
+  return Object.entries({instructions: record?.instructions, 'metadata.instructions': record?.metadata?.instructions})
+    .filter(([, value]) => typeof value === 'string' && !value.trim())
+    .map(([path]) => ({path, message: 'Skill instructions cannot be empty'}));
+}
+
+function includeProcedureIssues(issues: ReturnType<typeof skillProcedureIssues>, result: ValidationResult): ValidationResult {
+  if (!issues.length) return result;
+  return {...result, isValid: false, errors: [...issues.map(issue => issue.message), ...result.errors],
+    issues: [...issues, ...result.issues ?? []]};
+}
 
 /**
  * Specialized validator for Skill elements.
@@ -34,6 +47,14 @@ export class SkillElementValidator extends GenericElementValidator {
     metadataService: MetadataService
   ) {
     super(ElementType.SKILL, validationService, triggerValidationService, metadataService);
+  }
+
+  override async validateCreate(data: unknown, options?: ElementValidationOptions): Promise<ValidationResult> {
+    return includeProcedureIssues(skillProcedureIssues(data), await super.validateCreate(data, options));
+  }
+
+  override async validateEdit(element: unknown, changes: unknown, options?: ElementValidationOptions): Promise<ValidationResult> {
+    return includeProcedureIssues(skillProcedureIssues(changes), await super.validateEdit(element, changes, options));
   }
 
   protected override validateTypeFields(record: Record<string, unknown>, errors: string[], warnings: string[]): void {

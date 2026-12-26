@@ -1,4 +1,4 @@
-import type { CompiledTemplate, TemplateMetadata, TemplateVariable } from './Template.js';
+import type { CompiledTemplate, TemplateMetadata, TemplateSections, TemplateVariable } from './Template.js';
 
 const MULTILINE = /\b(?:lists?|rows?|commands?|multi[- ]?line|multiple items|several items|newlines?)\b/i;
 
@@ -30,6 +30,48 @@ function fragileCells(body: string, variables: TemplateVariable[], references: R
   return cells;
 }
 
+export function splitTemplateSections(content: string): TemplateSections {
+  // Matches bare section tags: <template>, <style>, <script> (no attributes).
+  // Tags with attributes (e.g. <template id="x">) are treated as plain HTML,
+  // not section markers — this is intentional for forward compatibility.
+  const pattern = /<(template|style|script)>([\s\S]*?)<\/\1>/gi;
+  const sections: Record<string, string> = {};
+  let found = false;
+  let match;
+
+  while ((match = pattern.exec(content)) !== null) {
+    found = true;
+    sections[match[1].toLowerCase()] = match[2];
+  }
+
+  return {
+    isSectionMode: found,
+    templateSection: sections['template'] ?? '',
+    styleSection: sections['style'] ?? '',
+    scriptSection: sections['script'] ?? '',
+  };
+}
+
+// A }} with no pending {{ is literal text. Only nested or unfinished {{ delimiters are unmatched.
+export function scanPlaceholders(content: string) {
+  const placeholders = new Set<string>();
+  let opens = 0;
+  let start = -1;
+  let nested = false;
+  for (const match of content.matchAll(/\{\{|\}\}/gu)) {
+    const brace = match[0];
+    if (brace === '{{') {
+      opens++;
+      nested ||= start >= 0;
+      start = match.index;
+    } else if (start >= 0) {
+      if (match.index > start + 2) placeholders.add(content.slice(start, match.index + 2));
+      start = -1;
+    }
+  }
+  return {placeholders, opens, unmatched: nested || start >= 0};
+}
+
 export function inspectTemplate({ content, tokens }: CompiledTemplate, metadata: TemplateMetadata) {
   const variables = metadata.variables ?? [];
   const declared = new Set(variables.map(v => v.name));
@@ -37,11 +79,10 @@ export function inspectTemplate({ content, tokens }: CompiledTemplate, metadata:
   // Only compiled tokens are substituted. Blocks and helpers introduce no local scope.
   const references = new Map(tokens.map(({ token, variable }) => [token, variableName(variable, declared)]));
   const used = new Set(references.values());
-  const open = content.match(/\{\{/g)?.length ?? 0;
-  const close = content.match(/\}\}/g)?.length ?? 0;
+  const {opens, unmatched} = scanPlaceholders(content);
   return {
-    unmatched: open !== close,
-    unsupported: open === close && open > tokens.length,
+    unmatched,
+    unsupported: !unmatched && opens > tokens.length,
     undeclared: [...used].filter(name => !declared.has(name)),
     unused: variables.filter(v => v.required && !used.has(v.name)).map(v => v.name),
     fragile: metadata.output_format === 'markdown' ? fragileCells(content, variables, references) : [],

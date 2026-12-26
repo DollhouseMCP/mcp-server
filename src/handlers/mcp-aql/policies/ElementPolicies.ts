@@ -514,6 +514,12 @@ function validateStringArray(
     throw policyFieldError(fieldName, new TypeError(`Invalid gatekeeper policy: ${fieldName} must contain only strings`));
   }
 
+  const index = value.findIndex(item => /\p{Bidi_Control}/u.test(item));
+  if (index !== -1) {
+    const path = `${fieldName}[${index}]`;
+    throw policyFieldError(path, new Error(`Invalid gatekeeper policy: ${path} must not contain bidirectional controls`));
+  }
+
   return value;
 }
 
