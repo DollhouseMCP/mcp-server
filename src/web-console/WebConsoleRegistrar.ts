@@ -9,6 +9,7 @@ import { AuthChallenges } from './modules/companion/AuthChallenges.js';
 import { qrLoginRouter } from './modules/companion/AuthChallengeRouter.js';
 import { CompanionDeviceStore } from './modules/companion/CompanionDeviceStore.js';
 import { CompanionIngestTokenStore } from './modules/companion/CompanionIngestTokenStore.js';
+import { PostgresCompanionReplyStore, pruneExpired as pruneExpiredReplies } from './modules/companion/CompanionReplyStore.js';
 import { RecentAlerts } from './modules/companion/RecentAlerts.js';
 import { ApnsPushDispatcher } from './modules/companion/ApnsPushDispatcher.js';
 import { createApprovalNotifier } from './modules/companion/ApprovalNotifier.js';
@@ -544,7 +545,7 @@ export class WebConsoleRegistrar {
     const challenges = base && new URL(base).protocol === 'https:'
       ? new AuthChallenges(new CompanionAuthChallengeStore(appDb, system), base, windows, push) : undefined;
     const ingest = {
-      tokens: new CompanionIngestTokenStore(appDb, system), push,
+      tokens: new CompanionIngestTokenStore(appDb, system), push, replies: new PostgresCompanionReplyStore(appDb),
       alerts: new RecentAlerts(env.DOLLHOUSE_COMPANION_ALERT_STORE_BODY),
     };
     return { challenges, ingest };
@@ -1357,6 +1358,7 @@ export class WebConsoleRegistrar {
         sessionActivationStore: retentionStore('sessionActivationEvents'),
         dangerZoneBlockStore: retentionStore('dangerZoneBlocks'),
         companionChallengeStore: database ? new CompanionChallengeRetentionStore(database) : undefined,
+        companionReplyStore: database ? { sweepExpired: before => pruneExpiredReplies(database, before) } : undefined,
       },
       intervalMs: this.options.cleanupIntervalMs,
       now: this.options.now,

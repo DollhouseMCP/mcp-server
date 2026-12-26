@@ -5,13 +5,14 @@ import express from 'express';
 import request from 'supertest';
 import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
 import { withUserContext } from '../../../src/database/rls.js';
-import { companionIngestTokens as tokens } from '../../../src/database/schema/companion.js';
+import { companionAlertReplies as replies, companionIngestTokens as tokens } from '../../../src/database/schema/companion.js';
 import { users } from '../../../src/database/schema/users.js';
 import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
 import type { ApnsPushDispatcher } from '../../../src/web-console/modules/companion/ApnsPushDispatcher.js';
 import { CompanionDeviceStore } from '../../../src/web-console/modules/companion/CompanionDeviceStore.js';
 import { envelope, pushKey } from '../../helpers/web-console/companionPush.js';
 import { CompanionIngestTokenStore } from '../../../src/web-console/modules/companion/CompanionIngestTokenStore.js';
+import { PostgresCompanionReplyStore } from '../../../src/web-console/modules/companion/CompanionReplyStore.js';
 import { createCompanionRouter } from '../../../src/web-console/modules/companion/CompanionRouter.js';
 import { RecentAlerts } from '../../../src/web-console/modules/companion/RecentAlerts.js';
 import { closeTestDb, ensureTestUserB, getTestAdminDb, getTestDb } from './test-db-helpers.js';
@@ -36,7 +37,10 @@ describePg('Companion producer credentials under PostgreSQL RLS', () => {
     other = await ensureTestUserB();
     app.use('/api/v1/companion', createCompanionRouter({
       devices: new CompanionDeviceStore(getTestDb()),
-      ingest: { alerts, tokens: new CompanionIngestTokenStore(getTestDb(), getTestAdminDb()), push: { dispatch, dispatchEncrypted } },
+      ingest: {
+        alerts, tokens: new CompanionIngestTokenStore(getTestDb(), getTestAdminDb()), push: { dispatch, dispatchEncrypted },
+        replies: new PostgresCompanionReplyStore(getTestDb()),
+      },
       windows: new InMemoryRateLimitStore(),
       auth: {
         name: 'fixture', isCredentialActive: async () => true,
@@ -59,6 +63,51 @@ describePg('Companion producer credentials under PostgreSQL RLS', () => {
     await getTestAdminDb().delete(users).where(eq(users.id, owner));
   });
   afterAll(closeTestDb);
+
+  it('delivers a mobile reply only to an authorized producer and keeps the receipt after revocation', async () => {
+    const client = request(app);
+    const alertId = randomUUID();
+    const alert = '/api/v1/companion/alerts/' + alertId;
+    const poll = '/api/v1/companion/events/replies';
+    const { device_id: reply_id, ...encrypted } = envelope(randomUUID(), pushKey());
+    const input = { ...encrypted, reply_id, source: 'agent' };
+    const { token, token_id } = (await mint()).body;
+    const scoped = await client.post(path).set(mobile).send({ label: 'Chat', source_scope: 'zulip' }).expect(201);
+    const ack = (bearer: string) => client.post(poll + '/' + reply_id + '/ack').auth(bearer, { type: 'bearer' });
+    const pending = (bearer: string) => client.get(poll).auth(bearer, { type: 'bearer' }).expect('Cache-Control', 'no-store');
+    const submitted = await client.post(alert + '/reply').set(mobile).send(input).expect(202);
+    const metadata = { reply_id, alert_id: alertId, created_at: submitted.body.created_at };
+    expect(submitted.body).toEqual({ ...metadata, accepted: true, deduplicated: false, status: 'queued', acked_at: null });
+    await client.get(alert + '/replies').set(foreign).expect(200, { replies: [] });
+    await pending(scoped.body.token).expect(200, { replies: [] });
+    await ack(scoped.body.token).expect(404, { code: 'reply_not_found' });
+    await pending(token).expect(200, { replies: [{ ...input, ...metadata }] });
+    const result = await ack(token).expect(200);
+    expect(result.body).toEqual({ acked: true, already_acked: false, reply_id, acked_at: expect.any(String) });
+    await ack(token).send({}).expect(200, { ...result.body, already_acked: true });
+    await pending(token).expect(200, { replies: [] });
+    await client.delete(path + '/' + token_id).set(mobile).expect(200);
+    await pending(token).expect(401);
+    await ack(token).expect(401);
+    await client.get(alert + '/replies').set(mobile)
+      .expect(200, { replies: [{ ...metadata, status: 'acked', acked_at: result.body.acked_at }] });
+  });
+
+  it('accepts the same reply ID independently for two mobile users', async () => {
+    const client = request(app);
+    const alertId = randomUUID();
+    const alert = '/api/v1/companion/alerts/' + alertId;
+    const { device_id: reply_id, ...encrypted } = envelope(randomUUID(), pushKey());
+    const input = { ...encrypted, reply_id, source: 'agent' };
+    const first = await client.post(alert + '/reply').set(mobile).send(input).expect(202);
+    try {
+      const second = await client.post(alert + '/reply').set(foreign).send(input).expect(202);
+      expect(second.body).toMatchObject({ accepted: true, deduplicated: false, reply_id, status: 'queued' });
+      await client.post(alert + '/reply').set(mobile).send(input).expect(202, { ...first.body, deduplicated: true });
+    } finally {
+      await withUserContext(getTestDb(), other, tx => tx.delete(replies).where(eq(replies.replyId, reply_id)));
+    }
+  });
 
   it('discovers only current owner keys and filters foreign, legacy, rotated and revoked recipients', async () => {
     const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent').mockImplementation(() => {});

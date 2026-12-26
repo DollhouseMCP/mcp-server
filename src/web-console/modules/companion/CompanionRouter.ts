@@ -4,10 +4,11 @@ import { decideGatewayApproval, findGatewayApproval, GATEWAY_PREFIX, mergedAppro
 import { gatewaySessionDecision } from '../supervision/GatewayContract.js';
 import type { GatewayLinks } from '../supervision/SupervisionGatewayClient.js';
 import { signingKeyId, signingPublicKey } from './authChallengeCrypto.js';
-import { pushEncryptionKey } from './PushEncryption.js';
+import { encryptedReplyEnvelope, pushEncryptionKey } from './PushEncryption.js';
 import { mobileChallengeRouter } from './AuthChallengeRouter.js';
 import type { AuthChallenges } from './AuthChallenges.js';
 import type { CompanionDeviceStore } from './CompanionDeviceStore.js';
+import type { CompanionReplyStore, ReplyStatus } from './CompanionReplyStore.js';
 import type { PostgresCompanionApprovalStore } from '../approvals/PostgresCompanionApprovalStore.js';
 import { COMPANION_MOBILE_SCOPE, COMPANION_OAUTH_CLIENT_ID } from '../../../auth/embedded-as/CompanionOAuthConstants.js';
 import { createCompanionAuthMiddleware, rejectRequest, type CompanionAuthOptions } from './CompanionAuthMiddleware.js';
@@ -35,6 +36,7 @@ type DeviceStore = Pick<CompanionDeviceStore, 'register' | 'list' | 'revoke'>;
 
 // Body parser and database exceptions can contain request data. Never forward them.
 const companionError: ErrorRequestHandler = (error, _req, res, _next) => {
+  res.set('Cache-Control', 'no-store');
   if (error?.type === 'entity.too.large') return rejectRequest(res, 413, 'request_too_large');
   if (error?.status === 415) return rejectRequest(res, 415, 'unsupported_encoding');
   if (error?.status === 400) return rejectRequest(res, 400, 'invalid_request');
@@ -58,6 +60,43 @@ function deviceRouter(store: DeviceStore): Router {
       return res.status(404).json({ code: 'device_not_found' });
     }
     return res.json({ revoked: true, device_id: id.data });
+  });
+  return router;
+}
+
+// Keep the same explicit mobile field list even if a store returns additional columns.
+function mobileReplyStatus({ reply_id, alert_id, status, created_at, acked_at }: ReplyStatus) {
+  return { reply_id, alert_id, status, created_at, acked_at };
+}
+
+function replyRouter(store?: CompanionReplyStore): Router {
+  const router = Router();
+  if (!store) {
+    router.use(['/:alert_id/reply', '/:alert_id/replies'], (_req, res) => rejectRequest(res, 503, 'companion_unavailable'));
+    return router;
+  }
+  router.param('alert_id', (req, res, next, value) => {
+    const id = z.uuid().toLowerCase().safeParse(value);
+    if (!id.success) return rejectRequest(res, 400, 'invalid_alert_id');
+    req.params.alert_id = id.data;
+    next();
+  });
+  const parse = json({ limit: '8kb', inflate: false });
+  router.post('/:alert_id/reply', (req, res, next) => {
+    parse(req, res, error => {
+      if (error?.status === 400) return rejectRequest(res, 400, 'invalid_reply');
+      next(error);
+    });
+  }, async (req, res) => {
+    const input = encryptedReplyEnvelope.safeParse(req.body);
+    if (!input.success) return rejectRequest(res, 400, 'invalid_reply');
+    const result = await store.submit(res.locals.companionUserId, req.params.alert_id, input.data);
+    if ('code' in result) return rejectRequest(res, result.code === 'reply_conflict' ? 409 : 429, result.code);
+    return res.status(202).json({ accepted: true, deduplicated: result.deduplicated, ...mobileReplyStatus(result) });
+  });
+  router.get('/:alert_id/replies', async (req, res) => {
+    const rows = await store.listForAlert(res.locals.companionUserId, req.params.alert_id);
+    return res.json({ replies: rows.map(mobileReplyStatus) });
   });
   return router;
 }
@@ -130,13 +169,16 @@ function approvalRouter(store: ApprovalStore, links?: GatewayLinks): Router {
 
 export function createCompanionRouter(options: CompanionAuthOptions & {
   devices?: DeviceStore; approvals?: ApprovalStore; ingest?: IngestOptions;
+  replies?: CompanionReplyStore;
   challenges?: AuthChallenges;
   gatewayLinks?: GatewayLinks;
 }): Router {
   const router = Router();
-  const { ingest } = options;
+  const replies = options.replies ?? options.ingest?.replies;
+  const ingest = options.ingest && { ...options.ingest, replies };
   router.use('/events', producerRouter(ingest, options.windows, options.devices));
   router.use(createCompanionAuthMiddleware(options));
+  router.use('/alerts', replyRouter(replies));
   if (options.challenges) router.use('/auth-challenges', mobileChallengeRouter(options.challenges));
   else router.use('/auth-challenges', (_req, res) => rejectRequest(res, 503, 'companion_unavailable'));
   if (ingest) {
