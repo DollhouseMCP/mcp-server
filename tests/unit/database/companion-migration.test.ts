@@ -46,10 +46,12 @@ describe('Companion migration and Drizzle schemas', () => {
   WITH CHECK (${owner})`);
   });
 
-  it('indexes the reply queue, alert history and expiry', () => {
-    expect(companionAlertReplies.replyId.primary).toBe(true);
+  it('keys replies by owner and reply ID and indexes the queue, alert history and expiry', () => {
+    const config = getTableConfig(companionAlertReplies);
+    expect(config.primaryKeys[0].columns.map(column => column.name)).toEqual(['user_id', 'reply_id']);
+    expect(replyMigration).toContain('PRIMARY KEY ("user_id", "reply_id")');
     expect(companionAlertReplies.userId.getSQLType()).toBe(companionIngestTokens.userId.getSQLType());
-    expect(getTableConfig(companionAlertReplies).indexes).toHaveLength(3);
+    expect(config.indexes).toHaveLength(3);
     expect(replyMigration).toContain('(user_id, status, created_at)');
     expect(replyMigration).toContain('(user_id, alert_id, created_at DESC)');
     expect(replyMigration).toContain('(expires_at)');

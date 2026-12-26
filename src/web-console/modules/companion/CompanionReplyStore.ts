@@ -61,8 +61,7 @@ export class PostgresCompanionReplyStore implements CompanionReplyStore {
       const { reply_id: replyId, key_id: keyId, source, alg, epk, nonce, ct } = input;
       const [row] = await tx.insert(replies).values({
         userId, alertId, replyId, keyId, source, alg, epk, nonce, ct, expiresAt: sql`now() + interval '24 hours'`,
-      }).onConflictDoNothing().returning(metadata);
-      // A globally unique UUID can collide with an invisible row. Never read another owner's receipt.
+      }).onConflictDoNothing({ target: [replies.userId, replies.replyId] }).returning(metadata);
       return row ? { accepted: true, deduplicated: false, ...row } : { code: 'reply_conflict' };
     });
   }
@@ -111,10 +110,11 @@ export async function pruneExpired(system: DatabaseInstance, before = new Date()
   for (let batch = 0; batch < 10; batch++) {
     const result = await withSystemContext(system, tx => tx.execute(sql`
       WITH expired AS (
-        SELECT reply_id FROM ${replies} WHERE expires_at <= least(now(), ${cutoff}::timestamptz)
+        SELECT user_id, reply_id FROM ${replies} WHERE expires_at <= least(now(), ${cutoff}::timestamptz)
         ORDER BY expires_at LIMIT ${batchSize} FOR UPDATE SKIP LOCKED
       )
-      DELETE FROM ${replies} AS target USING expired WHERE target.reply_id = expired.reply_id
+      DELETE FROM ${replies} AS target USING expired
+      WHERE target.user_id = expired.user_id AND target.reply_id = expired.reply_id
     `));
     removed += result.count;
     if (result.count < batchSize) break;

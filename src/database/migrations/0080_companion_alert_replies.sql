@@ -1,5 +1,5 @@
 CREATE TABLE "companion_alert_replies" (
-  "reply_id" uuid PRIMARY KEY,
+  "reply_id" uuid NOT NULL,
   "user_id" uuid NOT NULL REFERENCES "users"("id") ON DELETE CASCADE,
   "alert_id" uuid NOT NULL,
   "source" text NOT NULL CHECK (source IN ('zulip', 'agent', 'webhook', 'generic')),
@@ -12,8 +12,10 @@ CREATE TABLE "companion_alert_replies" (
   "created_at" timestamptz NOT NULL DEFAULT NOW(),
   "expires_at" timestamptz NOT NULL,
   "acked_at" timestamptz,
+  PRIMARY KEY ("user_id", "reply_id"),
+  CONSTRAINT companion_alert_replies_expiry_check CHECK (expires_at > created_at),
   CONSTRAINT companion_alert_replies_envelope_check CHECK (
-    (status = 'queued' AND epk IS NOT NULL AND nonce IS NOT NULL AND ct IS NOT NULL)
+    (status = 'queued' AND epk IS NOT NULL AND nonce IS NOT NULL AND ct IS NOT NULL AND acked_at IS NULL)
     OR (status = 'acked' AND epk IS NULL AND nonce IS NULL AND ct IS NULL AND acked_at IS NOT NULL)
   )
 );

@@ -166,6 +166,19 @@ function producerReplyRoutes(router: Router, authenticate: RequestHandler, store
   });
 }
 
+function registerIngestRoute(router: Router, authenticate: RequestHandler, options: IngestOptions, devices?: Devices) {
+  router.post('/ingest', authenticate, (req, res, next) => {
+    if (!req.is('application/json')) return rejectRequest(res, 415, 'json_required');
+    next();
+  }, eventJson, async (req, res) => {
+    const encrypted = Object.hasOwn(req.body ?? {}, 'encrypted_payloads');
+    if (!encrypted && res.locals.eventBytes > 8192) return rejectRequest(res, 413, 'request_too_large');
+    const input = (encrypted ? encryptedEvent : integrationEvent).safeParse(req.body);
+    if (!input.success) return rejectRequest(res, 400, 'invalid_event');
+    return acceptEvent(options, devices, res, input.data);
+  });
+}
+
 export function producerRouter(options: IngestOptions | undefined, windows: CompanionAuthOptions['windows'], devices?: Devices) {
   const router = Router();
   const unavailable: RequestHandler = (_req, res) => {
@@ -189,15 +202,6 @@ export function producerRouter(options: IngestOptions | undefined, windows: Comp
       res.json({ push_keys: await activeKeys(devices, res.locals.producer.userId) });
     });
   } else router.get('/push-keys', unavailable);
-  router.post('/ingest', authenticate, (req, res, next) => {
-    if (!req.is('application/json')) return rejectRequest(res, 415, 'json_required');
-    next();
-  }, eventJson, async (req, res) => {
-    const encrypted = Object.hasOwn(req.body ?? {}, 'encrypted_payloads');
-    if (!encrypted && res.locals.eventBytes > 8192) return rejectRequest(res, 413, 'request_too_large');
-    const input = (encrypted ? encryptedEvent : integrationEvent).safeParse(req.body);
-    if (!input.success) return rejectRequest(res, 400, 'invalid_event');
-    return acceptEvent(options, devices, res, input.data);
-  });
+  registerIngestRoute(router, authenticate, options, devices);
   return router;
 }

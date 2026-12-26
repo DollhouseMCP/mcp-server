@@ -5,7 +5,7 @@ import express from 'express';
 import request from 'supertest';
 import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
 import { withUserContext } from '../../../src/database/rls.js';
-import { companionIngestTokens as tokens } from '../../../src/database/schema/companion.js';
+import { companionAlertReplies as replies, companionIngestTokens as tokens } from '../../../src/database/schema/companion.js';
 import { users } from '../../../src/database/schema/users.js';
 import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
 import type { ApnsPushDispatcher } from '../../../src/web-console/modules/companion/ApnsPushDispatcher.js';
@@ -91,6 +91,22 @@ describePg('Companion producer credentials under PostgreSQL RLS', () => {
     await ack(token).expect(401);
     await client.get(alert + '/replies').set(mobile)
       .expect(200, { replies: [{ ...metadata, status: 'acked', acked_at: result.body.acked_at }] });
+  });
+
+  it('accepts the same reply ID independently for two mobile users', async () => {
+    const client = request(app);
+    const alertId = randomUUID();
+    const alert = '/api/v1/companion/alerts/' + alertId;
+    const { device_id: reply_id, ...encrypted } = envelope(randomUUID(), pushKey());
+    const input = { ...encrypted, reply_id, source: 'agent' };
+    const first = await client.post(alert + '/reply').set(mobile).send(input).expect(202);
+    try {
+      const second = await client.post(alert + '/reply').set(foreign).send(input).expect(202);
+      expect(second.body).toMatchObject({ accepted: true, deduplicated: false, reply_id, status: 'queued' });
+      await client.post(alert + '/reply').set(mobile).send(input).expect(202, { ...first.body, deduplicated: true });
+    } finally {
+      await withUserContext(getTestDb(), other, tx => tx.delete(replies).where(eq(replies.replyId, reply_id)));
+    }
   });
 
   it('discovers only current owner keys and filters foreign, legacy, rotated and revoked recipients', async () => {

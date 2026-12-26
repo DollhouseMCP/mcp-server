@@ -91,7 +91,7 @@ describePg('0080 Companion encrypted reply mailbox', () => {
     epk: Buffer.alloc(32, 1).toString('base64url'), nonce: Buffer.alloc(12, 2).toString('base64url'),
     ct: Buffer.alloc(16, 3).toString('base64url'),
   } as const;
-  const read = () => withUserContext(getTestDb(), owner, tx =>
+  const read = (userId = owner) => withUserContext(getTestDb(), userId, tx =>
     tx.select().from(replies).where(eq(replies.replyId, replyId)));
 
   beforeAll(async () => {
@@ -106,12 +106,13 @@ describePg('0080 Companion encrypted reply mailbox', () => {
   });
   afterAll(closeTestDb);
 
-  it('forces owner-only access, including writes, without leaking a receipt on UUID collision', async () => {
+  it('forces owner-only reads and writes even when two mailboxes use the same reply ID', async () => {
     const db = getTestDb();
     const flags = await db.execute(sql`SELECT relrowsecurity, relforcerowsecurity FROM pg_class
       WHERE oid = 'companion_alert_replies'::regclass`);
     expect(flags[0]).toMatchObject({ relrowsecurity: true, relforcerowsecurity: true });
-    await store.submit(owner, alertId, input);
+    expect(await store.submit(owner, alertId, input)).toMatchObject({ accepted: true, deduplicated: false });
+    const [original] = await read();
     expect(await db.select().from(replies)).toHaveLength(0);
     await withUserContext(db, other, async tx => {
       expect(await tx.select().from(replies).where(eq(replies.replyId, replyId))).toHaveLength(0);
@@ -120,7 +121,12 @@ describePg('0080 Companion encrypted reply mailbox', () => {
     await expect(withUserContext(db, owner, tx =>
       tx.update(replies).set({ userId: other }).where(eq(replies.replyId, replyId)),
     )).rejects.toMatchObject({ cause: { code: '42501' } });
-    expect(await store.submit(other, alertId, input)).toEqual({ code: 'reply_conflict' });
+    const otherInput = { ...input, ct: Buffer.alloc(16, 4).toString('base64url') };
+    expect(await store.submit(other, alertId, otherInput)).toMatchObject({
+      accepted: true, deduplicated: false, reply_id: replyId, status: 'queued',
+    });
+    expect(await read(other)).toMatchObject([{ userId: other, replyId, ct: otherInput.ct }]);
+    expect(await read()).toEqual([original]);
   });
 
   it('rejects unknown sources, invalid states, incomplete envelopes and partial wipes', async () => {
@@ -129,6 +135,17 @@ describePg('0080 Companion encrypted reply mailbox', () => {
     for (const patch of [
       { source: sql`'unknown'` }, { status: sql`'sent'` }, { epk: null }, { nonce: null }, { ct: null },
       cleared, ...['epk', 'nonce', 'ct'].map(key => ({ ...cleared, ackedAt: new Date(), [key]: 'retained' })),
+    ]) {
+      await expect(withUserContext(getTestDb(), owner, tx =>
+        tx.update(replies).set(patch).where(eq(replies.replyId, replyId)),
+      )).rejects.toMatchObject({ cause: { code: '23514' } });
+    }
+  });
+
+  it('rejects expiry at or before creation and ACK timestamps on queued replies', async () => {
+    await store.submit(owner, alertId, input);
+    for (const patch of [
+      { expiresAt: replies.createdAt }, { expiresAt: sql`created_at - interval '1 second'` }, { ackedAt: new Date() },
     ]) {
       await expect(withUserContext(getTestDb(), owner, tx =>
         tx.update(replies).set(patch).where(eq(replies.replyId, replyId)),
@@ -204,11 +221,10 @@ describePg('0080 Companion encrypted reply mailbox', () => {
     expect(await store.submit(owner, alertId, extra)).toMatchObject({ accepted: true });
   });
 
-  it('hides expired rows, prunes on submit and sweeps inactive owners including ACKs', async () => {
-    const inactive = { ...input, reply_id: randomUUID() };
+  it('prunes on submit and sweeps expired ACKs without deleting live replies with the same ID', async () => {
     await store.submit(owner, alertId, input);
-    await store.submit(other, alertId, inactive);
-    await store.ack(other, 'generic', inactive.reply_id);
+    await store.submit(other, alertId, input);
+    expect(await store.ack(other, 'generic', replyId)).toMatchObject({ acked: true });
     for (const user of [owner, other]) {
       await withUserContext(getTestDb(), user, tx => tx.update(replies).set({
         createdAt: sql`now() - interval '24 hours'`, expiresAt: sql`now()`,
@@ -219,8 +235,7 @@ describePg('0080 Companion encrypted reply mailbox', () => {
     expect(await store.ack(owner, 'generic', replyId)).toBeNull();
     expect(await store.submit(owner, alertId, input)).toMatchObject({ deduplicated: false });
     expect(await pruneExpired(getTestAdminDb())).toBeGreaterThanOrEqual(1);
-    expect(await withUserContext(getTestDb(), other, tx =>
-      tx.select().from(replies).where(eq(replies.replyId, inactive.reply_id)))).toHaveLength(0);
+    expect(await read(other)).toHaveLength(0);
     expect(await read()).toHaveLength(1);
   });
 });
