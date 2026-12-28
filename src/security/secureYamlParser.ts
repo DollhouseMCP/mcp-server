@@ -42,7 +42,7 @@ import { UnicodeValidator } from './validators/unicodeValidator.js';
 import { ContentValidator } from './contentValidator.js';
 import { SECURITY_LIMITS } from './constants.js';
 import { SecurityMonitor } from './securityMonitor.js';
-import { numericReadFidelitySchema } from './numericReadFidelity.js';
+import { restoreStoredNumbers, numericReadFidelitySchema } from './numericReadFidelity.js';
 
 // Retain only a closed category and a position. YAMLException.mark holds the entire document.
 export class YamlSyntaxError extends SecurityError {
@@ -79,7 +79,7 @@ export interface SecureRawYamlParseOptions {
   maxSize?: number;
   schema?: 'core' | 'json' | 'failsafe';
   /** Optional reconciliation eligibility: CORE numeric scalars must be safe integers. */
-  numericPolicy?: 'safe-integers' | 'read-fidelity';
+  numericPolicy?: 'safe-integers' | 'read-fidelity' | 'stored-memory-fidelity';
   /** Strict scans scalar text; structure-only leaves element content policy to its owner. */
   contentPolicy?: YamlReadMode;
   /** When provided, recursively validates parsed scalar values using the element's content policy. */
@@ -535,7 +535,7 @@ export class SecureYamlParser {
     maxSizeOrOptions: number | SecureRawYamlParseOptions = 64 * 1024,
   ): Record<string, unknown> {
     const options = typeof maxSizeOrOptions === 'number'
-      ? { maxSize: maxSizeOrOptions, schema: 'core' as const, contentPolicy: 'strict' as const }
+      ? { maxSize: maxSizeOrOptions, schema: 'core' as const, contentPolicy: 'strict' as const, numericPolicy: undefined, contentContext: undefined }
       : {
           maxSize: 64 * 1024,
           schema: 'core' as const,
@@ -549,14 +549,15 @@ export class SecureYamlParser {
         'metadata', 'content_too_large', loadIssue('content exceeds the size limit')));
     }
 
-    const numericPolicy = typeof maxSizeOrOptions === 'number' ? undefined : maxSizeOrOptions.numericPolicy;
+    const numericPolicy = options.numericPolicy;
     if (numericPolicy !== undefined &&
-        (!['safe-integers', 'read-fidelity'].includes(numericPolicy) || options.schema !== 'core')) {
+        (!['safe-integers', 'read-fidelity', 'stored-memory-fidelity'].includes(numericPolicy) || options.schema !== 'core')) {
       throw new SecurityError('Unsupported YAML numeric policy or schema', 'YAML_NUMERIC_POLICY', 'medium');
     }
+    const legacy = numericPolicy === 'stored-memory-fidelity' ? new Map<object, number>() : undefined;
     let unqualifiedNumber = false;
     const parsed = this.checkedDocument(yamlContent, options.maxSize, options.contentPolicy, {
-      schema: numericPolicy === 'read-fidelity' ? numericReadFidelitySchema() : this.rawYamlSchema(options.schema),
+      schema: numericPolicy === 'read-fidelity' || legacy ? numericReadFidelitySchema(legacy) : this.rawYamlSchema(options.schema),
       json: false,
       listener: numericPolicy === 'safe-integers' ? (event, node) => {
         if (event !== 'close') return;
@@ -571,6 +572,7 @@ export class SecureYamlParser {
 
     // Ensure result is an object
     this.assertObjectRoot(parsed, 'YAML content must parse to an object');
+    if (legacy?.size) restoreStoredNumbers(parsed, legacy);
     if (options.contentPolicy === 'stored-memory') this.checkStoredMemoryFields(parsed);
     if (options.contentContext) {
       this.validateAndSanitizeParsedValue(

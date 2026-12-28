@@ -938,7 +938,7 @@ export class Agent extends BaseElement implements IElement {
   }
 
   public override definitionErrors() {
-    return [...super.definitionErrors(), ...agentErrors(this.extensions, DECISION_FRAMEWORKS, RISK_TOLERANCE_LEVELS)];
+    return [...super.definitionErrors(), ...agentErrors(this.extensions, DECISION_FRAMEWORKS, RISK_TOLERANCE_LEVELS, this.metadata)];
   }
 
   /**
@@ -950,7 +950,7 @@ export class Agent extends BaseElement implements IElement {
     const warnings: ValidationWarning[] = result.warnings || [];
     const suggestions: string[] = result.suggestions || [];
 
-    errors.push(...agentErrors(this.extensions, DECISION_FRAMEWORKS, RISK_TOLERANCE_LEVELS));
+    errors.push(...agentErrors(this.extensions, DECISION_FRAMEWORKS, RISK_TOLERANCE_LEVELS, this.metadata));
     // Validate state size
     const stateSize = JSON.stringify(this.state).length;
     if (stateSize > AGENT_LIMITS.MAX_STATE_SIZE) {

@@ -1,5 +1,7 @@
 # Memory System Documentation
 
+When creating or editing a memory, set `metadata.retentionDays` to whole days (1–999999), or set `metadata.retention_policy.default` to `"30 days"` or `"permanent"`. A change affects new entries only. Automatic cleanup is configured separately.
+
 ## Overview
 
 The Memory System in DollhouseMCP provides persistent context storage across sessions with intelligent organization and retrieval capabilities. Memories enable AI systems to maintain context, remember project details, and provide consistent responses based on historical information.
@@ -36,7 +38,8 @@ tags:
   - project
   - architecture
   - context
-retention: permanent
+retention_policy:
+  default: permanent
 privacyLevel: private
 searchable: true
 trustLevel: VALIDATED
@@ -53,7 +56,7 @@ trustLevel: VALIDATED
 | `version` | string | Yes | "1.0.0" | Semantic version |
 | `author` | string | No | "anonymous" | Creator's username |
 | `tags` | array | No | [] | Searchable keywords |
-| `retention` | string | No | "permanent" | Retention policy (see below) |
+| `retention_policy.default` | string | No | "permanent" | Retention policy (see below) |
 | `privacyLevel` | string | No | "private" | Privacy level (see below) |
 | `searchable` | boolean | No | true | Include in search index |
 | `trustLevel` | string | No | "UNTRUSTED" | Security trust level |
@@ -122,7 +125,8 @@ description: Baseline knowledge about DollhouseMCP capabilities
 version: 1.0.0
 autoLoad: true
 priority: 1
-retention: permanent
+retention_policy:
+  default: permanent
 privacyLevel: public
 trustLevel: VALIDATED
 ---
@@ -141,8 +145,6 @@ Core features:
 | Value | Duration | Description |
 |-------|----------|-------------|
 | `permanent` | Forever | Never automatically deleted |
-| `perpetual` | Forever | Alias for permanent |
-| `session` | Current session | Deleted on server restart |
 | `30 days` | Specified duration | Deleted after time period |
 | `7 days` | Specified duration | Deleted after time period |
 
@@ -152,8 +154,7 @@ Core features:
 |-------|-------------|
 | `public` | Can be shared in community collection |
 | `private` | Local only, never shared |
-| `team` | Shareable within organization |
-| `restricted` | Requires explicit permission |
+| `sensitive` | Sensitive memory content |
 
 ### Trust Levels
 
@@ -196,7 +197,8 @@ tags:
   - project
   - architecture
   - decisions
-retention: permanent
+retention_policy:
+  default: permanent
 privacyLevel: private
 searchable: true
 trustLevel: VALIDATED
@@ -693,8 +695,9 @@ tags:
   - onboarding
   - team
   - checklist
-retention: permanent
-privacyLevel: team
+retention_policy:
+  default: permanent
+privacyLevel: private
 searchable: true
 autoLoad: true
 priority: 20
@@ -737,7 +740,8 @@ tags:
   - project-alpha
   - architecture
   - constraints
-retention: permanent
+retention_policy:
+  default: permanent
 privacyLevel: private
 searchable: true
 autoLoad: true
@@ -792,7 +796,8 @@ tags:
   - api
   - reference
   - endpoints
-retention: permanent
+retention_policy:
+  default: permanent
 privacyLevel: private
 searchable: true
 autoLoad: true

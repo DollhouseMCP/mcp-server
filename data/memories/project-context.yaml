@@ -9,17 +9,17 @@ category: "project"
 tags: ["context", "project", "history", "decisions", "knowledge-base"]
 storage_backend: "file"
 retention_policy:
-  default: "perpetual"
+  default: "permanent"
   rules:
     - type: "decisions"
-      retention: "perpetual"
+      retention: "permanent"
     - type: "daily_updates"
       retention: "90 days"
     - type: "meeting_notes"
-      retention: "1 year"
+      retention: "365 days"
     - type: "technical_details"
-      retention: "perpetual"
-privacy_level: "project-internal"
+      retention: "permanent"
+privacy_level: private
 searchable: true
 schema:
   project_info:

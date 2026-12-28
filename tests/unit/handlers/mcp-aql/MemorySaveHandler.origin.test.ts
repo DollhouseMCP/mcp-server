@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { refusedElementContent } from '../../../../src/services/validation/ElementRequestValidationError.js';
 import { ContextTracker, type ExecutionContext } from '../../../../src/security/encryption/ContextTracker.js';
 import { MemorySaveHandler } from '../../../../src/handlers/mcp-aql/MemorySaveHandler.js';
 import { Memory } from '../../../../src/elements/memories/Memory.js';
@@ -47,6 +48,20 @@ beforeEach(() => { jest.useFakeTimers(); });
 afterEach(() => { jest.clearAllTimers(); jest.useRealTimers(); jest.restoreAllMocks(); });
 
 describe('MemorySaveHandler retains each operation origin', () => {
+  it('retires a bound timer generation after a retained value refusal', async () => {
+    const f = fixture();
+    const refusal = refusedElementContent({path: 'metadata.maxEntries', message: 'Invalid capacity', reason: 'definition_invalid'});
+    await f.append();
+    expect(f.state.pendingSaves.size).toBe(1);
+    f.manager.save.mockRejectedValueOnce(refusal);
+    await jest.advanceTimersByTimeAsync(STORAGE_LAYER_CONFIG.MEMORY_SAVE_DEBOUNCE_MS);
+    expect(f.state.pendingSaves.size).toBe(0);
+    expect(f.state.failedMemorySaves.size).toBe(1);
+    await expect(f.handler.flushPendingSaves()).rejects.toBe(refusal);
+    await expect(f.handler.flushPendingSaves()).rejects.toBe(refusal);
+    expect(f.manager.save).toHaveBeenCalledTimes(1);
+  });
+
   it('requires a binding before discovery or synchronous bookkeeping in composed mode', async () => {
     const f = fixture();
     await expect(f.handler.dispatch('addEntry', { element_name: 'origin-memory', content: 'denied' })).rejects.toThrow('binding required');

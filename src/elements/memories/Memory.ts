@@ -1,7 +1,7 @@
 import type { DefinitionError } from '../../services/validation/definitionMessages.js';
 import type { SaveAttemptWitness } from '../../storage/IStorageLayer.js';
 import { checkMemory, refuseIssues } from '../base/definitionAdmission.js';
-import { memoryErrors } from '../base/definitionFields.js';
+import { applyMemoryValues, assertMemoryValues, directDays, memoryErrors, retentionBlocked } from './memoryValues.js';
 import { initialMemoryEntryTrust } from './memoryEntryAuthoring.js';
 /**
  * Memory Element - Persistent context storage for continuity and learning
@@ -328,6 +328,8 @@ export class Memory extends BaseElement implements IElement {
     appendCandidate = false,
     quietInitialization = false,
   ) {
+    metadata = {...metadata};
+    if (!memoryErrors(metadata).length) applyMemoryValues(metadata, metadata);
     // SECURITY FIX: Sanitize all inputs during construction
     const sanitizedMetadata = {
       ...metadata,
@@ -406,6 +408,10 @@ export class Memory extends BaseElement implements IElement {
       priority: metadata.priority,
       encryptionEnabled: metadata.encryptionEnabled || false
     } as MemoryMetadata;
+    // Keep explicit declarations visible to admission even when runtime defaults apply.
+    for (const key of ['maxEntries','retentionDays','privacyLevel','storageBackend','onFull'] as const) {
+      if (metadata[key] !== undefined) Object.assign(this.metadata, {[key]: metadata[key]});
+    }
     if (requestedOnFull !== undefined && !Memory.isOnFullPolicy(requestedOnFull)) {
       logger.warn(`Invalid onFull policy for memory '${this.metadata.name}'; using 'error' to preserve entries`);
     }
@@ -457,6 +463,7 @@ export class Memory extends BaseElement implements IElement {
   }
 
   private appendEntry(content: string, tags: string[] | undefined, metadata: Record<string, any> | undefined, source: string): MemoryEntry {
+    assertMemoryValues(this.metadata);
     if (this.oversizedLegacyReadOnly) {
       throw new Error('Oversized legacy memory is read-only; split it into smaller memories before adding entries.');
     }
@@ -564,7 +571,7 @@ export class Memory extends BaseElement implements IElement {
   }
 
   private getRetentionDays(): number {
-    const current = (this.metadata as MemoryMetadata).retentionDays;
+    const current = directDays((this.metadata as MemoryMetadata).retentionDays);
     return typeof current === 'number' && Number.isFinite(current) ? current : this.retentionDays;
   }
 
@@ -652,10 +659,10 @@ export class Memory extends BaseElement implements IElement {
     if (Object.hasOwn(metadata, 'version') && (typeof metadata.version !== 'string' || metadata.version.length === 0)) {
       refuse('version', 'Version must be a non-empty string');
     }
+    assertMemoryValues(metadata);
     const configured = new Memory(structuredClone(metadata), this.metadataServiceRef,
       this._memoryManagerRef, this._retentionPolicyRef, true);
     if (!Number.isFinite(configured.maxEntries)) refuse('metadata.maxEntries', 'Invalid memory: Max entries must be finite');
-    // Finiteness only: retain legacy numeric-string representation and expiry behavior.
     if (!Number.isFinite(Number(configured.retentionDays))) refuse('metadata.retentionDays', 'Invalid memory: Retention days must be finite');
     // Persist the same canonical configuration the constructor uses at runtime,
     // while retaining raw aliases, unrelated metadata and absent fields.
@@ -716,6 +723,7 @@ export class Memory extends BaseElement implements IElement {
   /** Commit a validated candidate only if no other live mutation intervened. */
   public commitAppendCandidate(before: MemoryAppendSnapshot, candidate: Memory, entry: MemoryEntry, publishSavedName = false): boolean {
     if (this.captureAppendState().fingerprint !== before.fingerprint) return false;
+    assertMemoryValues(candidate.metadata);
     if (publishSavedName) this.metadata.name = candidate.metadata.name;
     const removedCount = candidate.policyRemovedCount - this.policyRemovedCount;
     this.replaceEntries(candidate.entries);
@@ -954,6 +962,7 @@ export class Memory extends BaseElement implements IElement {
   }
 
   private deleteEntrySync(id: string): boolean {
+    assertMemoryValues(this.metadata);
     const entry = this.entries.get(id);
     if (!entry) {
       return false;
@@ -1127,6 +1136,7 @@ export class Memory extends BaseElement implements IElement {
   }
 
   private enforceRetentionPolicySync(options: { makeRoomForOne?: boolean } = {}): number {
+    if (retentionBlocked(this.metadata)) return 0;
     const now = new Date();
     let deletedCount = 0;
 
@@ -1173,6 +1183,7 @@ export class Memory extends BaseElement implements IElement {
   }
 
   private clearEntries(confirm: boolean): void {
+    assertMemoryValues(this.metadata);
     if (!confirm) {
       throw new Error('Memory clear requires confirmation');
     }
@@ -1274,8 +1285,25 @@ export class Memory extends BaseElement implements IElement {
     };
   }
   
+  /** Synchronize private append state from the validated canonical edit. onFull reads metadata directly. */
+  public applyEditedConfiguration(patch: Partial<MemoryMetadata>): void {
+    assertMemoryValues(patch, 'edit');
+    this.maxEntries = patch.maxEntries ?? this.maxEntries;
+    if (patch.retentionDays !== undefined) this.retentionDays = Number(patch.retentionDays);
+    this.privacyLevel = patch.privacyLevel ?? this.privacyLevel;
+    this.storageBackend = patch.storageBackend ?? this.storageBackend;
+  }
+
+  private configurationErrors(): DefinitionError[] {
+    const errors = memoryErrors(this.metadata);
+    if (!errors.some(error => error.field === 'maxEntries')) {
+      errors.push(...memoryErrors({maxEntries: this.maxEntries}));
+    }
+    return errors;
+  }
+
   public override definitionErrors() {
-    return [...super.definitionErrors(), ...memoryErrors(this.getRetentionDays(), this.maxEntries, MEMORY_CONSTANTS)];
+    return [...super.definitionErrors(), ...this.configurationErrors()];
   }
 
   /**
@@ -1287,7 +1315,7 @@ export class Memory extends BaseElement implements IElement {
     // Initialize errors array if not present
     result.errors ??= [];
     
-    result.errors.push(...memoryErrors(this.getRetentionDays(), this.maxEntries, MEMORY_CONSTANTS));
+    result.errors.push(...this.configurationErrors());
     // Check memory size
     const stats = {totalSize: Array.from(this.entries.values()).reduce((size, entry) => size + entry.content.length, 0)};
     if (stats.totalSize > MEMORY_CONSTANTS.MAX_MEMORY_SIZE) {
@@ -1664,6 +1692,7 @@ export class Memory extends BaseElement implements IElement {
    * @returns true if entry was removed, false if not found
    */
   public removeEntry(entryId: string): boolean {
+    assertMemoryValues(this.metadata);
     const removed = this.entries.delete(entryId);
     if (removed) {
       // Issue #2329: keep the search index consistent with the entries map —

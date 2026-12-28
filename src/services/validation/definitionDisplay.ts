@@ -5,12 +5,13 @@ const scalar = new Set([
   'name', 'display_name', 'content', 'metadata', 'tags', 'id', 'version', 'entries',
   'ratings.aiRating', 'ratings.userRating', 'extensions.decisionFramework', 'extensions.riskTolerance',
   ...['name','description','instructions','maxEntries','retentionDays','complexity','proficiency_level',
-    'state','examples','maxConcurrentGoals','decisionFramework','riskTolerance','includes','variables','elements'].map(key => 'metadata.' + key),
+    'privacyLevel','storageBackend','onFull','priority','retention_policy.default','maxNestingDepth',
+    'resourceLimits.maxMemoryMb','resourceLimits.maxExecutionTimeMs','state','examples','maxConcurrentGoals','decisionFramework','riskTolerance','includes','variables','elements'].map(key => 'metadata.' + key),
 ]);
 const indexed = new Set([
   'references[].uri', 'references[].title', 'entries[].content', 'entries[].timestamp', 'entries[].expiresAt',
   'metadata.variables[].name', 'metadata.variables[].validation', 'metadata.parameters[].name',
-  'metadata.parameters[].options', 'metadata.elements[].dependencies', 'metadata.elements[].dependencies[]',
+  'metadata.parameters[].type', 'metadata.goal.parameters[].type', 'metadata.parameters[].options', 'metadata.elements[].dependencies', 'metadata.elements[].dependencies[]',
 ]);
 
 export function safeStorePath(path: string): string {

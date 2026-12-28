@@ -1,3 +1,4 @@
+import { prepareStoredMemory } from '../../elements/memories/storedMemoryValues.js';
 /**
  * ForkOnEditStrategy
  *
@@ -107,7 +108,8 @@ export class ForkOnEditStrategy {
     const content = ctx.element.rawContent ??
       await fs.readFile(originalPath, 'utf-8');
 
-    const { publication } = await ctx.manager.writeOrdinaryDefinitionContent(content, { kind: 'create', path: fileName });
+    const { publication } = await ctx.manager.writeOrdinaryDefinitionContent(
+      ctx.elementType === 'memories' ? prepareStoredMemory(content, 'object') : content, { kind: 'create', path: fileName });
     const forkPath = publication.locator;
     if (typeof forkPath !== 'string' || forkPath.length === 0) {
       throw new Error('Published fork did not return a storage locator');

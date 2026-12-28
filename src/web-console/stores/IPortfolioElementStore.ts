@@ -35,7 +35,11 @@ export interface ConsolePortfolioElementSummaryRecord {
   readonly tags: readonly string[];
 }
 
+// Local comparison evidence only. Never serialize this as part of a portfolio.
+export const impreciseMemory = Symbol('impreciseMemory');
+
 export interface ConsolePortfolioElementDetailRecord extends ConsolePortfolioElementSummaryRecord {
+  readonly [impreciseMemory]?: true;
   readonly metadata: Readonly<Record<string, unknown>>;
   readonly content: string;
   /** Exact persisted bytes when supplied by a manager-backed store. */
@@ -240,6 +244,7 @@ export function clonePortfolioElementDetailRecord(
 ): ConsolePortfolioElementDetailRecord {
   return {
     ...clonePortfolioElementSummaryRecord(record),
+    ...(record[impreciseMemory] ? {[impreciseMemory]: true as const} : {}),
     metadata: structuredClone(record.metadata) as Record<string, unknown>,
     content: record.content,
     ...(record.storageBytes === undefined ? {} : { storageBytes: record.storageBytes }),

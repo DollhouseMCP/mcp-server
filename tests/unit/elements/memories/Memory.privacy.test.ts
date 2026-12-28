@@ -173,10 +173,10 @@ describe('Memory Privacy Levels', () => {
       });
     });
     
-    it('should default to private for invalid privacy levels', () => {
+    it('keeps invalid declarations visible while runtime privacy fails closed', () => {
       const memory = new Memory({ privacyLevel: 'invalid' as any }, metadataService);
-      // The privacy level should be validated and default to private
-      expect((memory.metadata as any).privacyLevel).toBe(MEMORY_CONSTANTS.DEFAULT_PRIVACY_LEVEL);
+      expect(memory.metadata.privacyLevel).toBe('invalid');
+      expect(memory.validate().valid).toBe(false);
 
       // Also check internal state
       const privateProperty = (memory as any).privacyLevel;

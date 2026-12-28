@@ -132,16 +132,15 @@ describe('Memory Element', () => {
         expect(new Memory({ onFull: 'evict_oldest' }, metadataService).getOnFullPolicy()).toBe('evict_oldest');
       });
 
-      it('fails closed and persists error for invalid explicit onFull values', async () => {
+      it('fails closed before appending with invalid explicit onFull values', async () => {
         const memory = new Memory({ name: 'Invalid Policy', retentionDays: 30, maxEntries: 1, onFull: 'delete_everything' as never }, metadataService);
         expect(memory.getOnFullPolicy()).toBe('error');
-        expect(memory.metadata.onFull).toBe('error');
-        const kept = await memory.addEntry('Kept');
-        await expect(memory.addEntry('Blocked')).rejects.toThrow('is full');
-        expect(memory.getEntries().has(kept.id)).toBe(true);
+        expect(memory.metadata.onFull).toBe('delete_everything');
+        await expect(memory.addEntry('Blocked')).rejects.toThrow('onFull');
+        expect(memory.getEntries().size).toBe(0);
 
         const alias = new Memory({ name: 'Alias Policy', retentionDays: 30, on_full: 'errorr' } as never, metadataService);
-        expect(alias.metadata.onFull).toBe('error');
+        await expect(alias.addEntry('Blocked')).rejects.toThrow('onFull');
       });
 
       it('persists onFull in metadata only when set explicitly', () => {
@@ -520,8 +519,8 @@ describe('Memory Element', () => {
       const invalidMemory = new Memory({ maxEntries: 5000 }, metadataService);
       const result = invalidMemory.validate();
       
-      // Should be valid because constructor caps it
-      expect(result.valid).toBe(true);
+      expect(result.valid).toBe(false);
+      expect(result.errors?.some(error => error.field === 'maxEntries')).toBe(true);
     });
     
     it('should validate total memory size', async () => {

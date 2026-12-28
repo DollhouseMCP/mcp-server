@@ -551,13 +551,14 @@ You are a thorough code reviewer who prioritizes security.`,
     elementType: 'memory',
     fileFormat: 'YAML',
     requiredFields: ['name', 'description'],
-    optionalFields: ['version', 'tags', 'author', 'category', 'retentionDays', 'content', 'gatekeeper'],
+    optionalFields: ['version', 'tags', 'author', 'category', 'maxEntries', 'retentionDays', 'retention_policy', 'content', 'gatekeeper'],
     dualFieldGuidance: 'content: Initial entry content added at creation time. instructions: Not typically used for memories. Use addEntry operation to append structured entries after creation.',
     syntaxNotes: [
       'File extension: .yml',
       'Entries are structured YAML objects with timestamp, content, tags, metadata',
       'Use addEntry operation to add entries (not edit_element)',
-      'retentionDays controls automatic expiry of entries',
+      'Set maxEntries to an integer from 1 to 1000. Lowering the limit can evict older entries on append when onFull is evict_oldest.',
+      'Set retentionDays in whole days, or retention_policy.default to "permanent" or "30 days".',
       String.raw`category must match: ^[a-zA-Z][a-zA-Z0-9\-_]{0,20}$`,
       'Naming convention for agent-linked memories: agent-{agent-name}-context',
       'Naming convention for persona-linked memories: persona-{persona-name}-preferences',
@@ -567,7 +568,8 @@ You are a thorough code reviewer who prioritizes security.`,
     minimalExample: `# Created via create_element:
 { operation: "create_element", elementType: "memory", params: {
   element_name: "project-context",
-  description: "Architecture decisions"
+  description: "Architecture decisions",
+  metadata: { retention_policy: { default: "permanent" } }
 } }`,
     fullExample: `# Created via create_element:
 { operation: "create_element", elementType: "memory", params: {
@@ -657,7 +659,7 @@ const OPERATION_PARAMETERS: Record<string, ParameterInfo[]> = {
     { name: 'content', type: 'string', required: false, description: 'Reference material, knowledge, and context. ELEMENT-SPECIFIC USAGE: Templates (REQUIRED): the template body — use {{variable_name}} for substitution. For page templates with CSS/JS use section format: <template>HTML with {{vars}}</template><style>/* }} safe here */</style><script>// }} safe here</script> — only <template> is variable-processed, <style>/<script> are raw passthrough. Skills: domain knowledge and reference examples (pair with instructions for best results). Personas: background lore/context. Agents: reference material. Memories: initial entry content.' },
     { name: 'goal', type: 'object', required: false, description: 'For agents: RECOMMENDED. Goal configuration with template (string with {param} placeholders), parameters (array of {name, type, required, description}), and successCriteria (string array).' },
     { name: 'category', type: 'string', required: false, description: 'Category label for skills, templates, and memories. Must start with a letter, followed by letters, digits, hyphens, or underscores (max 21 chars). Not supported on personas, agents, or ensembles.' },
-    { name: 'metadata', type: 'object', required: false, description: 'Additional metadata. For ensembles: include elements array. For memories: use metadata.tags for tags and metadata.retentionDays for retention period.' },
+    { name: 'metadata', type: 'object', required: false, description: 'Additional metadata. For ensembles: include elements array. For memories: use metadata.maxEntries (integer 1–1000) for capacity, metadata.tags for tags and metadata.retentionDays for whole days or metadata.retention_policy.default for "permanent".' },
     { name: 'activates', type: 'object', required: false, description: 'For V2 agents: Elements to activate at execution start. Shape: { personas?: string[], skills?: string[], memories?: string[], templates?: string[], ensembles?: string[] } — all keys optional, values are element NAMES (not IDs). Example: { skills: ["code-review", "threat-modeling"], personas: ["security-analyst"] }' },
     { name: 'tools', type: 'object', required: false, description: 'For V2 agents: Tool configuration. Object with allowed (string array) and optional denied (string array).' },
     { name: 'systemPrompt', type: 'string', required: false, description: 'For V2 agents: Custom system prompt for LLM context.' },

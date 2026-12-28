@@ -1,4 +1,4 @@
-import { graphErrors } from '../base/definitionFields.js';
+import { graphErrors, ensembleValues } from '../base/definitionFields.js';
 import { effectiveEnsembleMemberName, sequentialActivationOrder } from './ensembleConfiguration.js';
 /**
  * Ensemble Element - Orchestrates multiple elements working together
@@ -211,7 +211,7 @@ export class Ensemble extends BaseElement implements IElement {
       contextSharing: metadata.contextSharing || ENSEMBLE_DEFAULTS.CONTEXT_SHARING,
       resourceLimits: metadata.resourceLimits, // Optional per-ensemble overrides
       allowNested: metadata.allowNested ?? ENSEMBLE_DEFAULTS.ALLOW_NESTED,
-      maxNestingDepth: metadata.maxNestingDepth || ENSEMBLE_DEFAULTS.MAX_NESTING_DEPTH,
+      maxNestingDepth: declaredDepth(metadata.maxNestingDepth),
       elements: []
     } as EnsembleMetadata;
 
@@ -886,7 +886,7 @@ export class Ensemble extends BaseElement implements IElement {
 
   /** Check live members before serialization can replace them with metadata. */
   public override definitionErrors() {
-    return [...super.definitionErrors(), ...graphErrors(this.elements)];
+    return [...super.definitionErrors(), ...ensembleValues(this.metadata), ...graphErrors(this.elements)];
   }
 
   /**
@@ -901,7 +901,7 @@ export class Ensemble extends BaseElement implements IElement {
     result.errors ??= [];
     result.warnings ??= [];
 
-    result.errors.push(...graphErrors(this.elements));
+    result.errors.push(...ensembleValues(this.metadata), ...graphErrors(this.elements));
 
     // Validate element count
     if (this.elements.length === 0) {
@@ -1657,3 +1657,7 @@ export class Ensemble extends BaseElement implements IElement {
 
 // Re-export types for convenience
 export type { EnsembleMetadata, EnsembleElement } from './types.js';
+
+function declaredDepth(value: number = ENSEMBLE_DEFAULTS.MAX_NESTING_DEPTH): number {
+  return value;
+}

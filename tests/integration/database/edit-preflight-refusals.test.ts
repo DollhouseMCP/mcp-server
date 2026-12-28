@@ -82,7 +82,7 @@ describe.each(['file', 'database'])('%s edit request boundary', backend => {
     {type:ElementType.SKILL, input:{category:'c'.repeat(51)}, path:'category'},
     {type:ElementType.MEMORY, input:{content:'Cannot replace'}, path:'content'},
     {type:ElementType.MEMORY, input:{onFull:'invalid'}, path:'onFull'},
-    {type:ElementType.MEMORY, input:{on_full:'error'}, path:'on_full'},
+    {type:ElementType.MEMORY, input:{on_full:'invalid'}, path:'on_full'},
     {type:ElementType.AGENT, input:{autonomy:[]}, path:'autonomy'},
     {type:ElementType.SKILL, input:{tags:{}}, path:'tags'},
     {type:ElementType.SKILL, input:{version:'1.x'}, path:'version'},

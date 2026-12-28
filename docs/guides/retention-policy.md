@@ -1,5 +1,7 @@
 # Retention Policy System
 
+When creating or editing a memory, set `metadata.retentionDays` to whole days (1–999999), or set `metadata.retention_policy.default` to `"30 days"` or `"permanent"`. A change affects new entries only. Automatic cleanup is configured separately.
+
 ## Overview
 
 The Retention Policy System in DollhouseMCP provides automatic cleanup of expired memory entries while prioritizing data safety through explicit user consent. This feature is designed for compliance use cases (legal retention, GDPR, storage management) where automatic expiration is required.

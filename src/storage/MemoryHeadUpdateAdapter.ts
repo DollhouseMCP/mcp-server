@@ -27,6 +27,7 @@ export interface PendingMemoryUpdate {
 }
 interface BoundAdmission { readonly gate: DatabaseMemoryAdmissionGate; readonly capture: DatabaseMemoryAdmission }
 interface BoundState {
+  content: string;
   handoff?: { readonly store: DatabaseMemoryCandidateHandoff; readonly receipt: MemoryCandidateHandoffReceipt;
     readonly candidate: MemoryUpdateCandidate; readonly originalToken: MemoryUpdateToken; completed: boolean };
   admission?: BoundAdmission;
@@ -96,7 +97,7 @@ export class MemoryHeadUpdateAdapter {
     if ('name' in snapshot.token && snapshot.token.name !== name) throw refusal('Memory name does not match its owner snapshot');
     const admission = this.snapshotAdmissions.get(snapshot);
     if (this.resolveDatabaseAdmission && !admission) throw refusal('Memory has no captured database admission');
-    this.bindings.set(memory, { token: copyToken(snapshot.token), name, contextRoot, busy: false, unknown: false,
+    this.bindings.set(memory, { content: snapshot.content, token: copyToken(snapshot.token), name, contextRoot, busy: false, unknown: false,
       lineage: { unresolved: false }, ...(admission ? { admission } : {}) });
   }
   /** Internal manager derivation: no refreshed read and no advancement of source authority. */
@@ -152,7 +153,7 @@ export class MemoryHeadUpdateAdapter {
         if (outcome.status !== 'committed') {
           return this.recordUncommittedAdmission(state, captured, originalToken, outcome);
         }
-        committed = this.recordCommit(state, outcome.value.token, originalToken);
+        committed = this.recordCommit(state, outcome.value.token, originalToken, captured.content);
         state.handoff?.store.noteKnownCommit(state.handoff.receipt);
         this.requireTenant(tenant);
         outcome.value.publish();
@@ -161,7 +162,7 @@ export class MemoryHeadUpdateAdapter {
       const token = this.port.backend === 'database'
         ? await this.port.store.writeHeadIfCurrent(originalToken as MemoryHeadToken, captured.name, captured.content, captured.metadata)
         : await this.port.store.updateOwnedHead(originalToken as OwnedFileMemoryToken, captured.content);
-      return this.recordCommit(state, token, originalToken);
+      return this.recordCommit(state, token, originalToken, captured.content);
     } catch (cause) {
       return this.recordWriteFailure(state, captured, originalToken, cause, committed);
     }
@@ -203,7 +204,7 @@ export class MemoryHeadUpdateAdapter {
     }
     const error = cause as { committed?: boolean; token?: MemoryUpdateToken; code?: string; residual?: boolean } | null;
     if (this.port.backend === 'file' && error?.committed === true && error.token) {
-      const outcome = this.recordCommit(state, error.token, originalToken);
+      const outcome = this.recordCommit(state, error.token, originalToken, captured.content);
       state.pending = Object.freeze({ status: 'committed-publication-failed', candidate: captured,
         originalToken, committedToken: state.token, cause });
       return { ...outcome, cause };
@@ -233,7 +234,7 @@ export class MemoryHeadUpdateAdapter {
     return await admission.gate.withAdmittedWrite(admission.capture, async authority => {
       if (state.handoff) await state.handoff.store.requireBeforeDispatch(authority, state.handoff.receipt, captured);
       const prepared = await store.prepareHeadWriteInAdmission(authority,
-        originalToken as MemoryHeadToken, captured.name, captured.content, captured.metadata, writeAdmission);
+        originalToken as MemoryHeadToken, captured.name, captured.content, captured.metadata, writeAdmission, state.content);
       // An invalid prospective receipt must roll back, never become a committed token.
       this.validateReceipt(prepared.token, originalToken);
       if (state.handoff) await state.handoff.store.recordCommitted(authority, state.handoff.receipt, captured, prepared.token);
@@ -251,9 +252,10 @@ export class MemoryHeadUpdateAdapter {
     if (token.backend !== original.backend || token.userId !== original.userId || token.ownerId !== original.ownerId ||
       token.locator !== original.locator || token.revision === original.revision) throw new Error('Invalid committed memory receipt');
   }
-  private recordCommit(state: BoundState, token: MemoryUpdateToken, original: MemoryUpdateToken): { status: 'committed'; token: MemoryUpdateToken } {
+  private recordCommit(state: BoundState, token: MemoryUpdateToken, original: MemoryUpdateToken, content: string): { status: 'committed'; token: MemoryUpdateToken } {
     this.validateReceipt(token, original);
     state.token = copyToken(token);
+    state.content = content;
     state.pending = undefined;
     state.unknown = false;
     return { status: 'committed', token: state.token };

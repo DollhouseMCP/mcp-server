@@ -1,3 +1,4 @@
+import { parameterTypes, validParameterType, validProficiency } from '../../elements/base/definitionFields.js';
 import { isElementVersion } from '../../utils/elementVersion.js';
 /**
  * SkillElementValidator - Specialized validator for Skill elements
@@ -19,7 +20,7 @@ import { TriggerValidationService } from './TriggerValidationService.js';
 import { MetadataService } from '../MetadataService.js';
 
 const VALID_COMPLEXITY_LEVELS = ['beginner', 'intermediate', 'advanced', 'expert'] as const;
-const VALID_PARAMETER_TYPES = ['string', 'number', 'boolean', 'enum', 'array'] as const;
+const VALID_PARAMETER_TYPES = parameterTypes.skill;
 
 export function skillProcedureIssues(input: unknown) {
   const record = input as {instructions?: unknown; metadata?: {instructions?: unknown}} | undefined;
@@ -160,7 +161,7 @@ export class SkillElementValidator extends GenericElementValidator {
       return ValidatorHelpers.fail(['Proficiency level must be a number']);
     }
 
-    if (level < 0 || level > 100) {
+    if (!validProficiency(level)) {
       return ValidatorHelpers.fail([
         `Proficiency level must be between 0 and 100, got ${level}`
       ]);
@@ -231,7 +232,7 @@ export class SkillElementValidator extends GenericElementValidator {
     // type is required and must be one of the valid types
     if (!p.type || typeof p.type !== 'string') {
       errors.push(`Parameter at index ${i} is missing required 'type' field`);
-    } else if (!(VALID_PARAMETER_TYPES as readonly string[]).includes(p.type)) {
+    } else if (!validParameterType('skill', p.type)) {
       errors.push(
         `Parameter ${label} has invalid type '${p.type}'. Valid types: ${VALID_PARAMETER_TYPES.join(', ')}`
       );

@@ -227,6 +227,33 @@ describe('ElementInstaller.installContent (all six element types)', () => {
     await fs.rm(portfolioDir, { recursive: true, force: true });
   });
 
+  it.each(['0', '-1'])('shares stored capacity %s handling between fetch and install', async capacity => {
+    const raw = MEMORY_YAML.replace('  version:', '  maxEntries: ' + capacity + '\n  privacy_level: unknown\n  version:');
+    stubGithubFile(mockGitHubClient, raw);
+    const remote = 'library/memories/welcome-guide.yaml';
+    const local = path.join(portfolioDir, 'welcome-guide.yaml');
+    if (capacity === '-1') {
+      await expect(installer.fetchAndValidate(remote)).rejects.toThrow('maxEntries');
+      await expect(installer.installContent(remote)).rejects.toThrow('maxEntries');
+      await expect(fs.access(local)).rejects.toMatchObject({code: 'ENOENT'});
+    } else {
+      const checked = await installer.fetchAndValidate(remote);
+      expect(checked.content).toContain('maxEntries: 1000');
+      expect(checked.content).toContain('privacy_level: private');
+      expect((await installer.installContent(remote)).success).toBe(true);
+      expect(await fs.readFile(local, 'utf8')).toBe(checked.content);
+    }
+  });
+
+  it('keeps collection source when correcting capacity would round a number', async () => {
+    const raw = MEMORY_YAML.replace('  version:', '  maxEntries: 0\n  extra: 9007199254740993\n  version:');
+    stubGithubFile(mockGitHubClient, raw);
+    const remote = 'library/memories/welcome-guide.yaml';
+    expect((await installer.fetchAndValidate(remote)).content).toBe(raw);
+    expect((await installer.installContent(remote)).success).toBe(true);
+    expect(await fs.readFile(path.join(portfolioDir, 'welcome-guide.yaml'), 'utf8')).toBe(raw);
+  });
+
   it('installs a pure-YAML memory with its .yaml filename', async () => {
     stubGithubFile(mockGitHubClient, MEMORY_YAML);
     const result = await installer.installContent('library/memories/welcome-guide.yaml');

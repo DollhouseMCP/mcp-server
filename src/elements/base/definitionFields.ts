@@ -1,7 +1,8 @@
 import type { DefinitionError } from '../../services/validation/definitionMessages.js';
 import type { EnsembleElement, CircularDependency } from '../ensembles/types.js';
 import type { IElement, ElementValidationResult, ValidationWarning } from '../../types/elements/IElement.js';
-import type { MEMORY_CONSTANTS } from '../memories/constants.js';
+import { AGENT_LIMITS } from '../agents/constants.js';
+import { ENSEMBLE_HARD_LIMITS } from '../ensembles/constants.js';
 import type { SkillMetadata } from '../skills/Skill.js';
 import type { TemplateMetadata } from '../templates/Template.js';
 
@@ -116,6 +117,27 @@ export function personaErrors(effectiveInstructions: string): DefinitionError[] 
   return errors;
 }
 
+export function validProficiency(value: number): boolean {
+  return Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
+export function validGoalCount(value: number): boolean {
+  return Number.isInteger(value) && value >= 1 && value <= AGENT_LIMITS.MAX_GOALS;
+}
+
+export function validRisk(value: unknown, risks: readonly string[]): boolean {
+  return typeof value === 'string' && risks.includes(value);
+}
+
+export const parameterTypes = {
+  skill: ['string', 'number', 'boolean', 'enum', 'array'],
+  agent: ['string', 'number', 'boolean'],
+};
+
+export function validParameterType(kind: keyof typeof parameterTypes, value: unknown): boolean {
+  return typeof value === 'string' && parameterTypes[kind].includes(value);
+}
+
 export function skillErrors(instructions: string, metadata: SkillMetadata): DefinitionError[] {
   const errors: DefinitionError[] = [];
   // Instructions should not be empty
@@ -138,7 +160,7 @@ export function skillErrors(instructions: string, metadata: SkillMetadata): Defi
 
   // Validate proficiency level
   if (metadata.proficiency_level !== undefined) {
-    if (metadata.proficiency_level < 0 || metadata.proficiency_level > 100) {
+    if (!validProficiency(metadata.proficiency_level)) {
       errors.push({
         field: 'proficiency_level',
         message: 'Proficiency level must be between 0 and 100',
@@ -158,6 +180,9 @@ export function skillErrors(instructions: string, metadata: SkillMetadata): Defi
         });
       }
 
+      if (param.type !== undefined && !validParameterType('skill', param.type)) {
+        errors.push({field: `parameters[${index}].type`, code: 'INVALID_PARAMETER_TYPE', message: 'Invalid parameter type'});
+      }
       if (param.type === 'enum' && (!param.options || param.options.length === 0)) {
         errors.push({
           field: `parameters[${index}].options`,
@@ -215,8 +240,8 @@ export function templateErrors(content: string, metadata: TemplateMetadata): Def
   return errors;
 }
 
-export function agentErrors(extensions: Readonly<Record<string, unknown>> | undefined, frameworks: readonly string[], risks: readonly string[]): DefinitionError[] {
-  const errors: DefinitionError[] = [];
+export function agentErrors(extensions: Readonly<Record<string, unknown>> | undefined, frameworks: readonly string[], risks: readonly string[], metadata: object = {}): DefinitionError[] {
+  const errors = agentValues(metadata, risks);
   // Validate decision framework
   if (extensions?.decisionFramework && !frameworks.includes(extensions.decisionFramework as string)) {
     errors.push({
@@ -226,7 +251,7 @@ export function agentErrors(extensions: Readonly<Record<string, unknown>> | unde
   }
 
   // Validate risk tolerance
-  if (extensions?.riskTolerance && !risks.includes(extensions.riskTolerance as string)) {
+  if (extensions?.riskTolerance && !validRisk(extensions.riskTolerance, risks)) {
     errors.push({
       field: 'extensions.riskTolerance', code: 'INVALID_RISK_TOLERANCE',
       message: `Invalid risk tolerance. Must be one of: ${risks.join(', ')}`
@@ -236,30 +261,50 @@ export function agentErrors(extensions: Readonly<Record<string, unknown>> | unde
   return errors;
 }
 
-export function memoryErrors(
-  retentionDays: number,
-  maxEntries: number,
-  limits: Pick<typeof MEMORY_CONSTANTS, 'MIN_RETENTION_DAYS' | 'MAX_RETENTION_DAYS' | 'MAX_ENTRIES_DEFAULT'>,
-): DefinitionError[] {
+const limitNames: Record<string, string> = {
+  maxMemoryMb: 'Memory limit', max_memory_mb: 'Memory limit', memoryMB: 'Memory limit',
+  maxExecutionTimeMs: 'Execution time limit', max_execution_time_ms: 'Execution time limit',
+  executionTimeMs: 'Execution time limit', maxConcurrent: 'Max concurrent',
+};
+
+export function resourceLimitErrors(limits: Record<string, unknown>): DefinitionError[] {
+  return Object.entries(limitNames).flatMap(([key, label]) => {
+    const value = limits[key];
+    if (value === undefined || (typeof value === 'number' && Number.isFinite(value) && value > 0)) return [];
+    return [{field: 'resourceLimits.' + key, code: 'INVALID_RESOURCE_LIMIT', message: label + ' must be a positive number'}];
+  });
+}
+
+export function ensembleValues(metadata: object): DefinitionError[] {
+  const fields = metadata as Record<string, unknown>;
   const errors: DefinitionError[] = [];
-  // Additional memory-specific validation
-
-  if (retentionDays < limits.MIN_RETENTION_DAYS || retentionDays > limits.MAX_RETENTION_DAYS) {
-    errors.push({
-      field: 'retentionDays', code: 'INVALID_RETENTION_DAYS',
-      message: `Retention days must be between ${limits.MIN_RETENTION_DAYS} and ${limits.MAX_RETENTION_DAYS}`,
-      severity: 'error'
-    });
+  for (const depth of [fields.maxNestingDepth, fields.max_nesting_depth]) {
+    if (depth !== undefined && (typeof depth !== 'number' || !Number.isInteger(depth) || depth < 1 || depth > ENSEMBLE_HARD_LIMITS.MAX_NESTING_DEPTH)) {
+      errors.push({field: 'maxNestingDepth', code: 'INVALID_NESTING_DEPTH', message: 'maxNestingDepth must be an integer between 1 and 10'});
+    }
   }
-
-  if (maxEntries < 1 || maxEntries > limits.MAX_ENTRIES_DEFAULT) {
-    errors.push({
-      field: 'maxEntries', code: 'INVALID_MAX_ENTRIES',
-      message: `Max entries must be between 1 and ${limits.MAX_ENTRIES_DEFAULT}`,
-      severity: 'error'
-    });
+  for (const limits of [fields.resourceLimits, fields.resource_limits]) {
+    if (limits && typeof limits === 'object') errors.push(...resourceLimitErrors(limits as Record<string, unknown>));
   }
+  return errors;
+}
 
+function agentValues(metadata: object, risks: readonly string[]): DefinitionError[] {
+  const {maxConcurrentGoals: max, riskTolerance, goal} = metadata as {
+    maxConcurrentGoals?: number; riskTolerance?: string; goal?: {parameters?: Array<{type?: string}>};
+  };
+  const errors: DefinitionError[] = [];
+  if (max !== undefined && !validGoalCount(max)) {
+    errors.push({field: 'maxConcurrentGoals', code: 'INVALID_MAX_CONCURRENT_GOALS', message: 'Invalid maximum concurrent goal count'});
+  }
+  if (riskTolerance !== undefined && !validRisk(riskTolerance, risks)) {
+    errors.push({field: 'riskTolerance', code: 'INVALID_RISK_TOLERANCE', message: 'Invalid risk tolerance'});
+  }
+  if (Array.isArray(goal?.parameters)) goal.parameters.forEach((parameter, index) => {
+    if (parameter?.type !== undefined && !validParameterType('agent', parameter.type)) {
+      errors.push({field: `goal.parameters[${index}].type`, code: 'INVALID_GOAL_PARAMETER_TYPE', message: 'Invalid goal parameter type'});
+    }
+  });
   return errors;
 }
 

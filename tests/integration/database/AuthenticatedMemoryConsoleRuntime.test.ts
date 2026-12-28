@@ -1,7 +1,7 @@
 /** Compiled cookie routes; seeded sessions and external mount evidence are fixture assertions, not login qualification. */
 import { describe, expect, it } from '@jest/globals';
 import { randomUUID } from 'node:crypto';
-import { ownedAuthenticated } from './fixtures/authenticated-memory-runtime.js';
+import { waitingForMemoryOwner, ownedAuthenticated } from './fixtures/authenticated-memory-runtime.js';
 import { consoleRuntime } from './fixtures/authenticated-memory-console.js';
 import { decodeMemoryCandidate } from '../../../src/storage/DatabaseMemoryCandidateEnvelope.js';
 import type { MemoryUpdateCandidate } from '../../../src/storage/MemoryHeadUpdateAdapter.js';
@@ -91,10 +91,7 @@ required('actual compiled guarded console cookie routes', () => {
         let ownerWait = false; const deadline = Date.now() + 15000;
         while (Date.now() < deadline) {
           prepared = await f.maintenance`SELECT envelope,digest,status,committed_token FROM public.memory_candidate_handoffs`;
-          const wait = await f.maintenance`SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks l
-            JOIN pg_catalog.pg_stat_activity a USING(pid) WHERE a.datname=current_database()
-            AND NOT l.granted AND l.locktype='transactionid' AND a.query ILIKE '%update%elements%') AS owner_wait`;
-          ownerWait = wait[0].owner_wait; if (prepared.length === 2 && ownerWait) break;
+          ownerWait = await waitingForMemoryOwner(f); if (prepared.length === 2 && ownerWait) break;
           await new Promise(resolve => setTimeout(resolve, 20));
         }
         expect(prepared).toHaveLength(2); expect(ownerWait).toBe(true);
