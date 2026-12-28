@@ -1,5 +1,7 @@
 # DollhouseMCP: LLM Quick Reference
 
+When creating or editing a memory, set `metadata.retentionDays` to whole days (1–999999), or set `metadata.retention_policy.default` to `"30 days"` or `"permanent"`. A change affects new entries only. Automatic cleanup is configured separately.
+
 This document is written for you, the AI assistant. If you have DollhouseMCP connected as an MCP server, this is what you need to know to use it effectively.
 
 ---

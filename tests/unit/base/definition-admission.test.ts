@@ -1,3 +1,5 @@
+import { IntrospectionResolver } from '../../../src/handlers/mcp-aql/IntrospectionResolver.js';
+import { BASE_OPERATION_REGISTRY } from '../../../src/handlers/mcp-aql/OperationRegistry.js';
 import { definitionRefusals, refusalDisplays } from '../../helpers/definitionRefusals.js';
 import { pullFailureDetail } from '../../../src/handlers/PortfolioPullError.js';
 import { expect, it } from '@jest/globals';
@@ -88,10 +90,10 @@ it('reports agent rules without the state size or selection values', () => {
 
 it('reports memory rules without the supplied limits or measured size', () => {
   const memory = new Memory(metadata, service);
-  Object.assign(memory.metadata, {retentionDays: -987654});
+  Object.assign(memory.metadata, {retentionDays: -987654, maxEntries: -987654});
   const content = 'x'.repeat(1048599);
-  Object.assign(memory, {maxEntries: -987654, entries: new Map([['PrivateId', {content}]])});
-  verifyBoth(memory, ['INVALID_RETENTION_DAYS', 'INVALID_MAX_ENTRIES'], ['MEMORY_TOO_LARGE'], content.length);
+  Object.assign(memory, {entries: new Map([['PrivateId', {content}]])});
+  verifyBoth(memory, ['INVALID_MAX_ENTRIES', 'INVALID_RETENTION_DAYS'], ['MEMORY_TOO_LARGE'], content.length);
 });
 
 it('keeps both graph issue locations through a copy without naming members', () => {
@@ -109,4 +111,51 @@ it('does not publish an unfamiliar diagnostic', () => {
   const refusal = new ElementRequestValidationError(['Private'], [{path: 'content', reason: 'definition_invalid',
     validationCode: 'UNKNOWN', message: 'PrivateValue'}]);
   expect(pullFailureDetail(refusal)).toBe(': content — The definition did not pass validation. This definition was not saved.');
+});
+
+it.each(['create_element', 'edit_element'])('renders the retention grammar in %s help', name => {
+  const help = JSON.stringify(IntrospectionResolver.resolve({query: 'operations', name}, BASE_OPERATION_REGISTRY));
+  expect(help).toContain('retentionDays');
+  expect(help).toContain('whole days');
+  expect(help).toContain('retention_policy.default');
+  expect(help).not.toMatch(/retentionDays.{0,12}30d/u);
+});
+
+it('keeps agent goal count bounded at the element even after construction', () => {
+  const agent = new Agent({...metadata, maxConcurrentGoals: 50}, service);
+  expect(agent.definitionErrors()).toEqual([]);
+  Object.assign(agent.metadata, {maxConcurrentGoals: 51});
+  expect(agent.definitionErrors()).toContainEqual(expect.objectContaining({field: 'maxConcurrentGoals'}));
+  expect(agent.validate().valid).toBe(false);
+  expect(() => new Agent({...metadata, maxConcurrentGoals: 51}, service)).toThrow('maxConcurrentGoals');
+});
+
+it.each([
+  [{riskTolerance: 'unknown'}, 'riskTolerance'],
+  [{goal: {parameters: [{name: 'topic', type: 'date'}]}}, 'goal.parameters[0].type'],
+] as const)('checks the edited agent declaration %j', (patch, field) => {
+  const agent = new Agent(metadata, service);
+  Object.assign(agent.metadata, patch);
+  expect(agent.definitionErrors()).toContainEqual(expect.objectContaining({field}));
+  expect(agent.validate().valid).toBe(false);
+});
+
+it.each([Number.NaN, Infinity, '30', -1, 101])('refuses skill proficiency %p on direct mutation', value => {
+  const skill = new Skill(metadata, 'Instructions', service);
+  Object.assign(skill.metadata, {proficiency_level: value});
+  expect(skill.definitionErrors()).toContainEqual(expect.objectContaining({field: 'proficiency_level'}));
+  expect(skill.validate().valid).toBe(false);
+});
+
+it('rejects an unsupported parameter type on the skill itself', () => {
+  const skill = new Skill(metadata, 'Instructions', service);
+  Object.assign(skill.metadata, {parameters: [{name: 'prompt', type: 'date'}]});
+  expect(skill.definitionErrors()).toContainEqual(expect.objectContaining({field: 'parameters[0].type'}));
+  expect(skill.validate().valid).toBe(false);
+});
+
+it.each([0, -1, 1.1, 11, Number.NaN])('does not replace an explicitly invalid depth %p with the host default', value => {
+  const ensemble = new Ensemble({...metadata, maxNestingDepth: value}, [], service);
+  expect(ensemble.definitionErrors()).toContainEqual(expect.objectContaining({field: 'maxNestingDepth'}));
+  expect(ensemble.validate().valid).toBe(false);
 });

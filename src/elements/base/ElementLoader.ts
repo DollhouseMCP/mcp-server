@@ -55,7 +55,7 @@ export interface ElementLoaderHost<T extends IElement> {
 // records the failure again. Bound namespace churn without retaining every user.
 export const MAX_LOAD_FAILURE_NAMESPACES = 128;
 
-export type DefinitionAdmission = (type: string, content: string, reference: string, attempt?: SaveAttemptWitness) => Promise<void>;
+export type DefinitionAdmission = (type: string, content: string, reference: string, attempt?: SaveAttemptWitness, stored?: boolean) => Promise<void>;
 
 export type ReaderObserver = (stage: 'agent-file-size' | 'frontmatter') => void;
 export interface ReconstructionOptions {
@@ -95,14 +95,14 @@ function refusalField(error: unknown, checkingSize: boolean): ReturnType<typeof 
 }
 
 export async function assertDefinitionReadable<T extends IElement>(host: DefinitionReader<T>, content: string,
-  reference: string, attempt: SaveAttemptWitness = {}): Promise<void> {
+  reference: string, attempt: SaveAttemptWitness = {}, stored = false): Promise<void> {
   let validating = false;
   let checkingSize = false;
   try {
     // Read the text as UTF-8 storage returns it, with unpaired surrogates replaced by U+FFFD.
     await withOrdinaryReadPolicy(async () => {
       const element = await reconstructDefinition(host, Buffer.from(content).toString(), reference, {
-        trial: true, quietMemory: true, captureReadSnapshot: false, suppressLoadPolicy: true,
+        stored, trial: true, quietMemory: true, captureReadSnapshot: false, suppressLoadPolicy: true,
         observe: stage => { checkingSize = stage === 'agent-file-size'; },
       });
       validating = true;
@@ -282,8 +282,8 @@ export class ElementLoader<T extends IElement> {
     }
   }
 
-  assertDefinitionReadable(content: string, reference: string, attempt?: SaveAttemptWitness): Promise<void> {
-    return assertDefinitionReadable(this.host, content, reference, attempt);
+  assertDefinitionReadable(content: string, reference: string, attempt?: SaveAttemptWitness, stored = false): Promise<void> {
+    return assertDefinitionReadable(this.host, content, reference, attempt, stored);
   }
 
   /** Hydrate a same-read snapshot completely without reading storage or publishing cache state. */

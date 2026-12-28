@@ -350,6 +350,34 @@ describe('Memory manager upgrade obligations', () => {
     await validator.dispose();
   }));
 
+  it('refuses an invalid append before dispatch and a late value refusal before publication', () => owned(async (manager, lifecycle, memory) => {
+    await memory.addEntry('Original');
+    await manager.save(memory);
+    const handler = new MemorySaveHandler({memoryManager: manager, memoryUpgradeLifecycle: lifecycle} as
+      ConstructorParameters<typeof MemorySaveHandler>[0], name => name);
+    const params = {element_name: memory.metadata.name, content: 'Rejected'};
+    const refusal = refusedElementContent({path: 'metadata.maxEntries', reason: 'definition_invalid', message: 'Invalid maxEntries'});
+    const dispatch = jest.spyOn(manager, 'saveUnacknowledgedAppend');
+    const gate = jest.spyOn(manager, 'assertPersistable').mockRejectedValueOnce(refusal);
+    try {
+      await expect(handler.dispatch('addEntry', params)).rejects.toThrow('maxEntries');
+      expect(dispatch).not.toHaveBeenCalled();
+      const trial = refuseMemoryPublication(manager, refusal, text => text.includes('Rejected'));
+      try {
+        await expect(handler.dispatch('addEntry', params)).rejects.toThrow('maxEntries');
+        await handler.flushPendingSaves();
+        expect(dispatch).toHaveBeenCalledTimes(1);
+        expect(handler.hasRetainedMemoryWork()).toBe(false);
+        expect(memory.getPolicyRemovedCount()).toBe(0);
+        expect(memory.getAllEntries().map(entry => entry.content)).toEqual(['Original']);
+      } finally { trial.mockRestore(); }
+    } finally {
+      gate.mockRestore();
+      dispatch.mockRestore();
+      await handler.dispose();
+    }
+  }));
+
   it('retains a refused clear for handler retry without creating upgrade debt', () => owned(async (manager, lifecycle, memory) => {
     await memory.addEntry('Durable until retry');
     await manager.save(memory);

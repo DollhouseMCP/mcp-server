@@ -14,12 +14,12 @@ retention_policy:
     - type: "important_marked"
       retention: "90 days"
     - type: "user_preferences"
-      retention: "perpetual"
+      retention: "permanent"
     - type: "task_context"
-      retention: "until_complete"
+      retention: "permanent"
     - type: "general_chat"
       retention: "7 days"
-privacy_level: "user-private"
+privacy_level: private
 searchable: true
 schema:
   conversation:

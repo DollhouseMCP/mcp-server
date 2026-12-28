@@ -23,6 +23,7 @@ import type { UserGitHubCredentialSource } from '../security/tokenManager.js';
 import { ContentValidator } from '../security/contentValidator.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { SecureYamlParser } from '../security/secureYamlParser.js';
+import { assertCurrentMemoryTarget } from '../elements/memories/storedMemoryValues.js';
 import { ElementType } from './types.js';
 import { PortfolioElementAdapter } from '../tools/portfolio/PortfolioElementAdapter.js';
 import { IFileOperationsService, isAbsentPathError } from '../services/FileOperationsService.js';
@@ -45,6 +46,7 @@ export interface SyncOperation {
 }
 
 export interface SyncResult {
+  skipped?: boolean;
   success: boolean;
   message: string;
   data?: any;
@@ -386,6 +388,11 @@ export class PortfolioSyncManager {
         return securityFailure;
       }
 
+      if (elementType === ElementType.MEMORY && target?.content && manager.matchesStoredSource(remoteContent, target.content)) {
+        assertCurrentMemoryTarget(target, await this.readLocalElementContent(manager, entry.name));
+        this.assertMemoryOperation();
+        return {success: true, skipped: true, message: 'Memory is already up to date'};
+      }
       const conflictResult = this.resolveDownloadConflict({
         elementName,
         elementType,
@@ -530,7 +537,7 @@ export class PortfolioSyncManager {
     const localHash = createHash('sha256').update(localContent).digest('hex');
     const remoteHash = createHash('sha256').update(remoteContent).digest('hex');
     if (localHash === remoteHash) {
-      return { success: true, message: `Element '${elementName}' is already up to date` };
+      return { success: true, skipped: true, message: `Element '${elementName}' is already up to date` };
     }
     if (!config.sync.individual.require_confirmation || force) {
       return null;
@@ -958,10 +965,10 @@ export class PortfolioSyncManager {
     try {
       const result = await this.downloadElement(element.name, element.type, undefined, true, token);
       this.assertMemoryOperation();
-      if (result.success) {
-        results.downloaded.push(element.name);
-      } else if (result.message?.includes('already up to date')) {
+      if (result.skipped) {
         results.skipped.push(element.name);
+      } else if (result.success) {
+        results.downloaded.push(element.name);
       } else {
         results.failed.push({ name: element.name, error: result.message || 'Unknown error' });
       }

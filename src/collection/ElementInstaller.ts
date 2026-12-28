@@ -1,3 +1,4 @@
+import { prepareStoredMemory } from '../elements/memories/storedMemoryValues.js';
 import { DefinitionCommittedReadbackError } from '../elements/base/DefinitionCommittedReadbackError.js';
 /**
  * Install AI customization elements from collection with source priority support
@@ -827,11 +828,11 @@ export class ElementInstaller {
     this.assertMutationType(elementType);
 
     // STEP 1: FETCH CONTENT INTO MEMORY (NO DISK OPERATIONS YET)
-    const content = await this.fetchCollectionContent(sanitizedPath);
+    const content = await this.fetchCollectionContent(sanitizedPath, elementType);
     this.assertMutationType(elementType);
 
     // STEP 2: PERFORM ALL VALIDATION BEFORE ANY DISK OPERATIONS
-    await this.managerLookup.managerFor(elementType).validateDefinitionRequest(content, {kind: 'create'}, 'authoring');
+    await this.managerLookup.managerFor(elementType).validateDefinitionRequest(content, {kind: 'create'}, 'stored');
     const { sanitizedContent, metadata } = this.validateCollectionElement(elementType, content);
 
     // STEP 3: PREPARE FILE PATH AND CHECK EXISTENCE
@@ -882,10 +883,10 @@ export class ElementInstaller {
   async fetchAndValidate(collectionPath: string): Promise<CollectionFetchAndValidateResult> {
     const sanitizedPath = validatePath(collectionPath);
     const elementType = this.resolveCollectionElementType(sanitizedPath);
-    const raw = await this.fetchCollectionContent(sanitizedPath);
+    const raw = await this.fetchCollectionContent(sanitizedPath, elementType);
     this.assertMemoryOperation();
 
-    await this.managerLookup.managerFor(elementType).validateDefinitionRequest(raw, {kind: 'create'}, 'authoring');
+    await this.managerLookup.managerFor(elementType).validateDefinitionRequest(raw, {kind: 'create'}, 'stored');
 
     if (elementType === ElementType.MEMORY) {
       return this.validateCollectionMemory(elementType, raw);
@@ -997,7 +998,7 @@ export class ElementInstaller {
    * @throws Error if fetch fails or size exceeds limits
    * @private
    */
-  private async fetchCollectionContent(sanitizedPath: string): Promise<string> {
+  private async fetchCollectionContent(sanitizedPath: string, elementType: ElementType): Promise<string> {
     const url = `${this.baseUrl}/${sanitizedPath}`;
     const data = await this.githubClient.fetchFromGitHub(url);
     this.assertMemoryOperation();
@@ -1012,7 +1013,10 @@ export class ElementInstaller {
     }
 
     // Decode Base64 content into memory only
-    return Buffer.from(data.content, 'base64').toString('utf-8');
+    const decoded = Buffer.from(data.content, 'base64').toString('utf-8');
+    if (elementType !== ElementType.MEMORY) return decoded;
+    validateContentSize(decoded, SECURITY_LIMITS.MAX_PERSONA_SIZE_BYTES);
+    return prepareStoredMemory(decoded);
   }
 
   /**
@@ -1187,9 +1191,9 @@ export class ElementInstaller {
     const sanitizedPath = validatePath(collectionPath);
     const elementType = this.validateAndExtractElementType(sanitizedPath);
     this.assertMutationType(elementType);
-    const content = await this.fetchCollectionContent(sanitizedPath);
+    const content = await this.fetchCollectionContent(sanitizedPath, elementType);
     this.assertMutationType(elementType);
-    await this.managerLookup.managerFor(elementType).validateDefinitionRequest(content, {kind: 'create'}, 'authoring');
+    await this.managerLookup.managerFor(elementType).validateDefinitionRequest(content, {kind: 'create'}, 'stored');
     const { sanitizedContent, metadata } = this.validateCollectionElement(elementType, content);
 
     const sourceUrl = `github://DollhouseMCP/collection/${sanitizedPath}`;

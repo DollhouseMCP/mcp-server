@@ -111,6 +111,58 @@ describe('MemoryManager - Seed Installation', () => {
     await memoryManager.dispose();
   });
 
+  it.each(['conversation-history', 'project-context', 'learning-progress', 'github-label-correction-memory'])(
+    'loads the shipped %s memory and preserves its intended retention', async file => {
+      const source = await fs.readFile(path.join(__dirname, '../../data/memories', file + '.yaml'), 'utf8');
+      const memory = await memoryManager.importElement(source);
+      const conversation = file === 'conversation-history';
+      expect(memory.metadata).toMatchObject({retentionDays: conversation ? 30 : 999999, privacyLevel: 'private'});
+      expect(memory.getOnFullPolicy()).toBe(conversation ? 'evict_oldest' : 'error');
+      expect(source).not.toMatch(/retention: "(?:1 year|6 months|until_complete)"/u);
+      expect(source).toContain('privacy_level: private');
+      if (conversation) {
+        const old = source.replace('privacy_level: private', 'privacy_level: confidential');
+        const target = path.join(memoriesDir, 'conversation-history.yaml');
+        await fs.writeFile(target, old);
+        const installed = await memoryManager.load('conversation-history.yaml');
+        expect(installed.getOnFullPolicy()).toBe('evict_oldest');
+        expect(installed.metadata.retentionDays).toBe(30);
+        expect(await fs.readFile(target, 'utf8')).toBe(old);
+      }
+    });
+
+  it.each(['.nan', '-3'])('checks capacity %s before replacing the installed seed', async capacity => {
+    const files = memoryManager['fileOperations'];
+    const read = files.readFile.bind(files);
+    const target = path.join(memoriesDir, 'system', SEED_MEMORY_FILE);
+    const old = 'name: ' + SEED_MEMORY_NAME + '\ndescription: Installed seed\nentries: []\n';
+    await fs.mkdir(path.dirname(target), {recursive: true});
+    await fs.writeFile(target, old);
+    const shipped = ['---', 'name: ' + SEED_MEMORY_NAME, 'description: New seed', 'extra: 9007199254740993', 'maxEntries: ' + capacity,
+      'privacy_level: unknown', 'retentionDays: "30"', 'entries: []', '---', 'New shipped body'].join('\n');
+    const source = jest.spyOn(files, 'readFile').mockImplementation((file, options) =>
+      file.includes('seed-elements') ? Promise.resolve(shipped) : read(file, options));
+    const save = jest.spyOn(memoryManager, 'save');
+    try {
+      await memoryManager.installSeedMemories();
+      expect(source.mock.calls.some(([file]) => file.includes('seed-elements'))).toBe(true);
+      const bytes = await fs.readFile(target, 'utf8');
+      if (capacity === '-3') {
+        expect(save).not.toHaveBeenCalled();
+        expect(bytes).toBe(old);
+      } else {
+        expect(save).toHaveBeenCalledTimes(1);
+        expect(bytes).toContain('New shipped body');
+        expect(bytes).toContain('maxEntries: 1000');
+        expect(bytes).toContain('privacyLevel: private');
+        expect(bytes).toContain('retentionDays: 30');
+      }
+    } finally {
+      source.mockRestore();
+      save.mockRestore();
+    }
+  });
+
   describe('installSeedMemories', () => {
     it('skips installation on an unclassified ENOENT instead of treating it as proven absence', async () => {
       const cause = Object.assign(new Error('Auxiliary dependency missing'), { code: 'ENOENT' });

@@ -1164,6 +1164,11 @@ posix('guarded console canonical runtime configuration', () => {
         });
         const patch = content ? {content: yaml.dump({...original, metadata: {...original.metadata, ...supplied}})} : {metadata: supplied};
         const response = await service.updateElement(request(patch, before.headers!.ETag), 'memories', 'owned-memory');
+        if (supplied.maxEntries > MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT) {
+          expect(response.status).toBe(422);
+          expect(yaml.load((await f.owners.readHeadSnapshot('head.yaml')).content, {schema: yaml.JSON_SCHEMA})).toEqual(original);
+          return;
+        }
         expect(response.status).toBe(200);
         expect(source).toBeDefined(); expect(source!.serialize()).toBe(sourceState);
         const persisted = yaml.load((await f.owners.readHeadSnapshot('head.yaml')).content, {schema: yaml.JSON_SCHEMA}) as typeof original;
@@ -1594,8 +1599,8 @@ posix('guarded console finite replacement limits', () => {
     ['invalid', {}].map(value => ({field, content, value})))))('refuses nonfinite effective $field=$value content=$content before dispatch', async ({field, content, value}) => {
     const diagnostic = new Memory({name: 'Numeric diagnostic', [field]: value} as unknown as MemoryMetadata, new MetadataService());
     expect(Number.isFinite(Number((diagnostic.metadata as MemoryMetadata)[field as 'maxEntries' | 'retentionDays']))).toBe(false);
-    expect(diagnostic.validate().valid).toBe(true); // Existing ordinary validation remains unchanged.
-    if (field === 'maxEntries') expect(JSON.parse(diagnostic.serialize()).metadata.maxEntries).toBeNull();
+    expect(diagnostic.validate().valid).toBe(false);
+    expect(diagnostic.metadata).toMatchObject({[field]: value});
     const f = await tagBoundaryFixture();
     try {
       const body = content ? {content: yaml.dump({metadata: {[field]: value}, entries: f.definition.entries})} : {metadata: {[field]: value}};
@@ -1606,7 +1611,7 @@ posix('guarded console finite replacement limits', () => {
   it.each([false, true].flatMap(content => [
     {label: 'finite', metadata: {maxEntries: 2, retentionDays: 365, onFull: 'error'}, max: 2, retention: 365},
     {label: 'numeric entry string', metadata: {maxEntries: '2', retention_policy: {default: '7 days'}, onFull: 'error'}, max: 2, retention: 7},
-    {label: 'numeric retention string', metadata: {maxEntries: 2, retentionDays: '7', onFull: 'error'}, max: 2, retention: '7'},
+    {label: 'numeric retention string', metadata: {maxEntries: 2, retentionDays: '7', onFull: 'error'}, max: 2, retention: 7},
     {label: 'clamp', metadata: {maxEntries: 20000, retentionDays: 365}, max: MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT, retention: 365},
     {label: 'null defaults', metadata: {maxEntries: null, retentionDays: null}, max: MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT, retention: MEMORY_CONSTANTS.DEFAULT_RETENTION_DAYS},
     {label: 'zero defaults', metadata: {maxEntries: 0, retentionDays: 0}, max: MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT, retention: MEMORY_CONSTANTS.DEFAULT_RETENTION_DAYS},
@@ -1615,6 +1620,11 @@ posix('guarded console finite replacement limits', () => {
     const f = await tagBoundaryFixture();
     try {
       const response = await f.update(content ? {content: yaml.dump({metadata, entries: f.definition.entries})} : {metadata});
+      if (Object.hasOwn(metadata, 'maxEntries') && metadata.maxEntries !== 2) {
+        expect(response.status).toBe(422);
+        await f.refused();
+        return;
+      }
       await f.coherent(response, ['original']);
       const raw = yaml.load((await f.owners.readHeadSnapshot('head.yaml')).content) as {metadata: MemoryMetadata};
       expect(raw.metadata.maxEntries).toBe(max); expect(raw.metadata.retentionDays).toBe(retention);
@@ -1622,15 +1632,11 @@ posix('guarded console finite replacement limits', () => {
       const reload = await f.manager.load('head.yaml');
       expect((reload.metadata as MemoryMetadata).maxEntries).toBe(max);
       expect((reload.metadata as MemoryMetadata).retentionDays).toBe(retention);
-      if (retention === '7') {
-        // Preserve the established string-addition expiry behavior, not a new seven-day policy.
-        const ordinary = new Memory({name: 'Ordinary retention control', retentionDays: retention} as unknown as MemoryMetadata, new MetadataService());
-        const control = await ordinary.addEntry('Ordinary expiry');
-        const actual = await reload.addEntry('Reload expiry');
-        expect(actual.expiresAt).toBeInstanceOf(Date);
-        expect(actual.expiresAt!.getTime()).toBeGreaterThan(Date.now());
-        expect(actual.expiresAt!.toISOString().slice(0, 10)).toBe(control.expiresAt!.toISOString().slice(0, 10));
-        expect((reload.metadata as MemoryMetadata).retentionDays).toBe('7');
+      if (retention === 7) {
+        const entry = await reload.addEntry('Reload expiry');
+        const expected = new Date(entry.timestamp);
+        expected.setDate(expected.getDate() + 7);
+        expect(Math.abs(entry.expiresAt!.getTime() - expected.getTime())).toBeLessThan(1000);
       }
       if (max === 2) {
         await publication.addEntry('Capacity second'); await expect(publication.addEntry('Capacity overflow')).rejects.toThrow('full'); expect(publication.getEntries().size).toBe(2);
@@ -1794,6 +1800,104 @@ posix('guarded console legacy raw-name identity', () => {
       await expect(manager.findGuardedMemoryForUpdate('rd', USER)).rejects.toMatchObject({code: 'EHEADCONFLICT'});
       expect(save).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled(); expect(await f.owners.readHeadSnapshot('head.yaml')).toEqual(before);
     } finally {await f.cleanup();}
+  });
+});
+
+posix('guarded memory import publication', () => {
+  async function preview() {
+    const f = await fixture({}, undefined, false, raw => raw.replace('maxEntries: 1000', 'maxEntries: 1.5'));
+    try {
+      const {manager} = f.makeManager();
+      const store = consoleStore(manager);
+      const existing = await store.findImportTarget(USER, 'memories', 'owned-memory');
+      const before = await f.owners.readHeadSnapshot('head.yaml');
+      expect(before.content).toContain('maxEntries: 1.5');
+      const source = yaml.load(before.content) as {entries: unknown[]};
+      const input = {
+        userId: USER, name: 'owned-memory', type: 'memories' as const, displayName: null,
+        metadata: {description: 'Imported definition', maxEntries: 0, privacy_level: 'unknown'},
+        content: yaml.dump({entries: source.entries}), tags: ['original'], now: new Date(),
+      };
+      const write = jest.spyOn(f.owners, 'updateOwnedHead');
+      const prepare = jest.spyOn(manager, 'prepareGuardedMemoryReplacement');
+      const plan = await store.prepareImport(input, existing, false);
+      expect(write).not.toHaveBeenCalled();
+      expect(await f.owners.readHeadSnapshot('head.yaml')).toEqual(before);
+      return {f, manager, store, input, existing: existing!, before, write, prepare, plan};
+    } catch (error) {
+      await f.cleanup();
+      throw error;
+    }
+  }
+
+  it('submits the admitted bytes once and returns the hash used by the next update', async () => {
+    const {f, store, plan, input, write, prepare} = await preview();
+    try {
+      input.metadata.description = 'Not admitted';
+      const published = await plan.publish();
+      const fresh = await f.owners.readHeadSnapshot('head.yaml');
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(fresh.content).toContain('Imported definition');
+      expect(fresh.content).toContain('maxEntries: 1000');
+      expect(fresh.content).toContain('privacyLevel: private');
+      expect(plan.storageBytes).toBe(Buffer.byteLength(fresh.content));
+      const hash = createHash('sha256').update(fresh.content).digest('hex');
+      expect(published?.contentHash).toBe(hash);
+      expect(published?.content).toEqual((await store.findByName(USER, 'memories', 'owned-memory'))?.content);
+      await store.update({userId: USER, type: 'memories', canonicalName: 'owned-memory',
+        expectedContentHash: hash, expectedVersion: 1, metadata: {description: 'Follow up'}, now: new Date()});
+      expect(write).toHaveBeenCalledTimes(2);
+      expect((await f.owners.readHeadSnapshot('head.yaml')).content).toContain('Follow up');
+    } finally { await f.cleanup(); }
+  });
+
+  it.each(['owner', 'target', 'admitted bytes'])('prevents publication after a change of %s', async drift => {
+    const {f, store, plan, existing, write, prepare} = await preview();
+    try {
+      if (drift === 'owner') f.setTenant(randomUUID());
+      if (drift === 'target') {
+        await store.update({userId: USER, type: 'memories', canonicalName: existing.canonicalName,
+          expectedContentHash: existing.contentHash, expectedVersion: 1, metadata: {description: 'Other writer', maxEntries: 50}, now: new Date()});
+      }
+      if (drift === 'admitted bytes') {
+        const candidate = await prepare.mock.results[0].value;
+        candidate.metadata.description = 'Changed after preview';
+      }
+      write.mockClear();
+      await expect(plan.publish()).rejects.toThrow();
+      expect(write).not.toHaveBeenCalled();
+      f.setTenant(USER);
+      const fresh = await f.owners.readHeadSnapshot('head.yaml');
+      expect(fresh.content).toContain(drift === 'target' ? 'Other writer' : 'Original description');
+    } finally { await f.cleanup(); }
+  });
+});
+
+posix('guarded console memory repair', () => {
+  it.each(['storageBackend', 'storage_backend'])('repairs the opposite spelling with %s', async key => {
+    const f = await fixture({}, undefined, false, raw => {
+      const doc = yaml.load(raw) as {metadata: Record<string, unknown>};
+      delete doc.metadata.storageBackend;
+      doc.metadata[key === 'storageBackend' ? 'storage_backend' : 'storageBackend'] = 'invalid';
+      return yaml.dump(doc);
+    });
+    try {
+      const store = consoleStore(f.makeManager().manager);
+      const before = (await store.findByName(USER, 'memories', 'owned-memory'))!;
+      const input = {userId: USER, type: 'memories' as const, canonicalName: 'owned-memory',
+        expectedVersion: 1, expectedContentHash: before.contentHash, now: new Date()};
+      const original = await f.owners.readHeadSnapshot('head.yaml');
+      await expect(store.update({...input, metadata: {description: 'Unrelated'}})).rejects.toThrow();
+      expect(await f.owners.readHeadSnapshot('head.yaml')).toEqual(original);
+      const updated = await store.update({...input, metadata: {[key]: 'indexed'}});
+      expect(updated?.contentHash).not.toBe(before.contentHash);
+      const after = await f.makeManager().manager.findGuardedMemoryForUpdate('owned-memory', USER);
+      expect(after!.memory.metadata.storageBackend).toBe('indexed');
+      expect(after!.content).toContain('Original entry');
+    } finally {
+      await f.cleanup();
+    }
   });
 });
 
@@ -2001,7 +2105,7 @@ posix('guarded console existing-owner UPDATE', () => {
   it.each([false, true].flatMap(body => [false, true].flatMap(missingId => [false, true].map(echo => ({body, missingId, echo})))))('edits frontmatter through the console service body=$body missingId=$missingId echoedContent=$echo', async ({body, missingId, echo}) => {
       const markdown = body ? '# Route memory\n\nPreserved Markdown body.' : '';
       let rawDefinition: Record<string, unknown> = {};
-      const f = await fixture({version: '3.4.5'}, undefined, false, raw => {
+      const f = await fixture({version: '3.4.5', maxEntries: 8}, undefined, false, raw => {
         const definition = yaml.load(raw, {schema: yaml.JSON_SCHEMA}) as {metadata: Record<string, unknown>};
         definition.metadata.custom = {value: 'route retained'};
         if (missingId) delete definition.metadata.unique_id;
@@ -2025,13 +2129,14 @@ posix('guarded console existing-owner UPDATE', () => {
         const stale = await service.updateElement(request({metadata: {description: 'Stale route'}}, '"sha256:stale"'), 'memories', 'owned-memory');
         expect(stale.status).toBe(412); expect(save).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled();
         expect(await f.owners.readHeadSnapshot('head.yaml')).toEqual(initialSnapshot);
-        const first = await service.updateElement(request({display_name: null, metadata: {description: 'First route edit'}, tags: ['route'],
+        const first = await service.updateElement(request({display_name: null, metadata: {description: 'First route edit', max_entries: 12}, tags: ['route'],
           ...(echo ? {content: original.content} : {})}, get.headers!.ETag), 'memories', 'owned-memory');
         expect(first.status).toBe(200);
         const initialContent = yaml.load(original.content, {schema: yaml.JSON_SCHEMA}) as {metadata: Record<string, unknown>; entries: unknown[]};
         expect(Array.isArray(initialContent.entries)).toBe(true);
         if (missingId) expect(initialContent.metadata).not.toHaveProperty('unique_id');
         const firstRaw = yaml.load((await f.owners.readHeadSnapshot('head.yaml')).content, {schema: yaml.JSON_SCHEMA}) as {metadata: Record<string, unknown>; entries: Array<{id: string; content: string}>};
+        expect(firstRaw.metadata.maxEntries).toBe(12);
         const persistedId = firstRaw.metadata.unique_id;
         expect(typeof persistedId).toBe('string');
         if (!missingId) expect(persistedId).toBe((rawDefinition.metadata as Record<string, unknown>).unique_id);
@@ -2063,6 +2168,25 @@ posix('guarded console existing-owner UPDATE', () => {
         expect(await f.owners.readHeadSnapshot('head.yaml')).toEqual(secondSnapshot);
       } finally {await f.cleanup();}
     });
+
+  it.each([false, true])('compares the first empty frontmatter readback with the editable projection wrapped=%s', async wrapped => {
+    const f = await fixture({maxEntries: 8}, undefined, false, raw => {
+      const {metadata, ...other} = yaml.load(raw) as {metadata: Record<string, unknown>};
+      return '---\n' + yaml.dump(wrapped ? {metadata, ...other} : {...metadata, ...other}) + '---\n';
+    });
+    try {
+      const {manager} = f.makeManager();
+      const store = consoleStore(manager);
+      const read = (await store.findByName(USER, 'memories', 'owned-memory'))!;
+      expect(read.content).toContain('maxEntries: 8');
+      const raw = (await f.owners.readHeadSnapshot('head.yaml')).content;
+      expect(read.contentHash).toBe(createHash('sha256').update(raw).digest('hex'));
+      await store.update({userId: USER, type: 'memories', canonicalName: 'owned-memory', expectedVersion: 1,
+        now: new Date(), expectedContentHash: read.contentHash, content: read.content, metadata: {max_entries: 12}});
+      manager.clearCache();
+      expect((await manager.load('head.yaml')).metadata.maxEntries).toBe(12);
+    } finally {await f.cleanup();}
+  });
 
   it.each([{entries: null}, {entries: [{content: 'Malformed raw entry'}]}])('retains malformed frontmatter entries through service editing projection: $entries', async ({entries}) => {
     const f = await fixture({}, undefined, false, raw => {
@@ -2305,7 +2429,7 @@ posix('guarded console existing-owner UPDATE', () => {
     } finally {await f.cleanup();}
   });
 
-  it.each([false, true])('keeps legacy config precedence in the committed publication for full replacement=%s', async fullReplacement => {
+  it.each([false, true])('repairs legacy config aliases in the committed publication for full replacement=%s', async fullReplacement => {
     let originalEntries: unknown[] = [];
     const f = await fixture({maxEntries: 3, onFull: 'error'}, undefined, false, raw => {
       const definition = yaml.load(raw) as Record<string, unknown> & {metadata: Record<string, unknown>; entries: unknown[]};
@@ -2323,24 +2447,24 @@ posix('guarded console existing-owner UPDATE', () => {
       const content = fullReplacement ? yaml.dump({metadata: {description: 'Structured legacy edit'}, entries: originalEntries}) : undefined;
       const response = await store.update({userId: USER, type: 'memories', canonicalName: 'owned-memory', expectedVersion: 1,
         expectedContentHash: before!.contentHash, now: new Date(), content, metadata: {description: 'Legacy edit',
-          storageBackend: 'memory', privacyLevel: 'public', retentionDays: 99}});
+          storage_backend: 'memory', privacy_level: 'public', retention_days: 99}});
       const publication = manager.cached('head.yaml')!;
       expect(publication).toBeDefined();
-      expect(publication.metadata).toMatchObject({storageBackend: 'file', privacyLevel: 'sensitive', retentionDays: 7,
-        storage_backend: 'file', privacy_level: 'sensitive', retention_policy: {default: '7 days', custom: 'retained'},
+      expect(publication.metadata).toMatchObject({storageBackend: 'memory', privacyLevel: 'public', retentionDays: 99,
+        retention_policy: {custom: 'retained'},
         custom: {nested: {value: 'unknown metadata retained'}}, maxEntries: 3, onFull: 'error'});
       expect(publication.instructions).toBe('Original instructions');
       expect(publication.extensions).toEqual({nested: {value: 'original'}});
       expect([...publication.getEntries().values()]).toEqual([...source.getEntries().values()]);
       expect(response!.metadata.unique_id).toBe(before!.metadata.unique_id);
-      expect(response!.metadata).toMatchObject({storageBackend: 'file', privacyLevel: 'sensitive', retentionDays: 7});
+      expect(response!.metadata).toMatchObject({storageBackend: 'memory', privacyLevel: 'public', retentionDays: 99});
       const next = await store.findByName(USER, 'memories', 'owned-memory');
       expect(next!.contentHash).toBe(response!.contentHash);
-      expect(next!.metadata).toMatchObject({storageBackend: 'file', privacyLevel: 'sensitive', retentionDays: 7});
+      expect(next!.metadata).toMatchObject({storageBackend: 'memory', privacyLevel: 'public', retentionDays: 99});
       const entry = await publication.addEntry('Added using committed runtime config');
-      expect(entry.privacyLevel).toBe('sensitive');
+      expect(entry.privacyLevel).toBe('public');
       const expectedExpiry = new Date(entry.timestamp);
-      expectedExpiry.setDate(expectedExpiry.getDate() + 7);
+      expectedExpiry.setDate(expectedExpiry.getDate() + 99);
       expect(Math.abs(entry.expiresAt!.getTime() - expectedExpiry.getTime())).toBeLessThan(1000);
       await publication.addEntry('Third entry stays within the original limit');
       await expect(publication.addEntry('Fourth entry must refuse')).rejects.toThrow('full');

@@ -1,3 +1,9 @@
+import { impreciseMemory, PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES } from '../../stores/IPortfolioElementStore.js';
+import { correctStoredMemory } from '../../../elements/memories/memoryValues.js';
+import { contentLoadIssue } from '../../../security/contentRejection.js';
+import { MEMORY_CONSTANTS } from '../../../elements/memories/constants.js';
+import { correctMemorySource, faithfulMemorySource } from '../../../elements/memories/storedMemoryValues.js';
+import { projectStoredMemory } from '../../stores/ManagerBackedPortfolioElementStore.js';
 import { definitionNameSpelling } from '../../../storage/ElementNameKeys.js';
 import { displayName, displayRefusal } from '../../../services/validation/definitionDisplay.js';
 import { visitSequentially } from '../../../utils/visitSequentially.js';
@@ -7,7 +13,7 @@ import * as yaml from 'js-yaml';
 
 import type { SessionContext } from '../../../context/SessionContext.js';
 import type { ContextTracker } from '../../../security/encryption/ContextTracker.js';
-import { SecureYamlParser } from '../../../security/secureYamlParser.js';
+import { matchFrontmatterFrame, SecureYamlParser } from '../../../security/secureYamlParser.js';
 import type { SessionActivationRegistry } from '../../../state/SessionActivationState.js';
 import {
   PortfolioElementUnreadableError,
@@ -58,6 +64,12 @@ interface GitHubContentFile {
   readonly path?: unknown;
   readonly sha?: unknown;
   readonly content?: unknown;
+}
+
+interface RefusedPulls {
+  identities: Set<string>;
+  paths: Set<string>;
+  first?: SyncDefinitionRefusal;
 }
 
 interface SyncCounters {
@@ -131,13 +143,9 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
       fetchImpl: this.fetchImpl,
     });
     const counters = emptyCounters();
+    const refused: RefusedPulls = {identities: new Set(), paths: new Set()};
     try {
-      if (job.direction === 'pull' || job.direction === 'bidirectional') {
-        await this.pullFromGitHub(job, client, counters);
-      }
-      if (job.direction === 'push' || job.direction === 'bidirectional') {
-        await this.pushToGitHub(job, client, counters);
-      }
+      await this.syncDirections(job, client, counters, refused);
     } catch (error) {
       if (error instanceof ElementReadError) return failedRead(job, counters, error);
       if (error instanceof SyncDefinitionRefusal) {
@@ -170,6 +178,13 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
     };
   }
 
+  private async syncDirections(job: PortfolioSyncJobRecord, client: GitHubPortfolioContentsClient,
+    counters: SyncCounters, refused: RefusedPulls): Promise<void> {
+    if (job.direction !== 'push') await this.pullFromGitHub(job, client, counters, refused);
+    if (job.direction !== 'pull') await this.pushToGitHub(job, client, counters, refused);
+    if (refused.first) throw refused.first;
+  }
+
   private async readLocal(userId: string, type: ConsolePortfolioElementType, name: string) {
     try {
       return await this.options.portfolioStore.findByName(userId, type, name);
@@ -182,31 +197,48 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
   private async pullFromGitHub(
     job: PortfolioSyncJobRecord,
     client: GitHubPortfolioContentsClient,
-    counters: SyncCounters,
+    counters: SyncCounters, refused: RefusedPulls,
   ): Promise<void> {
     await visitSequentially(CONSOLE_PORTFOLIO_ELEMENT_TYPES.values(), async type => {
       const files = await client.listFiles(type);
       await visitSequentially(files.values(), async file => {
         const parsed = await client.readElementFile(file);
         if (!parsed) return;
-        const existing = await this.readLocal(job.userId, type, parsed.canonicalName);
-        if (existing) {
-          await this.applyRemoteUpdate(job, type, existing, parsed, counters);
-          return;
+        try {
+          await this.pullElement(job, type, parsed, counters);
+        } catch (error) {
+          if (!(error instanceof SyncDefinitionRefusal) || type !== 'memories' || typeof file.path !== 'string') throw error;
+          refused.first ??= error;
+          refused.paths.add(file.path.toLowerCase());
+          refused.identities.add(elementPath(type, parsed.canonicalName));
+          if (parsed.displayName) refused.identities.add(elementPath(type, canonicalizePortfolioElementName(parsed.displayName)));
         }
-        await this.options.portfolioStore.create({ writeIntent: 'replication',
-          userId: job.userId,
-          type,
-          name: parsed.name,
-          displayName: parsed.displayName,
-          metadata: parsed.metadata,
-          content: parsed.content,
-          tags: parsed.tags,
-          now: this.now(),
-        }).catch(error => refuseSyncWrite(error, type, parsed.name, 'create'));
-        counters.pulled += 1;
       });
     });
+  }
+
+  private async pullElement(job: PortfolioSyncJobRecord, type: ConsolePortfolioElementType, remote: ParsedRemoteElement, counters: SyncCounters) {
+    const existing = await this.readLocal(job.userId, type, remote.canonicalName);
+    if (existing && sameElementContent(existing, remote, type === 'memories')) {
+      counters.skipped += 1;
+      return;
+    }
+    const parsed = checkedRemote(type, remote, existing ? 'update' : 'create');
+    if (existing) {
+      await this.applyRemoteUpdate(job, type, existing, parsed, counters);
+      return;
+    }
+    await this.options.portfolioStore.create({ writeIntent: 'replication',
+      userId: job.userId,
+      type,
+      name: parsed.name,
+      displayName: parsed.displayName,
+      metadata: parsed.metadata,
+      content: parsed.content,
+      tags: parsed.tags,
+      now: this.now(),
+    }).catch(error => refuseSyncWrite(error, type, parsed.name, 'create'));
+    counters.pulled += 1;
   }
 
   private async applyRemoteUpdate(
@@ -216,10 +248,6 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
     parsed: ParsedRemoteElement,
     counters: SyncCounters,
   ): Promise<void> {
-    if (sameElementContent(existing, parsed)) {
-      counters.skipped += 1;
-      return;
-    }
     if (job.conflictPolicy === 'fail') {
       counters.conflicts += 1;
       throw new PortfolioSyncConflictError();
@@ -246,16 +274,17 @@ export class ConsolePortfolioSyncExecutor implements IPortfolioSyncJobExecutor {
   private async pushToGitHub(
     job: PortfolioSyncJobRecord,
     client: GitHubPortfolioContentsClient,
-    counters: SyncCounters,
+    counters: SyncCounters, refused: RefusedPulls,
   ): Promise<void> {
     const summaries = requireCompleteCollection(await this.options.portfolioStore.listByUser(job.userId));
     await visitSequentially(summaries.values(), async local => {
       const detail = await this.readLocal(job.userId, local.type, local.canonicalName);
       if (!detail) return;
       const path = elementPath(detail.type, detail.canonicalName);
+      if (refused.identities.has(path) || refused.paths.has(path.toLowerCase())) return;
       const remote = await client.getFile(path);
       const serialized = serializePortfolioElement(detail);
-      if (remote?.content === serialized) {
+      if (matchesUpload(detail, serialized, remote?.content)) {
         counters.skipped += 1;
         return;
       }
@@ -428,6 +457,7 @@ class GitHubPortfolioSyncApiError extends Error {
 }
 
 interface ParsedRemoteElement {
+  readonly source: string;
   readonly name: string;
   readonly canonicalName: string;
   readonly displayName: string | null;
@@ -459,12 +489,80 @@ function parseRemoteElement(fileName: string, content: string): ParsedRemoteElem
   if (typeof metadata.name !== 'string' || !metadata.name.trim()) checkName(name);
   return {
     name,
+    source: content,
     canonicalName: canonicalizePortfolioElementName(name),
     displayName: typeof metadata.name === 'string' ? metadata.name : null,
     metadata,
     content: parsed.content.trimStart(),
     tags: Array.isArray(metadata.tags) ? metadata.tags.filter((tag): tag is string => typeof tag === 'string') : [],
   };
+}
+
+function checkedRemote(type: ConsolePortfolioElementType, remote: ParsedRemoteElement, operation: 'create' | 'update') {
+  try {
+    if (type !== 'memories') return remote;
+    return projectStoredMemory(remote, true);
+  } catch (error) {
+    return refuseSyncWrite(error, type, remote.name, operation);
+  }
+}
+
+function comparisonBody(content: string) {
+  if (!content.trim()) return {content, changed: false};
+  try {
+    const data = SecureYamlParser.parseRawYaml(content, {
+      contentPolicy: 'structure-only', maxSize: PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES, numericPolicy: 'stored-memory-fidelity',
+    });
+    if (!Array.isArray(data.entries) && !data.metadata) return {content, changed: false};
+    const changed = correctMemorySource(data);
+    return {content: yaml.dump(data, {lineWidth: -1, noRefs: true}), changed};
+  } catch (error) {
+    // Plain text bodies are only comparable literally.
+    if (contentLoadIssue(error)?.description === 'metadata must be a YAML mapping') return {content, changed: false};
+    throw error;
+  }
+}
+
+function comparableMemory(existing: ConsolePortfolioElementDetailRecord, parsed: ParsedRemoteElement) {
+  const left = comparisonBody(existing.content);
+  const right = comparisonBody(parsed.content);
+  const compareBody = left.changed || right.changed;
+  const local = {...existing, metadata: structuredClone(existing.metadata), content: compareBody ? left.content : existing.content};
+  // Use the same corrected, validated metadata and structured content as pull admission.
+  const incoming = projectStoredMemory(parsed, true, compareBody);
+  correctStoredMemory(local.metadata);
+  return {local, incoming, compareBody};
+}
+
+function equivalentConsoleMemory(remote: string, local: string | (() => string), compare: () => boolean): boolean {
+  try {
+    const existing = typeof local === 'string' ? local : local();
+    if (remote === existing) return true;
+    return faithfulMemorySource(remote, MEMORY_CONSTANTS.MAX_YAML_SIZE) && faithfulMemorySource(existing) && compare();
+  } catch {
+    return false;
+  }
+}
+
+function matchesUpload(detail: ConsolePortfolioElementDetailRecord, serialized: string, remote?: string): boolean {
+  if (detail.type !== 'memories') return remote === serialized;
+  return remote !== undefined && equivalentConsoleMemory(remote, serialized, () =>
+    !detail[impreciseMemory] && !!matchFrontmatterFrame(remote) && compareMemoryForPush(detail, serialized, remote));
+}
+
+function compareMemoryForPush(detail: ConsolePortfolioElementDetailRecord, serialized: string, remote: string): boolean {
+  const {local, incoming, compareBody} = comparableMemory(detail, parseRemoteElement(detail.name, remote));
+  if (!compareBody && matchFrontmatterFrame(remote)?.body !== matchFrontmatterFrame(serialized)?.body) return false;
+  const projected = serializePortfolioElement({...detail, ...incoming, name: detail.name});
+  if (projected !== serializePortfolioElement(local)) return false;
+  // Keep literal formatting differences outside the corrected scalar values.
+  const lines = matchFrontmatterFrame(projected)!.frontmatter.split('\n');
+  const original = matchFrontmatterFrame(remote)!.frontmatter.split('\n');
+  return lines.length === original.length && lines.every((line, index) => {
+    if (line === original[index]) return true;
+    const prefix = /^ *(?:maxEntries|retentionDays|default|privacyLevel|privacy_level|onFull|on_full|storageBackend|storage_backend): /u.exec(line);
+    return !!prefix && original[index].startsWith(prefix[0]) && !original[index].includes(' #');
+  });
 }
 
 function serializePortfolioElement(record: ConsolePortfolioElementDetailRecord): string {
@@ -480,10 +578,19 @@ function sanitizeMetadata(value: Readonly<Record<string, unknown>>): Readonly<Re
   return structuredClone(value) as Record<string, unknown>;
 }
 
-function sameElementContent(existing: ConsolePortfolioElementDetailRecord, parsed: ParsedRemoteElement): boolean {
-  return existing.content === parsed.content &&
-    JSON.stringify(existing.metadata) === JSON.stringify(parsed.metadata) &&
-    JSON.stringify(existing.tags) === JSON.stringify(parsed.tags);
+function sameElementContent(existing: ConsolePortfolioElementDetailRecord, parsed: ParsedRemoteElement, memory: boolean): boolean {
+  if (!memory) return sameFields(existing, parsed);
+  return equivalentConsoleMemory(parsed.source, () => serializePortfolioElement(existing), () => {
+    if (existing[impreciseMemory]) return false;
+    const {local, incoming} = comparableMemory(existing, parsed);
+    return sameFields(local, incoming);
+  });
+}
+
+function sameFields(local: ConsolePortfolioElementDetailRecord, incoming: ParsedRemoteElement): boolean {
+  return local.content === incoming.content &&
+    JSON.stringify(local.metadata) === JSON.stringify(incoming.metadata) &&
+    JSON.stringify(local.tags) === JSON.stringify(incoming.tags);
 }
 
 function elementPath(type: ConsolePortfolioElementType, canonicalName: string): string {

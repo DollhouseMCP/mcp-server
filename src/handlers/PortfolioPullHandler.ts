@@ -1,3 +1,4 @@
+import { assertCurrentMemoryTarget } from '../elements/memories/storedMemoryValues.js';
 import type { SaveAttemptWitness } from '../storage/IStorageLayer.js';
 import { displayName } from '../services/validation/definitionDisplay.js';
 import { DefinitionCommittedReadbackError } from '../elements/base/DefinitionCommittedReadbackError.js';
@@ -454,7 +455,7 @@ export class PortfolioPullHandler {
     };
     
     results.added = await this.processDownloadActions(syncActions.toAdd, 'add', username, repository, progressMessages, token);
-    results.updated = await this.processDownloadActions(syncActions.toUpdate, 'update', username, repository, progressMessages, token);
+    results.updated = await this.processDownloadActions(syncActions.toUpdate, 'update', username, repository, progressMessages, token, () => results.skipped++);
 
     // Process deletions
     await visitSequentially(syncActions.toDelete.values(), async action => {
@@ -476,13 +477,14 @@ export class PortfolioPullHandler {
     }
     
     results.refused = syncActions.toAdd.length + syncActions.toUpdate.length + syncActions.toDelete.length
-      - results.added - results.updated - results.deleted;
+      - results.added - results.updated - results.deleted - (results.skipped - syncActions.toSkip.length);
     results.incomplete ||= results.refused > 0;
     return results;
   }
 
   /** Bound mutations are sequential: a failure must not launch or leave later actions running. */
   private async executeBoundSyncActions(actions: SyncActions, username: string, repository: string, messages: string[], token: string) {
+    let skipped = actions.toSkip.length;
     const committed: Record<PullMutation, PullCommittedElement[]> = {add: [], update: [], delete: []};
     const groups = [ ['add', actions.toAdd], ['update', actions.toUpdate], ['delete', actions.toDelete] ] as const;
     await visitSequentially(groups.values(), async ([operation, group]) => {
@@ -492,7 +494,10 @@ export class PortfolioPullHandler {
           this.assertMutationType(action.type);
           messages.push(`${operation}: ${action.type}/${displayName(action.name)}`);
           if (operation === 'delete') await this.deleteLocalElement(action);
-          else await this.downloadAndSaveElement(action, username, repository, token, attempt);
+          else if (await this.downloadAndSaveElement(action, username, repository, token, attempt) === 'skipped') {
+            skipped++;
+            return;
+          }
           committed[operation].push({type: action.type, name: action.name});
         } catch (cause) {
           if (cause instanceof DefinitionCommittedReadbackError) {
@@ -515,7 +520,7 @@ export class PortfolioPullHandler {
       catch (cause) { throw pullFinalizationFailure(cause, {committed, notices: messages}); }
     }
     return {added: committed.add.length, updated: committed.update.length, deleted: committed.delete.length,
-      skipped: actions.toSkip.length, refused: 0, incomplete, committed};
+      skipped, refused: 0, incomplete, committed};
   }
 
   private async rebuildAfterPull(messages: string[]): Promise<boolean> {
@@ -532,7 +537,7 @@ export class PortfolioPullHandler {
   }
 
   private async processDownloadActions(actions: SyncAction[], operation: 'add' | 'update', username: string,
-    repository: string, messages: string[], token: string): Promise<number> {
+    repository: string, messages: string[], token: string, onSkip?: () => void): Promise<number> {
     const batchSize = 5;
     let completed = 0;
     const offsets = Array.from({ length: Math.ceil(actions.length / batchSize) }, (_, index) => index * batchSize);
@@ -543,12 +548,16 @@ export class PortfolioPullHandler {
         this.assertMutationType(action.type);
         const verb = operation === 'add' ? '📥 Downloading' : '🔄 Updating';
         messages.push(`${verb}: ${action.type}/${displayName(action.name)}`);
-        await this.downloadAndSaveElement(action, username, repository, token, attempts[index]);
+        const status = await this.downloadAndSaveElement(action, username, repository, token, attempts[index]);
         this.assertMemoryOperation();
+        return status;
       }));
       this.assertMemoryOperation();
       results.forEach((result, index) => {
-        if (result.status === 'fulfilled') completed++;
+        if (result.status === 'fulfilled') {
+          if (result.value === 'skipped') onSkip?.();
+          else completed++;
+        }
         else if (result.reason instanceof DefinitionCommittedReadbackError) {
           completed++;
           messages.push(`Warning: ${batch[index].type}/${displayName(batch[index].name)}: ${result.reason.message}`);
@@ -573,7 +582,7 @@ export class PortfolioPullHandler {
     repository: string,
     token: string,
     attempt: SaveAttemptWitness = {},
-  ): Promise<void> {
+  ): Promise<'skipped' | void> {
     this.assertMutationType(action.type);
     // SECURITY: Log the download operation for audit trail
     SecurityMonitor.logSecurityEvent({
@@ -600,6 +609,12 @@ export class PortfolioPullHandler {
     
     this.assertMutationType(action.type);
     const fileName = path.basename(action.path);
+    if (action.type === ElementType.MEMORY && target?.content && action.reason !== 'backup mode' &&
+        manager.matchesStoredSource(elementData.content, target.content)) {
+      assertCurrentMemoryTarget(target, await manager.findForUpdate(action.localName ?? action.name));
+      this.assertMemoryOperation();
+      return 'skipped';
+    }
     await manager.writeDefinitionContent(elementData.content, target
       ? { kind: 'replace', target }
       : { kind: 'create', path: fileName }, attempt);

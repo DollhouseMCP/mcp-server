@@ -663,26 +663,44 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     throw failure;
   }
 
+  private validateSourceFields(content: string): Record<string, unknown> {
+    const raw = this._persister.validateSourceContent(content, this.definitionSourceFrame(content));
+    this.validateSourceMetadata(raw, true);
+    return raw;
+  }
+
+  /** A prepared match certifies source validation only. Later save checks belong to the actual write. */
+  matchesStoredSource(remote: string, stored: string): boolean {
+    if (remote === stored) return true;
+    try {
+      if (!this.supportsSourcePublication()) return false;
+      const prepared = this.prepareStoredSource(remote);
+      if (prepared !== stored) return false;
+      return this.hasAuthoredSourceName(this.validateSourceFields(prepared));
+    } catch {
+      // Let the normal write report any refusal with its own attempt witness.
+      return false;
+    }
+  }
+
   /** Validation serialization is never the source publication payload. */
   protected async validateDefinitionSource(content: string, reference = '', attempt: SaveAttemptWitness = {}): Promise<T> {
     try {
-      const frame = this.definitionSourceFrame(content);
-      const raw = this._persister.validateSourceContent(content, frame);
-      this.validateSourceMetadata(raw);
+      this.validateSourceFields(content);
     } catch (error) {
       this.refuseSource(error, attempt);
     }
-    const element = await this.hydrateForWrite(content, reference, attempt);
+    const element = await this.hydrateForWrite(content, reference, attempt, true);
     checkDefinition(element, attempt);
     const serialized = await this.serializeElement(element);
     checkSerialized(attempt, () => this.validateSerializedContent(serialized));
     return element;
   }
 
-  private async hydrateForWrite(content: string, reference: string, attempt: SaveAttemptWitness): Promise<T> {
+  private async hydrateForWrite(content: string, reference: string, attempt: SaveAttemptWitness, stored = false): Promise<T> {
     try {
       return await this.hydrateDefinitionFromContent(content, reference, {
-        captureReadSnapshot: false, suppressLoadPolicy: true,
+        stored: stored && this.elementType === ElementType.MEMORY, captureReadSnapshot: false, suppressLoadPolicy: true,
       });
     } catch (error) {
       // Only classify the incoming reconstruction. Storage failures retain their read contract.
@@ -706,8 +724,8 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     }).matter, maxSourceLength: 1024 * 1024, maxMetadataLength: SECURITY_LIMITS.MAX_YAML_LENGTH };
   }
 
-  private hasAuthoredSourceName(content: string): boolean {
-    const name = this.sourceDefinitionName(this.parseContent(content).data);
+  private hasAuthoredSourceName(fields: Record<string, unknown>): boolean {
+    const name = this.sourceDefinitionName(fields);
     return typeof name === 'string' && name.trim().length > 0;
   }
 
@@ -721,28 +739,36 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   }
 
 
-  protected validateSourceMetadata(_raw: Record<string, unknown>): void { /* Type-specific controls. */ }
+  protected validateSourceMetadata(_raw: Record<string, unknown>, _stored = false): void { /* Type-specific controls. */ }
 
   /** Preview the exact import projection without making a publication claim. */
+  protected prepareStoredSource(content: string): string { return content; }
+
   async prepareDefinitionImport(content: string, write: ElementDefinitionWrite<T>, portable: boolean) {
+    content = this.prepareStoredSource(content);
     const attempt = {};
     const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
     if (portable) {
       await this.validatePortableDefinition(content, write, attempt);
-      if (this.supportsSourcePublication() && this.hasAuthoredSourceName(content)) {
+      if (this.supportsSourcePublication() && this.hasAuthoredSourceName(this.parseContent(content).data)) {
         return {
           storageBytes: Buffer.byteLength(content, 'utf8'),
-          publish: async () => ({element: await this.writeDefinitionContent(content, write), content}),
+          publish: async () => ({element: await this.writePreparedSource(content, write, {}), content}),
         };
       }
     }
-    const element = await this.prepareOrdinaryDefinition(content, write, attempt);
+    const element = await this.prepareOrdinaryDefinition(content, write, attempt, true);
     checkDefinition(element, attempt);
     if (!portable) this.assignAuthoringIdentity(element, write);
-    const storageBytes = await this.previewObjectBytes(element, write, reference, attempt, !portable);
+    const serialized = await this.previewObjectContent(element, write, reference, attempt, !portable);
     return {
-      storageBytes,
+      storageBytes: Buffer.byteLength(serialized, 'utf8'),
       publish: async () => {
+        if (this.elementType === ElementType.MEMORY) {
+          await this.writeGuardedDefinition(element, write,
+            (filePath, options) => this.saveDefinitionSource(element, filePath, serialized, options));
+          return {element, content: serialized};
+        }
         if (portable) {
           let submitted = '';
           await this.writeGuardedDefinition(element, write, (filePath, options) => this.save(element, filePath, {
@@ -760,7 +786,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
     try {
       const element = await this.validateDefinitionSource(content, reference, attempt);
-      if (this.supportsSourcePublication() && this.hasAuthoredSourceName(content)) {
+      if (this.supportsSourcePublication() && this.hasAuthoredSourceName(this.parseContent(content).data)) {
         await this.verifyImportRead(content, reference || this.getElementFilename(element.metadata.name), attempt);
       }
     } catch (error) {
@@ -774,38 +800,47 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
 
   protected prepareDefinitionFields(_element: T): void { /* No derived fields by default. */ }
 
-  private async previewObjectBytes(element: T, write: ElementDefinitionWrite<T>, reference: string,
-    attempt: SaveAttemptWitness, authored: boolean): Promise<number> {
+  private async previewObjectContent(element: T, write: ElementDefinitionWrite<T>, reference: string,
+    attempt: SaveAttemptWitness, authored: boolean): Promise<string> {
     if (authored && write.kind === 'replace') this.replacementNames.set(element, write.target.observed.name);
     try {
       const path = reference || this.getElementFilename(element.metadata.name);
       const serialized = await this.validatedSerialization(element, path, '', true, attempt);
       await this.verifyImportRead(serialized, path, attempt);
-      return Buffer.byteLength(serialized, 'utf8');
+      return serialized;
     } finally { this.replacementNames.delete(element); }
   }
 
   private async verifyImportRead(content: string, reference: string, attempt: SaveAttemptWitness): Promise<void> {
-    await admitRead(this, content, reference, attempt);
+    await admitRead(this, content, reference, attempt, this.elementType === ElementType.MEMORY);
     return verifyImportReadability(() => this.hydrateDefinitionFromContent(content, reference, {
-      captureReadSnapshot: false, suppressLoadPolicy: true,
+      stored: this.elementType === ElementType.MEMORY, captureReadSnapshot: false, suppressLoadPolicy: true,
     }));
   }
 
   /** Preserve accepted source bytes under the same create/replace guards as ordinary writes. */
   async writeDefinitionContent(content: string, write: ElementDefinitionWrite<T>, saveAttempt: SaveAttemptWitness = {}): Promise<T> {
+    try {
+      content = this.prepareStoredSource(content);
+    } catch (error) {
+      this.refuseSource(error, saveAttempt);
+    }
+    return this.writePreparedSource(content, write, saveAttempt);
+  }
+
+  private async writePreparedSource(content: string, write: ElementDefinitionWrite<T>, saveAttempt: SaveAttemptWitness): Promise<T> {
     const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
     const element = await this.validateDefinitionSource(content, reference, saveAttempt);
-    if (!this.supportsSourcePublication() || !this.hasAuthoredSourceName(content)) {
+    if (!this.supportsSourcePublication() || !this.hasAuthoredSourceName(this.parseContent(content).data)) {
       // Replication normalization must not acquire authoring identity rules.
-      const normalized = await this.prepareOrdinaryDefinition(content, write, saveAttempt);
+      const normalized = await this.prepareOrdinaryDefinition(content, write, saveAttempt, true);
       await this.writeGuardedDefinition(normalized, write, (filePath, options) => this.save(normalized, filePath, {...options, saveAttempt}));
       return normalized;
     }
     const locator = await this.writeGuardedDefinition(element, write,
       (filePath, options) => this.saveDefinitionSource(element, filePath, content, {...options, saveAttempt}));
     try {
-      const returned = await this.hydrateDefinitionFromContent(content, locator, { suppressLoadPolicy: true });
+      const returned = await this.hydrateDefinitionFromContent(content, locator, {stored: this.elementType === ElementType.MEMORY, suppressLoadPolicy: true});
       return Object.assign(returned, { filePath: locator, filename: path.basename(locator) });
     } catch (cause) { throw new DefinitionCommittedReadbackError(locator, cause); }
   }
@@ -817,10 +852,14 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     return Object.freeze({ element, publication });
   }
 
-  private async prepareOrdinaryDefinition(content: string, write: ElementDefinitionWrite<T>, attempt: SaveAttemptWitness = {}): Promise<T> {
+  private async prepareOrdinaryDefinition(content: string, write: ElementDefinitionWrite<T>, attempt: SaveAttemptWitness = {}, stored = false): Promise<T> {
     const reference = write.kind === 'replace' ? write.target.path : write.path ?? '';
-    const element = await this.hydrateForWrite(content, reference, attempt);
-    if (!this.hasAuthoredSourceName(content)) {
+    if (this.elementType === ElementType.MEMORY || this.elementType === ElementType.ENSEMBLE) {
+      try { this.validateSourceMetadata(this.parseContent(content).data, stored); }
+      catch (error) { this.refuseSource(error, attempt); }
+    }
+    const element = await this.hydrateForWrite(content, reference, attempt, stored);
+    if (!this.hasAuthoredSourceName(this.parseContent(content).data)) {
       if (write.kind === 'replace') element.metadata.name = write.target.observed.name;
       else if (write.path) element.metadata.name = this.extractNameFromPath(write.path);
     }
@@ -838,8 +877,12 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     return definitionValidationFields(fields, name);
   }
 
+  protected storedRequestFields(fields: Record<string, unknown>): Record<string, unknown> {
+    return fields;
+  }
+
   /** New-content writers share raw request checks and save-normalized name certification. */
-  async validateDefinitionRequest(content: string, write: ElementDefinitionWrite<T>, intent: 'authoring' | 'replication', requestedName?: string, shadowedFields: Record<string, unknown>[] = [], fieldPrefix = ''): Promise<void> {
+  async validateDefinitionRequest(content: string, write: ElementDefinitionWrite<T>, intent: 'authoring' | 'replication' | 'stored', requestedName?: string, shadowedFields: Record<string, unknown>[] = [], fieldPrefix = ''): Promise<void> {
     if (intent === 'replication') {
       const parsed = this.parseDefinitionContent(content);
       this.importedFields(parsed.data);
@@ -847,7 +890,8 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
       return;
     }
     const checkFields = async (fields: Record<string, unknown>) => {
-      const validation = await this.validator.validateEdit({metadata: {}}, this.importedFields(fields), {namePolicy: 'round-trip'});
+      const validation = await this.validator.validateEdit({metadata: {}}, this.importedFields(
+        intent === 'stored' ? this.storedRequestFields(fields) : fields), {namePolicy: 'round-trip'});
       if (!validation.isValid) throw new ElementRequestValidationError(validation.errors, validation.issues);
     };
     // Preserve field paths for decoded import data before its YAML rendering
@@ -859,7 +903,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     // Preserve the spelling checked at the request boundary while certifying
     // that hydration changes only the expected Unicode folding.
     const folded = name && UnicodeValidator.foldLetters(name);
-    const normalized = await this.normalizeDefinitionRequest(content, write, folded, fieldPrefix);
+    const normalized = await this.normalizeDefinitionRequest(content, write, folded, fieldPrefix, intent === 'stored');
     if (name && folded !== name) normalized.name = name;
     const validation = await this.validateCreateRequest(this.importedFields(normalized), {namePolicy: 'round-trip', preparedMemoryEntries: true});
     if (!validation.isValid) throw new ElementRequestValidationError(validation.errors, validation.issues);
@@ -879,8 +923,8 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     }
   }
 
-  assertDefinitionReadable(content: string, reference: string, attempt: SaveAttemptWitness = {}): Promise<void> {
-    return this._loader.assertDefinitionReadable(content, reference, attempt);
+  assertDefinitionReadable(content: string, reference: string, attempt: SaveAttemptWitness = {}, stored = false): Promise<void> {
+    return this._loader.assertDefinitionReadable(content, reference, attempt, stored);
   }
 
   private async validatedSerialization(element: T, reference: string, fieldPrefix: string, publication = false, attempt: SaveAttemptWitness = {}): Promise<string> {
@@ -905,14 +949,19 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   }
 
   /** Project a detached authoring candidate through the same hydration used by writes. */
-  async normalizeDefinitionRequest(content: string, write: ElementDefinitionWrite<T>, requestedName?: string, fieldPrefix = ''): Promise<Record<string, unknown>> {
+  async normalizeDefinitionRequest(content: string, write: ElementDefinitionWrite<T>, requestedName?: string, fieldPrefix = '', stored = false): Promise<Record<string, unknown>> {
     let element: T;
     try {
-      element = await this.prepareOrdinaryDefinition(content, write);
+      element = await this.prepareOrdinaryDefinition(content, write, {}, stored);
       await this.validatedSerialization(element, write.kind === 'create' ? write.path ?? '' : write.target.path, fieldPrefix);
     }
     catch (cause) {
-      if (cause instanceof ElementRequestValidationError) throw cause;
+      if (cause instanceof ElementRequestValidationError) {
+        if (fieldPrefix || this.elementType !== ElementType.MEMORY) throw cause;
+        throw withIssuePaths(cause, cause.issues.map(issue => ({
+          ...issue, path: issue.validationCode ? issue.path.replace(/^metadata\./u, '') : issue.path,
+        })));
+      }
       const issue = contentRejectionIssue(cause);
       if (!issue) throw cause;
       throw refusedElementContent({...issue, path: issue.path === 'name' ? issue.path : `${fieldPrefix}${issue.path}`});

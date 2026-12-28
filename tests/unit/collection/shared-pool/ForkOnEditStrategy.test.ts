@@ -97,6 +97,20 @@ describe('ForkOnEditStrategy', () => {
   });
 
   describe('evaluateAndFork — shared element', () => {
+    it('applies stored defaults before copying a shared memory', async () => {
+      const file = path.join(sharedDir, 'memories', 'notes.yaml');
+      const raw = 'name: notes\ndescription: Shared notes\nextra: 9007199254740993\nmaxEntries: 0\nprivacy_level: unknown\nentries: []\n';
+      await fs.mkdir(path.dirname(file));
+      await fs.writeFile(file, raw);
+      const result = await strategy.evaluateAndFork({manager: suite.memoryManager, elementType: 'memories',
+        element: {metadata: {name: 'notes'}, id: 'shared-notes', getFilePath: () => file}});
+      expect(result.forked).toBe(true);
+      const copy = await suite.memoryManager.findForUpdate('notes');
+      expect(copy?.content).toContain('maxEntries: 1000');
+      expect(copy?.content).toContain('privacyLevel: private');
+      expect(await fs.readFile(file, 'utf8')).toBe(raw);
+    });
+
     it('forks a shared element to the user portfolio', async () => {
       const ctx = makeSharedElement('code-reviewer');
       const log = jest.spyOn(logger, 'info');

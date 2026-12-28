@@ -248,26 +248,27 @@ describe('editElement helper', () => {
       expect(result.content[0].text).toContain('✅');
     });
 
-    it('applies an edited onFull policy to the target memory before the next add', async () => {
-      const element = new Memory({ name: TEST_MEMORY_NAME, maxEntries: 2 }, createTestMetadataService());
-      const oldest = await element.addEntry('Oldest');
-      await element.addEntry('Newer');
-      await expect(element.addEntry('Blocked')).rejects.toThrow('is full');
-      mockContext.memoryManager.findByName = jest.fn().mockResolvedValue(element);
+    it.each([{metadata: {onFull: 'evict_oldest'}}, {metadata: {on_full: 'evict_oldest'}}, {on_full: 'evict_oldest'}])(
+      'applies the edited policy before the next add: %j', async input => {
+        const element = new Memory({ name: TEST_MEMORY_NAME, maxEntries: 2 }, createTestMetadataService());
+        const oldest = await element.addEntry('Oldest');
+        await element.addEntry('Newer');
+        await expect(element.addEntry('Blocked')).rejects.toThrow('is full');
+        mockContext.memoryManager.findByName = jest.fn().mockResolvedValue(element);
 
-      const result = await editElement(mockContext, {
-        name: TEST_MEMORY_NAME,
-        type: ElementType.MEMORY,
-        input: { metadata: { onFull: 'evict_oldest' } },
+        const result = await editElement(mockContext, {
+          name: TEST_MEMORY_NAME,
+          type: ElementType.MEMORY,
+          input,
+        });
+
+        expect(result.content[0].text).toContain('✅');
+        expect(result.content[0].text).not.toContain('Unrecognized');
+        expect(mockContext.memoryManager.replaceEditedElement).toHaveBeenCalledWith(element, expect.objectContaining({ element, path: 'stored-reference.md' }));
+        expect(element.getOnFullPolicy()).toBe('evict_oldest');
+        await element.addEntry('Newest');
+        expect(element.getEntries().has(oldest.id)).toBe(false);
       });
-
-      expect(result.content[0].text).toContain('✅');
-      expect(result.content[0].text).not.toContain('Unrecognized');
-      expect(mockContext.memoryManager.replaceEditedElement).toHaveBeenCalledWith(element, expect.objectContaining({ element, path: 'stored-reference.md' }));
-      expect(element.getOnFullPolicy()).toBe('evict_oldest');
-      await element.addEntry('Newest');
-      expect(element.getEntries().has(oldest.id)).toBe(false);
-    });
 
     it.each([
       { onFull: 'evict-oldest' },
@@ -283,7 +284,7 @@ describe('editElement helper', () => {
         input,
       }));
 
-      expect(result.content[0].text).toContain("Invalid onFull policy: use 'error' or 'evict_oldest'.");
+      expect(result.content[0].text).toContain("Invalid onFull policy");
       expect(mockContext.memoryManager.replaceEditedElement).not.toHaveBeenCalled();
       expect(element.metadata.onFull).toBeUndefined();
       expect(element.getOnFullPolicy()).toBe('error');
@@ -292,9 +293,10 @@ describe('editElement helper', () => {
     });
 
     it.each([
-      { on_full: 'error' },
-      { metadata: { on_full: 'error' } },
-    ])('rejects the load-only on_full alias in edits with actionable feedback: %j', async input => {
+      { on_full: 'error', onFull: 'evict_oldest' },
+      { metadata: { on_full: 'error', onFull: 'evict_oldest' } },
+      { onFull: 'evict_oldest', metadata: {on_full: 'error'} },
+    ])('rejects conflicting policies before mutation: %j', async input => {
       const element = new Memory({ name: TEST_MEMORY_NAME, retentionDays: 30, maxEntries: 1 }, createTestMetadataService());
       mockContext.memoryManager.findByName = jest.fn().mockResolvedValue(element);
 
@@ -304,7 +306,7 @@ describe('editElement helper', () => {
         input,
       }));
 
-      expect(result.content[0].text).toContain("Use 'onFull' when editing a memory policy");
+      expect(result.content[0].text).toContain("Conflicting onFull policies");
       expect(mockContext.memoryManager.replaceEditedElement).not.toHaveBeenCalled();
       expect(element.metadata.onFull).toBeUndefined();
     });

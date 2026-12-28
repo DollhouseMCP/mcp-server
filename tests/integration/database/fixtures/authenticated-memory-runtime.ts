@@ -173,6 +173,20 @@ export class CompiledMemoryRuntime {
   }
 }
 
+// The winner is held inside the owner UPDATE trigger. Its competitor must wait
+// for that transaction while rechecking the original revision under the row lock.
+export async function waitingForMemoryOwner(f: EquivalentFixture): Promise<boolean> {
+  const [row] = await f.maintenance`SELECT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_locks l
+    JOIN pg_catalog.pg_stat_activity a USING(pid)
+    JOIN pg_catalog.pg_stat_activity winner ON winner.pid = ANY(pg_catalog.pg_blocking_pids(a.pid))
+    WHERE a.datname=current_database() AND NOT l.granted AND l.locktype='transactionid'
+      AND a.query ILIKE '%select%elements%storage_revision%for update%'
+      AND winner.query ILIKE '%update%elements%' AND winner.wait_event='advisory'
+  ) AS owner_wait`;
+  return row.owner_wait;
+}
+
 export interface AuthenticatedFixture {
   f: EquivalentFixture;
   directory: string;

@@ -194,7 +194,8 @@ Quick start examples:
 { operation: "list_elements", element_type: "persona" }
 { operation: "create_element", element_type: "persona", params: { element_name: "MyPersona", description: "A helpful assistant", instructions: "You ARE a helpful assistant. ALWAYS provide clear, accurate responses." } }
 { operation: "create_element", element_type: "agent", params: { element_name: "MyAgent", description: "Task executor", instructions: "Execute goals methodically. Report progress at each step.", goal: { template: "Complete: {objective}", parameters: [{ name: "objective", type: "string", required: true }] } } }
-{ operation: "create_element", element_type: "memory", params: { element_name: "session-notes", description: "Session context and notes" } }
+{ operation: "create_element", element_type: "memory", params: { element_name: "session-notes", description: "Session context and notes", metadata: { retentionDays: 30 } } }
+Memory retention uses whole days. For permanent retention set metadata.retention_policy.default to "permanent".
 { operation: "addEntry", params: { element_name: "session-notes", content: "Remember this fact", tags: ["important"] } }
 { operation: "execute_agent", params: { element_name: "MyAgent", parameters: { objective: "Review code" } } }
 { operation: "record_execution_step", params: { element_name: "MyAgent", stepDescription: "Reviewed auth module", outcome: "success", findings: "Found 2 issues" } }
@@ -265,7 +266,8 @@ These operations add new data without removing or overwriting existing content.
 Quick start examples:
 { operation: "create_element", element_type: "persona", params: { element_name: "MyPersona", description: "A helpful assistant", instructions: "You ARE a helpful assistant. ALWAYS provide clear, accurate responses." } }
 { operation: "create_element", element_type: "agent", params: { element_name: "MyAgent", description: "Task executor", instructions: "Execute goals methodically. Report progress at each step.", goal: { template: "Complete: {objective}", parameters: [{ name: "objective", type: "string", required: true }] } } }
-{ operation: "create_element", element_type: "memory", params: { element_name: "session-notes", description: "Session context and notes" } }
+{ operation: "create_element", element_type: "memory", params: { element_name: "session-notes", description: "Session context and notes", metadata: { retentionDays: 30 } } }
+Memory retention uses whole days. For permanent retention set metadata.retention_policy.default to "permanent".
 { operation: "create_element", element_type: "ensemble", params: { element_name: "my-ensemble", description: "Combined element set", metadata: { elements: [{ element_name: "expert", element_type: "persona", role: "primary" }, { element_name: "analysis", element_type: "skill", role: "support" }] } } }
 Valid ensemble roles: ${ELEMENT_ROLES.join(', ')}
 { operation: "addEntry", params: { element_name: "session-notes", content: "Remember this fact", tags: ["important"] } }
@@ -439,7 +441,7 @@ Element types: ${elementTypes}
 
 These operations modify existing data, potentially overwriting previous values.
 
-Note: Memories are append-only and do not support edit_element. Use addEntry (CREATE) to add new entries.
+Use addEntry (CREATE) for memory entries. Set metadata.maxEntries to an integer from 1 to 1000. Edit metadata.retentionDays in whole days or set metadata.retention_policy.default to "permanent".
 
 Quick start example:
 { operation: "edit_element", element_type: "persona", params: { element_name: "MyPersona", input: { description: "Updated description" } } }

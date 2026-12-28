@@ -621,18 +621,25 @@ export function saveLoadCases(setup: (env: IntegrationContainer) => Promise<Read
       const parse = manager as unknown as {parseContent(text: string, observer?: unknown): {data: object; content: string}};
       const original = parse.parseContent.bind(manager);
       const checked: string[] = [];
-      jest.spyOn(parse, 'parseContent').mockImplementation((text, observer) => {
-        if (observer) {
-          expect(isReviewedImportRule('External command execution')).toBe(false);
-          checked.push(text);
-          throw markContentRejection(new Error('private diagnostic'), 'content');
-        }
-        return original(text);
+      const rejectTrial = (text: string): never => {
+        expect(isReviewedImportRule('External command execution')).toBe(false);
+        checked.push(text);
+        throw markContentRejection(new Error('private diagnostic'), 'content');
+      };
+      jest.spyOn(parse, 'parseContent').mockImplementation((text, observer) =>
+        observer ? rejectTrial(text) : original(text));
+      // A stored memory uses a different decoder during the publication trial.
+      const trial = manager.assertDefinitionReadable.bind(manager);
+      jest.spyOn(manager, 'assertDefinitionReadable').mockImplementation((text, locator, attempt, stored) => {
+        if (stored) jest.spyOn(manager as unknown as {parseStoredContent(source: string): unknown}, 'parseStoredContent')
+          .mockImplementationOnce(rejectTrial);
+        return trial(text, locator, attempt, stored);
       });
       const exercise = async () => {
         const refusal = {code: 'element_request_invalid', issues: [{reason: 'definition_unreadable', path: 'content'}]};
         const edited = source.replace('portable', 'changed');
-        await expect(manager.writeDefinitionContent(edited, {kind: 'replace', target})).rejects.toMatchObject(refusal);
+        // Avoid formatting the entire manager and database graph if publication unexpectedly succeeds.
+        await expect(manager.writeDefinitionContent(edited, {kind: 'replace', target}).then(() => undefined)).rejects.toMatchObject(refusal);
         expect(checked.at(-1)).toBe(edited);
         await expect(manager.save(target.element, target.path, target.options)).rejects.toMatchObject(refusal);
         expect(checked.at(-1)).not.toBe(edited);

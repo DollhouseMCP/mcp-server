@@ -79,6 +79,20 @@ required('required PostgreSQL admitted conditional UPDATE seam', () => {
     phase('outer-rollback', 'assertions-complete');
   });
 
+  it('refuses different captured bytes even when the head token matches', async () => {
+    const f = await fixture('different-capture');
+    const before = await f.layer.readHeadSnapshot(f.memoryId);
+    jest.spyOn(f.layer, 'readHeadSnapshot').mockResolvedValueOnce({...before, content: before.content + '\n'});
+    const snapshot = await f.adapter.readBoundSnapshot(f.memoryId, f.userId, 'database-root');
+    expect(snapshot.content).not.toEqual(before.content);
+    const memory = {};
+    f.adapter.bindLoaded(memory, snapshot, f.name, 'database-root');
+    f.adapter.beginUpdate(memory, f.userId, f.memoryId, f.name, 'database-root');
+    const outcome = await f.adapter.write(memory, f.userId, { name: f.name, content: f.content, metadata: f.metadata });
+    expect(outcome.status).toBe('refused');
+    expect(await f.layer.readHeadSnapshot(f.memoryId)).toEqual(before);
+  });
+
   it('commits one exact transaction before advancing adapter token or publishing success', async () => {
     const f = await fixture('known-commit'); const before = await f.layer.readHeadSnapshot(f.memoryId);
     const snapshot = await f.adapter.readBoundSnapshot(f.memoryId, f.userId, 'database-root');
@@ -98,6 +112,11 @@ required('required PostgreSQL admitted conditional UPDATE seam', () => {
     expect(observer.mock.calls.some(([event]) => event.type === 'ELEMENT_EDITED')).toBe(true);
     f.adapter.finishUpdate(memory);
     expect(f.adapter.beginUpdate(memory, f.userId, f.memoryId, f.name, 'database-root')).toEqual(fresh.token);
+    const next = f.content.replace('Known accepted edit', 'Second accepted edit');
+    const second = await f.adapter.write(memory, f.userId, {name: f.name, content: next, metadata: f.metadata});
+    expect(second.status).toBe('committed');
+    expect((await f.layer.readHeadSnapshot(f.memoryId)).content).toBe(next);
+    f.adapter.finishUpdate(memory);
     phase('known-commit', 'assertions-complete');
   });
 

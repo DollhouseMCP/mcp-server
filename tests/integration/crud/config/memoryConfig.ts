@@ -62,9 +62,9 @@ export const MEMORY_CONFIG: ElementTypeTestConfig = {
       metadata: {
         storageBackend: 'file',
         retentionDays: 90,
-        privacyLevel: 'shared',
+        privacyLevel: 'public',
         searchable: true,
-        maxEntries: 5000,
+        maxEntries: 500,
         encryptionEnabled: true,
         indexThreshold: 100,
         enableContentIndex: true,
@@ -81,7 +81,7 @@ export const MEMORY_CONFIG: ElementTypeTestConfig = {
       description: 'Memory with encryption enabled',
       metadata: {
         storageBackend: 'file',
-        privacyLevel: 'confidential',
+        privacyLevel: 'sensitive',
         encryptionEnabled: true,
         retentionDays: 365
       }
@@ -142,7 +142,7 @@ export const MEMORY_CONFIG: ElementTypeTestConfig = {
       required: false,
       validValues: [7, 30, 90, 365],
       invalidValues: [
-        { value: -1, expectedError: 'positive integer' },
+        { value: -1, expectedError: 'whole days' },
         { value: 0, expectedError: 'minimum|invalid' }
       ]
     },
@@ -151,7 +151,7 @@ export const MEMORY_CONFIG: ElementTypeTestConfig = {
       displayName: 'Privacy Level',
       type: 'enum',
       required: false,
-      validValues: ['public', 'shared', 'private', 'confidential'],
+      validValues: ['public', 'private', 'sensitive'],
       invalidValues: [
         { value: 'invalid', expectedError: 'privacy|level|invalid' }
       ]
@@ -168,7 +168,7 @@ export const MEMORY_CONFIG: ElementTypeTestConfig = {
       displayName: 'Max Entries',
       type: 'number',
       required: false,
-      validValues: [100, 1000, 5000, 10000],
+      validValues: [100, 500, 1000],
       invalidValues: [
         { value: 0, expectedError: 'minimum|invalid' },
         { value: -1, expectedError: 'negative|invalid' }
@@ -292,7 +292,7 @@ export const MEMORY_CONFIG: ElementTypeTestConfig = {
       description: 'Privacy level must be valid',
       validate: (data) => {
         if (!data.metadata?.privacyLevel) return { valid: true };
-        const validLevels = ['public', 'shared', 'private', 'confidential'];
+        const validLevels = ['public', 'private', 'sensitive'];
         return {
           valid: validLevels.includes(data.metadata.privacyLevel),
           message: `Privacy level must be one of: ${validLevels.join(', ')}`

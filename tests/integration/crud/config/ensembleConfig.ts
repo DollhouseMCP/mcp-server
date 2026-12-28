@@ -201,7 +201,7 @@ export const ENSEMBLE_CONFIG: ElementTypeTestConfig = {
       validValues: [1, 2, 3, 5],
       invalidValues: [
         { value: 0, expectedError: 'minimum|invalid' },
-        { value: 11, expectedError: 'maximum|exceeded' }
+        { value: 11, expectedError: 'maxNestingDepth' }
       ]
     }
   ],

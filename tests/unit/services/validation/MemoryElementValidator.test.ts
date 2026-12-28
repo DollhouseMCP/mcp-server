@@ -170,7 +170,7 @@ describe('MemoryElementValidator', () => {
         const result = await validator.validateCreate(data);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes('must be a string'))).toBe(true);
+        expect(result.errors.some(e => e.includes('Invalid storage backend'))).toBe(true);
       });
 
       it('should suggest adding storage backend when not present', async () => {
@@ -188,18 +188,18 @@ describe('MemoryElementValidator', () => {
 
     describe('Retention Days Validation', () => {
       describe('Numeric Format', () => {
-        it.each([[30, true], [0, true], [-1, false], [30.5, false], [999999, true]])('validates numeric retention %s', async (retentionDays, valid) => {
+        it.each([[30, true], [0, false], [-1, false], [30.5, false], [999999, true]])('validates numeric retention %s', async (retentionDays, valid) => {
           const result = await validator.validateCreate({name: 'Test Memory', description: 'A test memory', content: 'Memory content', retentionDays});
           expect(result.isValid).toBe(valid);
-          if (!valid) expect(result.errors).toContain('Retention days must be a positive integer');
+          if (!valid) expect(result.errors.join(' ')).toContain('whole days');
         });
 
       });
 
       describe('String Format', () => {
-        it.each(['30d', '1w', '6m', '1y', '20y'])('accepts retention %s', async retention_days => {
+        it.each(['30d', '1w', '6m', '1y', '20y'])('rejects abbreviated retention %s', async retention_days => {
           const result = await validator.validateCreate({name: 'Test Memory', description: 'A test memory', content: 'Memory content', retention_days});
-          expect(result.isValid).toBe(true);
+          expect(result.isValid).toBe(false);
         });
 
         it('should reject invalid string format', async () => {
@@ -213,7 +213,7 @@ describe('MemoryElementValidator', () => {
           const result = await validator.validateCreate(data);
 
           expect(result.isValid).toBe(false);
-          expect(result.errors.some(e => e.includes('Invalid retention format'))).toBe(true);
+          expect(result.errors.some(e => e.includes('whole days'))).toBe(true);
         });
 
       });
@@ -238,7 +238,7 @@ describe('MemoryElementValidator', () => {
           description: 'A test memory',
           content: 'Memory content',
           retention_policy: {
-            default: 30
+            default: '30 days'
           }
         };
 
@@ -287,7 +287,7 @@ describe('MemoryElementValidator', () => {
         const result = await validator.validateCreate(data);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes('Invalid default retention'))).toBe(true);
+        expect(result.errors.some(e => e.includes('whole days'))).toBe(true);
       });
     });
 
@@ -398,7 +398,7 @@ describe('MemoryElementValidator', () => {
         const result = await validator.validateCreate(data);
 
         expect(result.isValid).toBe(false);
-        expect(result.errors.some(e => e.includes('must be a number'))).toBe(true);
+        expect(result.errors.some(e => e.includes('must be an integer'))).toBe(true);
       });
 
       it('should warn about high priority (> 50)', async () => {
@@ -426,9 +426,8 @@ describe('MemoryElementValidator', () => {
 
         const result = await validator.validateCreate(data);
 
-        // autoLoad: false is valid, and priority is ignored when autoLoad is false
-        expect(result.isValid).toBe(true);
-        expect(result.errors).toHaveLength(0);
+        expect(result.isValid).toBe(false);
+        expect(result.errors.join(' ')).toContain('Priority');
       });
     });
   });
@@ -443,8 +442,7 @@ describe('MemoryElementValidator', () => {
       };
 
       const result = await validator.validateCreate(data);
-
-      expect(result.isValid).toBe(true);
+      expect(result.isValid).toBe(false);
     });
 
     it('should handle undefined retention days', async () => {

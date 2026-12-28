@@ -15,6 +15,7 @@
  */
 
 import { describe, it, expect, jest, beforeEach } from '@jest/globals';
+import { refusedElementContent } from '../../../../src/services/validation/ElementRequestValidationError.js';
 import { MemorySaveHandler } from '../../../../src/handlers/mcp-aql/MemorySaveHandler.js';
 import type { HandlerRegistry } from '../../../../src/handlers/mcp-aql/MCPAQLHandler.js';
 
@@ -62,6 +63,65 @@ describe('MemorySaveHandler failure-ledger retry guard (#2329)', () => {
       { memoryManager: manager } as unknown as HandlerRegistry,
       (name) => `session-a:${name}`,
     );
+  });
+
+  it.each(['flush', 'timer', 'clear'])('keeps the first pending append when the second fails before %s', async action => {
+    jest.useFakeTimers();
+    try {
+      const params = {element_name: 'doomed-memory', content: 'First note'};
+      await handler.dispatch('addEntry', params);
+      const pending = [...handler['pendingSaves'].values()][0];
+      expect(pending).toBeDefined();
+      manager.assertPersistable.mockRejectedValueOnce(refusedElementContent({
+        path: 'metadata.maxEntries', message: 'Invalid maxEntries', reason: 'definition_invalid',
+      }));
+      await expect(handler.dispatch('addEntry', {...params, content: 'Second note'})).rejects.toThrow('maxEntries');
+      expect([...handler['pendingSaves'].values()][0]).toBe(pending);
+      expect(memory.commitAppendCandidate).toHaveBeenCalledTimes(1);
+      expect(handler['failedMemorySaves'].size).toBe(0);
+      if (action === 'timer') await jest.runOnlyPendingTimersAsync();
+      if (action === 'clear') await handler.dispatch('clear', {element_name: params.element_name});
+      await handler.flushPendingSaves();
+      expect(manager.save).toHaveBeenCalledTimes(1);
+      expect(handler.hasRetainedMemoryWork()).toBe(false);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it('leaves a pending timer intact when clear requires repair', async () => {
+    jest.useFakeTimers();
+    try {
+      await handler.dispatch('addEntry', {element_name: 'doomed-memory', content: 'First note'});
+      const pending = [...handler['pendingSaves'].values()][0];
+      expect(pending.memory).toBe(memory);
+      Object.assign(memory.metadata, {priority: 0});
+      await expect(handler.dispatch('clear', {element_name: 'doomed-memory'})).rejects.toThrow('priority');
+      expect(memory.clearAll).not.toHaveBeenCalled();
+      expect([...handler['pendingSaves'].values()][0]).toBe(pending);
+      Object.assign(memory.metadata, {priority: 1});
+      await jest.runOnlyPendingTimersAsync();
+      expect(manager.save).toHaveBeenCalledWith(memory);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('does not retry a late value refusal on the next drain', async () => {
+    const refusal = refusedElementContent({path: 'metadata.maxEntries', message: 'Invalid maxEntries', reason: 'definition_invalid'});
+    await handler.dispatch('addEntry', {element_name: 'doomed-memory', content: 'First note'});
+    manager.save.mockRejectedValueOnce(refusal);
+    await handler.flushPendingSaves();
+    const retained = [...handler['failedMemorySaves'].values()][0];
+    expect(retained.memory).toBe(memory);
+    expect(retained.error).toBe(refusal);
+    await expect(handler.flushPendingSaves()).rejects.toBe(refusal);
+    expect(manager.save).toHaveBeenCalledTimes(1);
+    const repaired = makeMemory('doomed-memory');
+    manager.find.mockResolvedValue(repaired);
+    await manager.save(repaired);
+    await expect(handler.flushPendingSaves()).rejects.toBe(refusal);
+    await expect(handler.dispatch('addEntry', {element_name: 'doomed-memory', content: 'Another note'})).rejects.toBe(refusal);
+    expect(manager.save.mock.calls.map(([candidate]) => candidate)).toEqual([memory, repaired]);
+    expect(handler.hasRetainedMemoryWork()).toBe(true);
   });
 
   async function seedFailedSave() {

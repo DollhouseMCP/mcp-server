@@ -75,12 +75,6 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 /* eslint-enable @typescript-eslint/no-unused-vars */
 
-// Remaining stored-element value rules outside request-validator coverage (#3300).
-const knownInvalidEditFields: Partial<Record<ElementType, readonly string[]>> = {
-  [ElementType.MEMORY]: ['metadata.privacyLevel', 'metadata.maxEntries'],
-  [ElementType.ENSEMBLE]: ['metadata.maxNestingDepth'],
-};
-
 // ============================================================================
 // Helper Functions
 // ============================================================================
@@ -447,10 +441,7 @@ describe.each(ELEMENT_TYPE_REGISTRY)(
             expect(created.isError).not.toBe(true);
           });
 
-          const knownFailure = knownInvalidEditFields[config.type]?.includes(fieldPath)
-            && !(fieldPath === 'metadata.maxEntries' && value === -1);
-          const test = knownFailure ? it.failing : it;
-          test(`should reject invalid field ${fieldPath} case ${index}`, async () => {
+          it(`should reject invalid field ${fieldPath} case ${index}`, async () => {
             const result = await editElementViaTool(context.server, element.name, config.type, fieldPath, value);
             expect(result.isError === true || result.content[0].text.includes('❌')).toBe(true);
             expect(result.content[0].text).toMatch(new RegExp(expectedError, 'i'));

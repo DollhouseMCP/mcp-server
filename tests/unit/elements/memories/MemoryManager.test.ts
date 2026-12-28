@@ -10,6 +10,8 @@ import { MemoryManager } from '../../../../src/elements/memories/MemoryManager.j
 import { Memory } from '../../../../src/elements/memories/Memory.js';
 import { MemorySaveHandler } from '../../../../src/handlers/mcp-aql/MemorySaveHandler.js';
 import { ElementType } from '../../../../src/portfolio/types.js';
+import { PortfolioSyncManager } from '../../../../src/portfolio/PortfolioSyncManager.js';
+import { GitHubPortfolioIndexer } from '../../../../src/portfolio/GitHubPortfolioIndexer.js';
 import { PortfolioManager } from '../../../../src/portfolio/PortfolioManager.js';
 import { FileLockManager } from '../../../../src/security/fileLockManager.js';
 import { FileOperationsService } from '../../../../src/services/FileOperationsService.js';
@@ -98,6 +100,84 @@ describe('MemoryManager', () => {
 
     // Clear manager caches to avoid stale data between tests
     manager.clearCache();
+  });
+
+  it('skips repeat downloads of a corrected indexed memory even when equivalent duration text changes', async () => {
+    const indexer = new GitHubPortfolioIndexer();
+    const type = ElementType.MEMORY;
+    const files = ['notes.md', 'notes.yaml'].map(name => ({type: 'file', path: 'memories/' + name, name}));
+    const report = await indexer['createIndexEntriesBatch'](type, files);
+    expect(report.items.map(item => item.path)).toEqual(['memories/notes.md']);
+    const sync = new PortfolioSyncManager({
+      managerLookup: {managerFor: () => manager},
+      configManager: {getConfig: () => ({sync: {individual: {require_confirmation: true}}})},
+      indexer: {getIndex: async () => ({elements: new Map([[type, report.items]])})},
+    } as never);
+    const pathName = path.join(memoriesDir, 'notes.yaml');
+    const source = 'name: notes\ndescription: Stored memory\nretentionDays: 30d\nentries: []\n';
+    await fs.writeFile(pathName, source.replace('30d', '30'));
+    const fetchSource = jest.spyOn(sync as any, 'fetchRemoteElementContent').mockResolvedValue(source);
+    const write = jest.spyOn(manager, 'writeDefinitionContent');
+    try {
+      const download = (force: boolean) => sync['downloadElement']('notes', type, undefined, force, 'token');
+      expect(await download(true)).toMatchObject({success: true});
+      expect(await fs.readFile(pathName, 'utf8')).toContain('retentionDays: 999999');
+      manager.clearCache();
+      expect(await download(false)).toMatchObject({success: true, skipped: true});
+      fetchSource.mockResolvedValue(source.replace('30d', '1y'));
+      expect(await download(true)).toMatchObject({success: true, skipped: true});
+      expect(write).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSource.mockRestore();
+      write.mockRestore();
+    }
+  });
+
+  it.each([false, true])('imports stored configuration before appending markdown with nested metadata=%s', async nested => {
+    const fields = ['name: Imported legacy', 'description: Imported notes', 'privacy_level: invalid',
+      'storage_backend: indexed', 'on_full: typo', 'retentionDays: "30"', 'maxEntries: .nan'];
+    const header = nested ? ['metadata:', ...fields.map(field => '  ' + field)] : fields;
+    const raw = ['---', ...header, 'entries:', '  - id: old', '    content: Stored note',
+      '    timestamp: "2026-09-28T12:00:00.000Z"', '    expiresAt: "2030-05-15T12:00:00.000Z"', '---', 'New note'].join('\n');
+    const memory = await manager.importElement(raw);
+    expect(memory.metadata).toMatchObject({privacyLevel: 'private', storageBackend: 'indexed', onFull: 'error',
+      retentionDays: 30, maxEntries: 1000});
+    expect(memory.getEntries().size).toBe(2);
+    expect((await memory.getEntry('old'))?.expiresAt?.toISOString()).toBe('2030-05-15T12:00:00.000Z');
+    await expect(manager.importElement(raw.replace('.nan', '-42'))).rejects.toThrow('maxEntries');
+  });
+
+  it.each(['30', '30d'])('loads stored direct retention %s without changing existing dates or source bytes', async retention => {
+    const file = 'stored-retention.yaml';
+    const location = path.join(memoriesDir, file);
+    const source = ['name: Stored retention', 'description: Existing notes', 'maxEntries: .nan',
+      'retentionDays: "' + retention + '"', 'entries:', '  - id: "old"', '    content: "Existing entry"',
+      '    timestamp: "2026-09-28T12:00:00.000Z"'].join('\n');
+    await fs.writeFile(location, source);
+    const loaded = await manager.load(file);
+    expect(await fs.readFile(location, 'utf8')).toBe(source);
+    expect(loaded.metadata.maxEntries).toBe(1000);
+    expect(loaded.getOnFullPolicy()).toBe(retention === '30' ? 'evict_oldest' : 'error');
+    const added = await loaded.addEntry('Added after load');
+    const expiry = new Date(added.timestamp);
+    expiry.setDate(expiry.getDate() + (retention === '30' ? 30 : 999999));
+    expect(Math.abs(added.expiresAt!.getTime() - expiry.getTime())).toBeLessThan(1000);
+    await manager.save(loaded);
+    const stored = await fs.readFile(location, 'utf8');
+    expect(stored).toContain('maxEntries: 1000');
+    await manager.assertGuardedReadFidelity(stored, file, 'Stored retention', true);
+    manager.clearCache();
+    const fresh = await manager.load(file);
+    expect(fresh.getOnFullPolicy()).toBe(loaded.getOnFullPolicy());
+    expect((await fresh.getEntry('old'))?.timestamp.toISOString()).toBe('2026-09-28T12:00:00.000Z');
+  });
+
+  it.each(['', 'maxEntries: .nan', 'priority: .inf'])('preserves the guarded hydration of a stored head with %s', async config => {
+    const raw = [config, 'name: Example', 'description: Test memory Example', 'author: test-author', 'version: 1.0.0',
+      'memoryType: user', 'autoLoad: false', 'tags:', '  - test', 'entries:', '  - id: "one"',
+      '    content: "Preserved entry"', '    timestamp: "2026-09-28T12:00:00.000Z"'].join('\n');
+    await manager.assertGuardedReadFidelity(raw, 'example.yaml', 'Example', true);
+    if (config) await expect(manager.assertGuardedReadFidelity(raw, 'example.yaml', 'Example')).rejects.toThrow();
   });
 
   it('returns a rejected promise instead of throwing for guarded findForUpdate', async () => {
@@ -213,20 +293,12 @@ describe('MemoryManager', () => {
     });
 
     it('fails closed for invalid policies at create, import, and legacy load boundaries', async () => {
-      const created = await manager.create({
-        name: 'Invalid Create Policy', description: 'Create-boundary policy test',
-        retentionDays: 30, maxEntries: 1, onFull: 'errorr' as never,
-      });
-      expect(created.metadata.onFull).toBe('error');
-      const kept = await created.addEntry('Kept');
-      await expect(created.addEntry('Blocked')).rejects.toThrow('is full');
-      expect(created.getEntries().has(kept.id)).toBe(true);
-
-      const createdAlias = await manager.create({
-        name: 'Invalid Create Alias', description: 'Create alias policy test',
-        retentionDays: 30, maxEntries: 1, on_full: 'errorr',
-      } as never);
-      expect(createdAlias.metadata.onFull).toBe('error');
+      for (const key of ['onFull', 'on_full']) {
+        await expect(manager.create({
+          name: 'Invalid Create Policy', description: 'Create-boundary policy test',
+          retentionDays: 30, maxEntries: 1, [key]: 'errorr',
+        })).rejects.toThrow('onFull');
+      }
 
       const imported = await manager.importElement(JSON.stringify({
         metadata: { name: 'Invalid Import Alias', retentionDays: 30, maxEntries: 1, on_full: 123 },

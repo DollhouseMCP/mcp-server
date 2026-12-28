@@ -52,6 +52,7 @@ const ENTRY_FIELD_LIMITS = [
 const CANDIDATE_VALUE_SQLSTATES = new Set(['22001', '22007', '22008', '22021', '22P05']);
 
 interface ExpectedHeadWrite {
+  readonly content?: string;
   readonly token: MemoryHeadToken;
   readonly revision: bigint;
 }
@@ -98,7 +99,7 @@ export interface PreparedDatabaseMemoryHeadWrite {
 }
 
 export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer implements IMemoryHeadStore {
-  private guardedReadCheck?: (content: string, locator: string, name: string) => Promise<void>;
+  private guardedReadCheck?: (content: string, locator: string, name: string, stored?: boolean) => Promise<void>;
   constructor(db: DatabaseInstance, getCurrentUserId: UserIdResolver,
     private readonly legacyMutationGuard?: DatabaseMemoryLegacyMutationGuard,
     private readonly writeAdmission: ElementWriteAdmissionProvider = NOOP_ELEMENT_WRITE_ADMISSION_PROVIDER) {
@@ -111,7 +112,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
   }
 
   /** Actual durable factory installs this once, before exposing its manager. */
-  bindGuardedReadFidelity(check: (content: string, locator: string, name: string) => Promise<void>): void {
+  bindGuardedReadFidelity(check: (content: string, locator: string, name: string, stored?: boolean) => Promise<void>): void {
     if (this.guardedReadCheck || typeof check !== 'function') throw new Error('Guarded read predicate binding is invalid');
     this.guardedReadCheck = check;
   }
@@ -275,7 +276,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
   async prepareHeadWriteInAdmission(
     authority: DatabaseMemoryWriteAuthority, expected: MemoryHeadToken, nextName: string,
     content: string, metadata: ElementWriteMetadata,
-    admission: PreparedElementWriteAdmission | null,
+    admission: PreparedElementWriteAdmission | null, capturedContent?: string,
   ): Promise<PreparedDatabaseMemoryHeadWrite> {
     const userId = this.userId;
     const tx = requireDatabaseMemoryWriteAuthority(authority, this, userId);
@@ -286,7 +287,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
       throw this.createInvalidHeadError('Memory head YAML must be non-empty');
     }
     const inputMetadata = { ...metadata, tags: [...metadata.tags] };
-    const expectedHead = { token, revision };
+    const expectedHead = { token, revision, content: capturedContent };
     let prepared: ReturnType<DatabaseMemoryStorageLayer['prepareMemoryContent']>;
     let saved: { id: string; revision?: bigint };
     try {
@@ -389,6 +390,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
         autoLoad: extracted.autoLoad ?? null,
         priority: extracted.priority ?? null,
       };
+      if (expectedHead?.content !== undefined) await this.verifyCapturedHead(tx, expectedHead, userId);
       const rows = await this.writeElementRow(tx, values, options, userId, expectedHead);
 
       const row = rows.at(0);
@@ -443,6 +445,26 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
       `Memory persisted to database: ${elementName}`,
       { elementId: saved.id, name: elementName });
 
+  }
+
+  /** Acquire the owner lock only after principal quota admission. */
+  private async verifyCapturedHead(tx: DrizzleTx, expected: ExpectedHeadWrite, userId: string): Promise<void> {
+    const {token, revision, content} = expected;
+    const [row] = await tx.select({raw: elements.rawContent}).from(elements).where(and(
+      eq(elements.userId, userId), eq(elements.id, token.ownerId), eq(elements.elementType, 'memories'),
+      eq(elements.name, token.name), eq(elements.storageRevision, revision),
+    )).for('update');
+    if (!row || row.raw !== content) throw this.createStaleWriteError(token.name, token.ownerId);
+    if (!this.guardedReadCheck) return;
+    const checkpoint = () => {
+      if (userId !== this.userId) throw this.createInvalidHeadError('Memory owner changed');
+    };
+    const observed = await new DatabaseMemoryReconciliationInspector(this.db, () => this.userId)
+      .inspectGuardedReadInTransaction(tx, {userId, memoryId: token.ownerId}, checkpoint, true);
+    if (observed.inspection.status !== 'equivalent' || observed.inspection.diagnosticsTruncated ||
+        observed.rawContent !== content) throw this.createInvalidHeadError('Stored memory read fidelity refused');
+    await this.guardedReadCheck(row.raw, token.ownerId, token.name, true);
+    checkpoint();
   }
 
   private async writeElementRow(

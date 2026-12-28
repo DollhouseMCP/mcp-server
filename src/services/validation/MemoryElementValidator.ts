@@ -17,30 +17,20 @@ import { ValidationService } from './ValidationService.js';
 import { TriggerValidationService } from './TriggerValidationService.js';
 import { MetadataService } from '../MetadataService.js';
 import { MEMORY_CONSTANTS } from '../../elements/memories/constants.js';
-import { SECURITY_LIMITS } from '../../security/constants.js';
+import { appendMemoryPriorityWarning, memoryErrors, memoryRequestAliases } from '../../elements/memories/memoryValues.js';
 import type { ElementRequestIssue } from './ElementRequestValidationError.js';
 
-const VALID_STORAGE_BACKENDS = ['file', 'memory', 'sqlite', 'hybrid'];
 const VALID_RETENTION_PATTERNS = /^(\d+)([dDwWmMyY])$/; // e.g., "30d", "1y", "6m"
 
 export class MemoryElementValidator extends GenericElementValidator {
   protected override readonly typeControlFields = ['storageBackend', 'privacyLevel', 'privacy_level', 'onFull', 'on_full', 'retentionDays', 'retention_policy.default', 'retention_policy.byTag.*'];
   protected override readonly rawTypeFields = ['entries'];
   protected override readonly typeFieldAliases = {
-    "storage_backend": "storageBackend",
-    "retention_days": "retentionDays",
-    "retentionPolicy": "retention_policy",
+    ...memoryRequestAliases,
     "auto_load": "autoLoad",
     "retention_policy.by_tag": "retention_policy.byTag"
 };
   protected override readonly typeDependencyGroups = [["autoLoad", "priority"]];
-
-  protected override requestTypeVariants(changes: Record<string, unknown>): Record<string, unknown>[] {
-    if (!Object.hasOwn(changes, 'storageBackend') && !Object.hasOwn(changes, 'storage_backend')) return super.requestTypeVariants(changes);
-    const {storage_backend: _alias, ...canonical} = changes;
-    canonical.storageBackend = resolveMemoryStorageBackend(changes);
-    return super.requestTypeVariants(canonical);
-  }
 
   constructor(
     validationService: ValidationService,
@@ -48,6 +38,15 @@ export class MemoryElementValidator extends GenericElementValidator {
     metadataService: MetadataService
   ) {
     super(ElementType.MEMORY, validationService, triggerValidationService, metadataService);
+  }
+
+  // Standalone configuration checks retain the loader's precedence. Writes
+  // compare both original declarations against the captured record separately.
+  protected override requestTypeVariants(changes: Record<string, unknown>): Record<string, unknown>[] {
+    if (!Object.hasOwn(changes, 'storageBackend') || !Object.hasOwn(changes, 'storage_backend')) return super.requestTypeVariants(changes);
+    const {storage_backend: _alias, ...canonical} = changes;
+    canonical.storageBackend = resolveMemoryStorageBackend(changes);
+    return super.requestTypeVariants(canonical);
   }
 
   /**
@@ -83,18 +82,9 @@ export class MemoryElementValidator extends GenericElementValidator {
   protected override validateTypeFields(record: Record<string, unknown>, errors: string[], warnings: string[], issues: ElementRequestIssue[] = [], element?: Record<string, unknown>, options?: ElementValidationOptions): void {
     this.validateMemorySizes(record, errors, issues);
     this.validateEntryContent(record.entries, errors, issues, storedMemoryEntries(element), options?.preparedMemoryEntries);
-    // Validate storage backend
-    if (record.storageBackend !== undefined || record.storage_backend !== undefined) {
-      const backend = record.storageBackend || record.storage_backend;
-      const backendResult = this.validateStorageBackend(backend);
-      this.appendValidationResult(backendResult, errors, warnings);
-    }
-
-    // Validate retention policy
-    if (record.retentionDays !== undefined || record.retention_days !== undefined) {
-      const retention = record.retentionDays || record.retention_days;
-      const retentionResult = this.validateRetentionDays(retention);
-      this.appendValidationResult(retentionResult, errors, warnings);
+    for (const {field, message} of memoryErrors(record)) {
+      errors.push(message);
+      issues.push({path: field ?? 'metadata', message});
     }
 
     // Validate retention policy object format
@@ -111,77 +101,20 @@ export class MemoryElementValidator extends GenericElementValidator {
       this.appendValidationResult(autoLoadResult, errors, warnings);
     }
 
-    // Validate priority if autoLoad is true
-    if ((record.autoLoad === true || record.auto_load === true) && record.priority !== undefined) {
-      const priorityResult = this.validatePriority(record.priority);
-      this.appendValidationResult(priorityResult, errors, warnings);
-    }
-
+    appendMemoryPriorityWarning(record, warnings);
   }
 
-  /**
-   * Validate storage backend
-   */
-  private validateStorageBackend(backend: unknown): ValidationResult {
-    if (backend === null || backend === undefined) return ValidatorHelpers.pass();
-    if (typeof backend !== 'string') {
-      return ValidatorHelpers.fail(['Storage backend must be a string']);
-    }
-
-    const sanitized = this.validationService.validateAndSanitizeInput(backend, {
-      maxLength: SECURITY_LIMITS.MAX_ENUM_FIELD_LENGTH,
-      allowSpaces: false
-    });
-
-    if (!sanitized.isValid) {
-      return ValidatorHelpers.fail(sanitized.errors || ['Invalid storage backend']);
-    }
-
-    const normalizedBackend = sanitized.sanitizedValue!.toLowerCase();
-    if (!VALID_STORAGE_BACKENDS.includes(normalizedBackend)) {
-      return ValidatorHelpers.fail([
-        `Invalid storage backend '${normalizedBackend}'. Valid options: ${VALID_STORAGE_BACKENDS.join(', ')}`
-      ]);
-    }
-
-    return ValidatorHelpers.pass();
-  }
-
-  /**
-   * Validate retention days (number or string format like "30d")
-   */
-  private validateRetentionDays(retention: unknown, policy = false): ValidationResult {
-    if (retention === null || retention === undefined) {
-      return ValidatorHelpers.pass();
-    }
-
-    // Handle numeric retention days
-    // Note: Memories are permanent by default. We only validate that the value is valid,
-    // not that it's "too long" - permanent retention is expected behavior.
-    if (typeof retention === 'number') {
-      if (!Number.isInteger(retention) || retention < 0) {
-        return ValidatorHelpers.fail(['Retention days must be a positive integer']);
-      }
-      return ValidatorHelpers.pass();
-    }
-
-    // Handle string format (e.g., "30d", "1y")
+  private validateTagRetention(retention: unknown): ValidationResult {
+    if (retention === null || retention === undefined) return ValidatorHelpers.pass();
+    if (typeof retention === 'number' && Number.isInteger(retention) && retention >= 0) return ValidatorHelpers.pass();
     if (typeof retention === 'string') {
-      if (policy && memoryDurationDays(retention) !== undefined) return this.validateRetentionDays(parseMemoryRetentionDays(retention));
+      if (memoryDurationDays(retention) !== undefined) return this.validateTagRetention(parseMemoryRetentionDays(retention));
       const numeric = retention.trim() !== '' && Number.isInteger(Number(retention)) && Number(retention) >= 0;
-      const match = numeric || VALID_RETENTION_PATTERNS.test(retention);
-      if (!match) {
-        return ValidatorHelpers.fail([
-          'Invalid retention format. Use number of days or format like "30d", "6m", "1y"'
-        ]);
-      }
-
-      // Format is valid - no need to validate the actual duration
-      // since permanent retention is the expected default
-      return ValidatorHelpers.pass();
+      if (numeric || VALID_RETENTION_PATTERNS.test(retention)) return ValidatorHelpers.pass();
     }
-
-    return ValidatorHelpers.fail(['Retention must be a number or string like "30d"']);
+    return ValidatorHelpers.fail([
+      'Use non-negative whole days, "permanent", or a tag duration such as 30d, 2w, 6m or 1y.'
+    ]);
   }
 
   /**
@@ -195,17 +128,6 @@ export class MemoryElementValidator extends GenericElementValidator {
     const policyObj = policy as Record<string, unknown>;
     const warnings: string[] = [];
 
-    // Validate default retention
-    if (policyObj.default !== undefined) {
-      const defaultResult = this.validateRetentionDays(policyObj.default, true);
-      if (!defaultResult.isValid) {
-        return ValidatorHelpers.fail([
-          `Invalid default retention: ${defaultResult.errors.join(', ')}`
-        ]);
-      }
-      warnings.push(...defaultResult.warnings);
-    }
-
     // Validate tag-specific retentions
     if (policyObj.byTag !== undefined || policyObj.by_tag !== undefined) {
       const byTag = policyObj.byTag || policyObj.by_tag;
@@ -214,7 +136,7 @@ export class MemoryElementValidator extends GenericElementValidator {
       }
 
       for (const [tag, retention] of Object.entries(byTag as Record<string, unknown>)) {
-        const tagResult = this.validateRetentionDays(retention, true);
+        const tagResult = this.validateTagRetention(retention);
         if (!tagResult.isValid) {
           return ValidatorHelpers.fail([
             `Invalid retention for tag '${tag}': ${tagResult.errors.join(', ')}`
@@ -237,29 +159,6 @@ export class MemoryElementValidator extends GenericElementValidator {
   private validateAutoLoad(autoLoad: unknown): ValidationResult {
     if (typeof autoLoad !== 'boolean') {
       return ValidatorHelpers.fail(['Auto-load flag must be a boolean']);
-    }
-
-    return ValidatorHelpers.pass();
-  }
-
-  /**
-   * Validate priority for auto-load memories
-   */
-  private validatePriority(priority: unknown): ValidationResult {
-    if (typeof priority !== 'number') {
-      return ValidatorHelpers.fail(['Priority must be a number']);
-    }
-
-    if (!Number.isInteger(priority) || priority < 1 || priority > 99) {
-      return ValidatorHelpers.fail(['Priority must be an integer between 1 and 99']);
-    }
-
-    if (priority > 50) {
-      return {
-        isValid: true,
-        errors: [],
-        warnings: ['High priority (> 50) memories will load very early in the session']
-      };
     }
 
     return ValidatorHelpers.pass();

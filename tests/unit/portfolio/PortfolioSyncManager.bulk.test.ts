@@ -105,7 +105,7 @@ describe('PortfolioSyncManager bulk operations', () => {
     jest
       .spyOn(manager as any, 'downloadElement')
       .mockResolvedValueOnce({ success: true })
-      .mockResolvedValueOnce({ success: false, message: 'Element is already up to date' })
+      .mockResolvedValueOnce({ success: true, skipped: true, message: 'Element is already up to date' })
       .mockRejectedValueOnce(new Error('Network boom'));
 
     const result = await (manager as any).bulkDownload(ElementType.PERSONA, true);

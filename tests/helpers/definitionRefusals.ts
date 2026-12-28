@@ -23,7 +23,7 @@ export const definitionRefusals = {
   INVALID_DECISION_FRAMEWORK: ['extensions.decisionFramework', 'Invalid decision framework. Must be one of: rule_based, ml_based, programmatic, hybrid, llm_driven'],
   INVALID_RISK_TOLERANCE: ['extensions.riskTolerance', 'Invalid risk tolerance. Must be one of: conservative, moderate, aggressive'],
   AGENT_STATE_TOO_LARGE: ['metadata.state', 'Agent state exceeds the size limit.'],
-  INVALID_RETENTION_DAYS: ['metadata.retentionDays', 'Retention days must be between 1 and 999999'],
+  INVALID_RETENTION_DAYS: ['metadata.retentionDays', 'Retention days must be between 1 and 999999 whole days. Use retention_policy.default "permanent" for permanent retention.'],
   INVALID_MAX_ENTRIES: ['metadata.maxEntries', 'Invalid maxEntries. Max entries must be between 1 and 1000'],
   MEMORY_TOO_LARGE: ['content', 'Total memory size exceeds the limit.'],
   CIRCULAR_DEPENDENCY: ['metadata.elements[0].dependencies', 'Circular dependencies detected in ensemble members.'],
