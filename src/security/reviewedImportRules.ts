@@ -15,7 +15,7 @@ export function isReviewedImportRule(description: string): boolean {
   return reviewed.getStore()?.has(description) ?? false;
 }
 
-export function withOrdinaryReadPolicy<T>(read: () => Promise<T>): Promise<T> {
+export function withOrdinaryReadPolicy<T>(read: () => T): T {
   return reviewed.exit(read);
 }
 

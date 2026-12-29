@@ -11,9 +11,13 @@
  * @since v2.2.0 — Phase 4, Step 4.3
  */
 
+import { createHash } from 'node:crypto';
 import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
 import { eq, and, or, gt, inArray, sql } from 'drizzle-orm';
+import { contentLoadIssue, isContentRejection } from '../security/contentRejection.js';
+import { withOrdinaryReadPolicy } from '../security/reviewedImportRules.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
+import { BoundedDiagnosticMap } from '../utils/BoundedDiagnosticMap.js';
 import type { DatabaseInstance } from '../database/connection.js';
 import { withUserRead } from '../database/rls.js';
 import { elements, elementTags } from '../database/schema/elements.js';
@@ -29,8 +33,10 @@ import {
   type ElementWriteMetadata,
   type NamedCandidate,
   type StorageCacheVersion,
+  type StorageCollectionOptions,
   type StorageScanOptions,
   type StorageReference,
+  type UnindexedEntry,
   type WriteContentOptions,
   type FreshCollectionSnapshot,
 } from './IStorageLayer.js';
@@ -66,6 +72,20 @@ function assertRowReference(reference: string): void {
 
 const SERIALIZABLE_DELETE_ATTEMPTS = 3;
 const MAX_INDEX_STATES = 256;
+
+// Writers and readers may use different layer instances. Keep only digests of sources
+// checked by this process, bounded per tenant and type. Eviction just forces a recheck.
+const checkedSources = new BoundedDiagnosticMap<BoundedDiagnosticMap<string>>(MAX_INDEX_STATES);
+
+function checkedRows(userId: string, type: string): BoundedDiagnosticMap<string> {
+  const scope = `${userId}:${type}`;
+  let rows = checkedSources.get(scope);
+  if (!rows) {
+    rows = new BoundedDiagnosticMap<string>(1024);
+    checkedSources.set(scope, rows);
+  }
+  return rows;
+}
 
 interface DatabaseIndexState {
   nameToIdMap: Map<string, string>;
@@ -223,7 +243,27 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     }
   }
 
-  async listSummaries(options?: { includePublic?: boolean }): Promise<ElementIndexEntry[]> {
+  protected abstract validateSummarySource(content: string, reference: string): void;
+
+  /** Only successful stored reads qualify for reuse. A write can have a different admission policy. */
+  protected checkSummarySource(userId: string, id: string, content: string, hash: string): UnindexedEntry | undefined {
+    try {
+      withOrdinaryReadPolicy(() => this.validateSummarySource(content, id));
+      checkedRows(userId, this.elementType).set(id, hash);
+      return undefined;
+    } catch (error) {
+      return { name: 'Error', reason: 'Stored definition unavailable', candidateNames: [], unattributed: false,
+        ...(isContentRejection(error) && { contentRejected: true, loadIssue: contentLoadIssue(error) }) };
+    }
+  }
+
+  async listSummaries(options?: { includePublic?: boolean; freshMetadata?: boolean }): Promise<ElementIndexEntry[]> {
+    // Guarded identity lookups need every locator, including unreadable definitions.
+    const snapshot = await this.querySummaries({ ...options, verifySources: !options?.freshMetadata });
+    return snapshot.entries;
+  }
+
+  private async querySummaries(options?: StorageCollectionOptions) {
     const userId = this.userId;
     if (!this.getState(userId).scanCompleted) {
       await this.scan();
@@ -239,13 +279,21 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
       ? or(eq(elements.userId, userId), eq(elements.visibility, 'public'))
       : eq(elements.userId, userId);
 
+    // Compare the actual bytes in the same SELECT. A direct update can leave every
+    // projected column, including content_hash and updated_at, unchanged.
+    const checked = options?.verifySources ? Object.fromEntries(checkedRows(userId, this.elementType)) : undefined;
+    const source = checked ? sql<string | null>`case when
+      (${JSON.stringify(checked)}::jsonb ->> ${elements.id}::text) = encode(sha256(convert_to(${elements.rawContent}, 'UTF8')), 'hex')
+      then null else ${elements.rawContent} end`.as('raw_content') : sql<null>`null`;
+
     return withUserRead(this.db, userId, async (tx) => {
       const rows = await tx
         .select({
           id: elements.id,
           name: elements.name,
+          source,
           // Older imports may only have a JSONB description. Return string scalars
-          // in the existing batch query, never the metadata document or raw content.
+          // in the existing batch query, never the metadata document.
           description: sql<string | null>`case
             when ${elements.description} ~ '[^[:space:]]' then ${elements.description}
             when jsonb_typeof(${elements.metadata}->'description') = 'string'
@@ -270,14 +318,23 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
           eq(elements.elementType, this.elementType),
         ));
 
-      // Batch-load tags for all elements. When includePublic is set, pass a
-      // hint so foreign (cross-user public) IDs go through a separate loader
-      // that honors element_tags RLS — which is strict owner-only and would
-      // otherwise silently return empty tag arrays for public rows authored
-      // by other users.
-      const tagsByElementId = await this.batchLoadTags(tx, rows.map(r => r.id));
+      const unindexed = new Map<string, UnindexedEntry>();
+      const sourceHashes = new Map<string, string>();
+      const readable = checked ? rows.filter(row => {
+        if (row.source === null) {
+          sourceHashes.set(row.id, checked[row.id]);
+          return true;
+        }
+        const hash = createHash('sha256').update(row.source).digest('hex');
+        const failure = this.checkSummarySource(row.userId, row.id, row.source, hash);
+        if (failure) unindexed.set(row.id, { ...failure, candidateNames: [row.name] });
+        else sourceHashes.set(row.id, hash);
+        return !failure;
+      }) : rows;
 
-      return this.mapRowsToSummaries(rows, tagsByElementId, tx);
+      const tagsByElementId = await this.batchLoadTags(tx, readable.map(r => r.id));
+      const entries = await this.mapRowsToSummaries(readable, tagsByElementId, tx);
+      return { entries, unindexed, ...(checked && { sourceHashes }) };
     });
   }
 
@@ -327,7 +384,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
 
   /** Rows are read from the database now; a row is never unreadable at the inventory level. */
   async readFreshCollection(_options?: { preserveDuplicates?: boolean }): Promise<FreshCollectionSnapshot> {
-    return { entries: await this.listSummaries({ includePublic: false }), unindexed: new Map() };
+    return this.querySummaries({ includePublic: false });
   }
 
   /**
@@ -341,10 +398,10 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     return this.scanRows(true);
   }
 
-  async readCollection(options?: { includePublic?: boolean }) {
+  async readCollection(options?: StorageCollectionOptions) {
     const diff = await this.scan();
-    const entries = await this.listSummaries(options);
-    return { entries, unindexed: new Map(), authoritative: true, complete: true, includesPublic: true, diff };
+    const snapshot = await this.querySummaries(options);
+    return { ...snapshot, authoritative: true, complete: snapshot.unindexed.size === 0, includesPublic: true, diff };
   }
 
   getPathByName(name: string): string | undefined {

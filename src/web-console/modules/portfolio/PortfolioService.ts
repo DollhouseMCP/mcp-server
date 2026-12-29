@@ -1,4 +1,4 @@
-import { ElementReadError } from '../../../elements/base/ElementReadError.js';
+import { ElementReadError, READ_FAILURE_REASONS } from '../../../elements/base/ElementReadError.js';
 import { contentLoadIssue, safeDescription } from '../../../security/contentRejection.js';
 import { validateElementPayload } from './PortfolioElementValidation.js';
 import type { PortfolioImportAcknowledgments } from './PortfolioImportAcknowledgment.js';
@@ -6,7 +6,7 @@ import type { PortfolioImportQuarantine } from './PortfolioImportQuarantine.js';
 import { importPortfolio } from './PortfolioImporter.js';
 import { parsePortfolioImport } from './PortfolioImportRequest.js';
 import type { ReadPortfolioImportQuota } from './PortfolioImportQuota.js';
-import { collectionReportEvidence } from '../../../elements/base/CollectionReport.js';
+import type { CollectionReport } from '../../../elements/base/CollectionReport.js';
 import type {
   ConsoleHandlerResult,
   ConsoleRequest,
@@ -56,6 +56,16 @@ import {
 } from './PortfolioDtos.js';
 
 export { validateElementPayload } from './PortfolioElementValidation.js';
+
+/** A rejected card contributes its reference and safe diagnostic, never its metadata. */
+function summaryEvidence(report: CollectionReport<unknown>) {
+  return {
+    complete: report.complete,
+    failures: report.failures.map(({ reference, error }) => ({
+      reference, reason: safeDescription(error.failures[0]?.loadIssue) ?? READ_FAILURE_REASONS.storage,
+    })),
+  };
+}
 
 const PORTFOLIO_ELEMENT_FIELDS = new Set([
   'type',
@@ -123,7 +133,7 @@ export class PortfolioService {
     store.assertOperationBinding?.();
     return {
       status: 200,
-      body: { ...serializePortfolioSummary(records.items), ...collectionReportEvidence(records) },
+      body: { ...serializePortfolioSummary(records.items), ...summaryEvidence(records) },
     };
   }
 
@@ -220,7 +230,7 @@ export class PortfolioService {
     store.assertOperationBinding?.();
     return {
       status: 200,
-      body: { ...serializePortfolioElementList(records.items, fields.value), ...collectionReportEvidence(records) },
+      body: { ...serializePortfolioElementList(records.items, fields.value), ...summaryEvidence(records) },
     };
   }
 
@@ -249,7 +259,7 @@ export class PortfolioService {
       const evidence = error instanceof ElementReadError ? error.failures : [{reference: name, loadIssue: contentLoadIssue(error)}];
       if (!evidence.some(item => safeDescription(item.loadIssue))) throw error;
       const failures = evidence.map(({reference, loadIssue}) => ({
-        reference, reason: safeDescription(loadIssue) ?? 'Storage or validation operation failed',
+        reference, reason: safeDescription(loadIssue) ?? READ_FAILURE_REASONS.storage,
       }));
       const detail = failures.map(item => (item.reference ?? 'collection') + ': ' + item.reason).join('\n');
       return { status: 503, body: { type: 'about:blank', title: 'Portfolio incomplete', status: 503, detail, failures } };

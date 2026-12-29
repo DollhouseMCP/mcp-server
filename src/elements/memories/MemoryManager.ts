@@ -31,7 +31,7 @@ import { BaseElementManager, type MemberActivationFence, type ActivationPublicat
 import {
   STORAGE_LAYER_CONFIG
 } from '../../config/performance-constants.js';
-import { isWritableStorageLayer, type ElementSaveOptions, type SaveAttemptWitness, type UnindexedEntry } from '../../storage/IStorageLayer.js';
+import { isWritableStorageLayer, type ElementSaveOptions, type SaveAttemptWitness, type StorageCollectionOptions, type UnindexedEntry } from '../../storage/IStorageLayer.js';
 import { ELEMENT_FILE_EXTENSIONS, acceptedExtensions, canonicalElementName } from '../../storage/ElementNameKeys.js';
 import { markContentRejection } from '../../security/contentRejection.js';
 import { callerNamesOf, certifyNamedCandidate } from '../base/ElementNameEvidence.js';
@@ -1611,7 +1611,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     return this.readMemoryReport(options);
   }
 
-  override summaryReport(options?: { includePublic?: boolean }): Promise<CollectionReport<ElementIndexEntry>> {
+  override summaryReport(options?: StorageCollectionOptions): Promise<CollectionReport<ElementIndexEntry>> {
     this.assertReportOptions(options);
     // The storage snapshot supplies the same newest-owner shadowsSurvivors verdict as listReport.
     return super.summaryReport(options);

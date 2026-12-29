@@ -99,6 +99,27 @@ it('refuses an indexed row belonging to a different user', async () => {
   await expect(store.summarizeByUser(USER_ID, { type: 'memories' })).rejects.toThrow('index owner');
 });
 
+it('excludes a file rejected by the loader even when the lightweight index accepted it', async () => {
+  const { directory, managers, store } = fixture();
+  const file = path.join(directory, 'skills', 'bad.md');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '---\nname: Example\ndescription: [secret]\n---\nBody');
+  const manager = managers.skills;
+  expect((await manager.listReport()).complete).toBe(false);
+  expect(manager.getInvalidElements()).toContainEqual(expect.objectContaining({
+    filePath: 'bad.md', clientSafeReason: 'description has an invalid field value',
+  }));
+  const report = await store.summarizeByUser(USER_ID, { type: 'skills' });
+  expect(report).toMatchObject({ complete: false, items: [], failures: [{ reference: 'bad.md' }] });
+  expect(report.failures[0].error.failures[0].reason).toBe('description has an invalid field value');
+  expect(JSON.stringify(report)).not.toContain('secret');
+  fs.writeFileSync(file, '---\nname: Example\ndescription: Repaired file\n---\nBody');
+  manager['storageLayer'].invalidate();
+  expect(await store.summarizeByUser(USER_ID, { type: 'skills' })).toMatchObject({
+    complete: true, failures: [], items: [{ description: 'Repaired file' }],
+  });
+});
+
 it('preserves indexed survivors and failure evidence in filtered browsing without exposing bodies', async () => {
   const { directory, store } = fixture();
   const dir = path.join(directory, 'skills');

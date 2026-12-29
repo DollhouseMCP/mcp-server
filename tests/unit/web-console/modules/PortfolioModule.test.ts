@@ -1,5 +1,6 @@
 import { PortfolioElementRequestValidationError, PortfolioElementRenameUnsupportedError } from '../../../../src/web-console/stores/IPortfolioElementStore.js';
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
+import { ElementUnreadableError } from '../../../../src/elements/base/ElementReadError.js';
 
 import {
   createPortfolioModule,
@@ -310,6 +311,24 @@ describe('PortfolioModule', () => {
     });
   });
 
+
+  it('keeps unverified failure messages and rejected metadata out of the portfolio response', async () => {
+    const { module, store } = moduleFixture([]);
+    const reference = 'broken.md';
+    const error = new ElementUnreadableError('secret', {
+      failures: [{ reference, reason: 'secret', loadIssue: { description: 'secret' } }],
+    });
+    jest.spyOn(store, 'summarizeByUser').mockResolvedValue({
+      complete: false, items: [], failures: [{ reference, elementName: 'secret', error }],
+    });
+    for (const path of [PORTFOLIO_PATH, ELEMENTS_PATH]) {
+      const result = await findRoute(module.routes, path).handler(consoleRequest());
+      expect(result.body).toMatchObject({ complete: false, failures: [
+        { reference, reason: 'Storage or validation operation failed' },
+      ] });
+      expect(JSON.stringify(result)).not.toContain('secret');
+    }
+  });
 
   it('lists portfolio elements with type, tag, and fields filters', async () => {
     const { module } = moduleFixture([

@@ -122,9 +122,11 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     await this.guardedReadCheck(content, locator, name);
   }
 
-  /**
-   * Override to add totalEntries count from memory_entries table.
-   */
+  protected override validateSummarySource(content: string, reference: string): void {
+    MemoryMetadataExtractor.extractMetadata(content, reference, DEFAULT_MEMORY_NAME, true);
+  }
+
+  /** Override to add totalEntries count from memory_entries table. */
   protected override async mapRowsToSummaries(
     rows: DatabaseSummaryRow[],
     tagsByElementId: Map<string, string[]>,
@@ -320,6 +322,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     const admission = await this.runPreWriteCheck(options, () => this.writeAdmission().prepare(userId));
     const prepared = this.prepareMemoryContent(userId, name, content, metadata, options, expectedHead, admission);
     const saved = await this.withLegacyMutation(userId, prepared.write);
+    this.checkSummarySource(userId, saved.id, content, prepared.contentHash);
     this.publishMemoryContent(userId, prepared.elementName, saved, expectedHead);
     return saved;
   }
@@ -408,7 +411,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
       }
       return { id: row.id, revision };
     };
-    return { elementName, write };
+    return { elementName, contentHash, write };
   }
 
   private publishMemoryContent(userId: string, elementName: string,

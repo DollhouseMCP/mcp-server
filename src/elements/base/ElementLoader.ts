@@ -11,18 +11,18 @@ import { refusedField } from './refusedField.js';
  */
 
 import { withOrdinaryReadPolicy } from '../../security/reviewedImportRules.js';
-import { contentRejectionIssue } from '../../security/contentRejection.js';
+import { contentLoadIssue, contentRejectionIssue } from '../../security/contentRejection.js';
 import { checkResult, refuseFault } from './definitionAdmission.js';
 import { definitionMessage, neutralMessage } from '../../services/validation/definitionMessages.js';
 import { refusedElementContent, ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { ElementMissingError, ElementReadError, clientReadFailureReason, elementReadFailure, isRejectedDefinition } from './ElementReadError.js';
 import { assertExactReferenceEvidence, couldHoldElementName } from './ElementNameEvidence.js';
 import { BoundedDiagnosticMap } from '../../utils/BoundedDiagnosticMap.js';
 import { IElement } from '../../types/elements/IElement.js';
 import { ElementType } from '../../portfolio/types.js';
 import { logger } from '../../utils/logger.js';
-import type { IStorageLayer, SaveAttemptWitness } from '../../storage/IStorageLayer.js';
+import type { IStorageLayer, SaveAttemptWitness, StorageCacheVersion } from '../../storage/IStorageLayer.js';
 import type { InvalidElementRecord } from './BaseElementManager.js';
 import { type ElementCache, type CachePublicationLease, evictChangedReferences } from './ElementCache.js';
 import type { ElementEventCoordinator } from './ElementEventCoordinator.js';
@@ -209,6 +209,8 @@ export class ElementLoader<T extends IElement> {
   ): Promise<T> {
     const { relativePath, absolutePath } = paths;
     const correlationId = randomUUID();
+    let version: StorageCacheVersion | undefined;
+    let content: string | undefined;
     try {
       await this.prepareCachedRead(relativePath);
       const cached = await this.currentCached(relativePath);
@@ -218,8 +220,8 @@ export class ElementLoader<T extends IElement> {
         this.events.createEventPayload({ correlationId, filePath: relativePath }),
       );
       // Observed before the bytes are read: a later change makes the check fail, never pass stale.
-      const version = await this.storageLayer.readCacheVersion(relativePath);
-      const content = await this.readContent(relativePath);
+      version = await this.storageLayer.readCacheVersion(relativePath);
+      content = await this.readContent(relativePath);
       const element = await reconstructDefinition(this.host, content, relativePath, {stored: true});
 
       this.cache.cacheElement(element, relativePath, lease, version);
@@ -240,7 +242,8 @@ export class ElementLoader<T extends IElement> {
       if (options?.optional && error instanceof ElementMissingError) {
         this.clearInvalidRecord(relativePath);
       } else {
-        this.handleLoadError(error, relativePath, absolutePath, correlationId);
+        const sourceVersion = version ?? (content === undefined ? undefined : createHash('sha256').update(content).digest('hex'));
+        this.handleLoadError(error, relativePath, absolutePath, correlationId, sourceVersion);
       }
       throw error;
     }
@@ -311,6 +314,7 @@ export class ElementLoader<T extends IElement> {
     relativePath: string,
     absolutePath: string,
     correlationId: string,
+    sourceVersion?: InvalidElementRecord['sourceVersion'],
   ): void {
     const namespace = this.cache.getNamespace();
     const isFileNotFound = error instanceof ElementMissingError;
@@ -333,6 +337,8 @@ export class ElementLoader<T extends IElement> {
         reason,
         clientSafeReason: clientSafeReason ?? clientReadFailureReason(readError),
         contentRejected: isRejectedDefinition(readError),
+        sourceVersion,
+        loadIssue: contentLoadIssue(readError),
         failedAt: isRepeatError ? existing!.failedAt : new Date().toISOString(),
       });
     }

@@ -21,6 +21,10 @@ import { elements } from '../database/schema/elements.js';
 import type { UserIdResolver } from '../database/UserContext.js';
 import { getErrorCode, isUniqueViolation, type DrizzleTx } from '../database/db-utils.js';
 import { FrontmatterParser, type FrontmatterData } from './FrontmatterParser.js';
+import { elementContentContext } from '../security/elementContentContext.js';
+import { assertSupportedFrontmatterLanguage } from '../security/frontmatterLanguage.js';
+import { hasFrontmatterFraming, SecureYamlParser } from '../security/secureYamlParser.js';
+import { SECURITY_LIMITS } from '../security/constants.js';
 import { canonicalElementName } from './ElementNameKeys.js';
 import { RelationshipExtractor } from './RelationshipExtractor.js';
 import { AbstractDatabaseStorageLayer } from './AbstractDatabaseStorageLayer.js';
@@ -90,6 +94,16 @@ export class DatabaseStorageLayer extends AbstractDatabaseStorageLayer {
 
   // ── IWritableStorageLayer ─────────────────────────────────────────
 
+  protected override validateSummarySource(content: string): void {
+    const contentContext = elementContentContext(this.elementType);
+    assertSupportedFrontmatterLanguage(content);
+    if (contentContext === 'agent' && !hasFrontmatterFraming(content)) {
+      SecureYamlParser.parseMapping(content, SECURITY_LIMITS.MAX_YAML_LENGTH, 'failsafe', 'structure-only');
+      return;
+    }
+    SecureYamlParser.parse(content, { contentContext, validateContent: contentContext !== 'agent' });
+  }
+
   async writeContent(
     elementType: string,
     name: string,
@@ -140,6 +154,7 @@ export class DatabaseStorageLayer extends AbstractDatabaseStorageLayer {
 
     // Update in-memory index
     this.setIndex(elementName, elementId);
+    this.checkSummarySource(userId, elementId, content, contentHash);
 
     // Best-effort relationship extraction (soft integrity — runs after core commit)
     this.relationshipExtractor.extractAndPersist(elementId, elementType, frontmatter)
