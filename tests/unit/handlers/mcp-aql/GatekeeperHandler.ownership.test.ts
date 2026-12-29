@@ -10,6 +10,7 @@ import { describe, expect, it, jest } from '@jest/globals';
 import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 import { GatekeeperHandler, type GatekeeperHandlerDeps } from '../../../../src/handlers/mcp-aql/GatekeeperHandler.js';
 import { Gatekeeper } from '../../../../src/handlers/mcp-aql/Gatekeeper.js';
+import type { OwnershipPolicyEvaluator } from '../../../../src/handlers/mcp-aql/evaluatePermission.js';
 import { OperationRegistry } from '../../../../src/handlers/mcp-aql/OperationRegistry.js';
 import { RateLimiterFactory } from '../../../../src/utils/RateLimiter.js';
 import type { HandlerRegistry } from '../../../../src/handlers/mcp-aql/MCPAQLHandler.js';
@@ -24,13 +25,13 @@ function fixture(decision: OwnershipDecision | undefined | Error, policy?: Gatek
   const createApproval = jest.spyOn(gatekeeper, 'createCliApprovalRequest').mockResolvedValue('cli-00000000-0000-4000-8000-000000000000');
   const checkApproval = jest.spyOn(gatekeeper, 'checkCliApprovalForInput');
   const operations = new OperationRegistry();
-  const evaluate = jest.fn(async () => {
+  const evaluate = jest.fn<OwnershipPolicyEvaluator['evaluate']>(async () => {
     if (decision instanceof Error) throw decision;
     return decision;
   });
   const handler = new GatekeeperHandler({
     handlers: {} as HandlerRegistry, operations, gatekeeper, executingAgents: new Map(),
-    getActiveElements: collect, getPolicyReportElements: collect,
+    getActiveElements: collect, getPolicyReportElements: async () => ({ items: [], failures: [], complete: true }),
     getEndpointForOperation: operation => operations.getRoute(operation)!.endpoint,
     resolvePermissionPromptLimiter: () => RateLimiterFactory.createPermissionPromptLimiter(),
     resolveCliApprovalLimiter: () => RateLimiterFactory.createCliApprovalLimiter(),
@@ -47,6 +48,26 @@ function fixture(decision: OwnershipDecision | undefined | Error, policy?: Gatek
 const MERGE = { tool_name: 'Bash', input: { command: 'gh pr merge 42 --squash' }, agent_identity: 'worker', session_id: 'sess-9', cwd: '/work/repo' };
 
 describe('GatekeeperHandler permission_prompt ownership policy', () => {
+  it('keeps validated display context separate from the policy, tool input and denial reason', async () => {
+    const f = fixture({ behavior: 'confirm', reason: 'lookup failed', policySource: 'ownership_policy' });
+    const context = { session_label: 'release', reason: 'Bearer private-value' };
+    const safe = { session_label: 'release', reason: '[REDACTED]' };
+    const response = await f.handler.dispatch('permissionPrompt', { ...MERGE, context });
+    expect(response).toMatchObject({ behavior: 'deny', approvalRequest: { reason: 'lookup failed', context: safe } });
+    expect(f.createApproval).toHaveBeenCalledWith(expect.objectContaining({ toolInput: MERGE.input, context: safe }));
+    expect(f.evaluate).toHaveBeenCalledWith('Bash', MERGE.input, { sessionId: 'sess-9', cwd: '/work/repo' });
+    expect(JSON.stringify(response)).not.toContain('private-value');
+  });
+
+  it('rejects malformed context before evaluating or consuming an approval', async () => {
+    const f = fixture({ behavior: 'confirm', reason: 'lookup failed', policySource: 'ownership_policy' });
+    const response = await f.handler.dispatch('permissionPrompt', { ...MERGE, context: { scope: 'tool_session' } });
+    expect(response).toEqual({ behavior: 'deny', message: 'Invalid approval context' });
+    expect(f.evaluate).not.toHaveBeenCalled();
+    expect(f.checkApproval).not.toHaveBeenCalled();
+    expect(f.createApproval).not.toHaveBeenCalled();
+  });
+
   it('denies a mutation of someone else\'s PR and audits it', async () => {
     const f = fixture({ behavior: 'deny', reason: 'authored by stranger', policySource: 'ownership_policy' });
     const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent');

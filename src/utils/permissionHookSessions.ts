@@ -1,9 +1,11 @@
 import { SlidingWindowRateLimiter } from './SlidingWindowRateLimiter.js';
 import type { VerifiedHookCredential } from './permissionHookCredentials.js';
+import type { ApprovalContextEnvelope } from '../security/contextEnvelope.js';
 
 export type HookDecision = 'allow' | 'deny' | 'ask';
 export type HookPolicyResult = { decision: HookDecision; reason?: string } | { status: 'outage'; code: string };
 export interface HookEvaluationInput {
+  context?: ApprovalContextEnvelope;
   tool_name: string;
   input: Record<string, unknown>;
   cwd?: string;

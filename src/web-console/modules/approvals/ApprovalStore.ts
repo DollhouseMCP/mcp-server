@@ -1,5 +1,6 @@
 import { effectiveCliApprovalScopes } from '../../../handlers/mcp-aql/CliApprovalScopes.js';
 import type { IntegrationEntryPoint } from '../../../security/IntegrationEntryPoint.js';
+import { projectContext, type ApprovalContextEnvelope } from '../../../security/contextEnvelope.js';
 import type { CliApprovalRecord, CliApprovalScope } from '../../../handlers/mcp-aql/GatekeeperTypes.js';
 import type { Gatekeeper } from '../../../handlers/mcp-aql/Gatekeeper.js';
 import type { ConsoleApprovalScope } from './ApprovalDtos.js';
@@ -13,6 +14,7 @@ import type { IConfirmationStore } from '../../../state/IConfirmationStore.js';
  * value vocabulary.
  */
 export interface ConsoleApprovalRecord {
+  readonly context?: ApprovalContextEnvelope;
   readonly entry_point?: IntegrationEntryPoint;
   readonly requestId: string;
   readonly toolName: string;
@@ -43,6 +45,7 @@ export interface ConsoleApprovalRecord {
 // until the console shape and this mapping are consciously updated.
 function copyApprovalRecordFields(record: ConsoleApprovalRecord | CliApprovalRecord): ConsoleApprovalRecord {
   return {
+    ...projectContext(record.context),
     ...(record.entry_point ? { entry_point: record.entry_point } : {}),
     requestId: record.requestId,
     toolName: record.toolName,

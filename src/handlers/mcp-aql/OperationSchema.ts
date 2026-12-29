@@ -1535,11 +1535,12 @@ export const GATEKEEPER_SCHEMAS: OperationSchemaMap = {
     params: {
       tool_name: { type: 'string', required: true, description: 'The tool requesting permission (e.g., "Bash", "Edit", "Write", "mcp__server__tool")' },
       input: { type: 'object', required: true, description: 'The tool input parameters to evaluate (e.g., { command: "git push" } for Bash)' },
+      context: { type: 'object', description: 'Optional approval display text only. Fields and maximum lengths: session_label (96), host_client (64), workspace (128), current_task (320), reason, impact and recent_step (256 each).' },
       agent_identity: { type: 'string', description: 'Optional: identity of the sub-agent making the request (from Claude Code --permission-prompt-tool)' },
       session_id: { type: 'string', description: 'Optional: session identifier used to scope ownership lookup caching (Issue #3153)' },
       cwd: { type: 'string', description: 'Optional: working directory of the agent, used by the ownership policy to infer the repository and current branch (Issue #3153)' },
     },
-    returns: { name: 'PermissionDecision', kind: 'object', description: '{ behavior: "allow"|"deny", updatedInput?, message?, classification?: { riskLevel, reason, stage, riskScore?, irreversible? }, policyContext?: { evaluatedElements, decisionChain }, approvalRequest?: { requestId, toolName, riskLevel, riskScore, irreversible, reason } }. Risk scores: 0=safe, 40=moderate, 80=dangerous, 100=blocked; adjustments: irreversible(+10), network(+10), out-of-scope read(+10), file creation(+5). Stages: static_allow, static_deny, element_deny, element_allow, cli_approval, approval_required, default_allow.' },
+    returns: { name: 'PermissionDecision', kind: 'object', description: '{ behavior: "allow"|"deny", updatedInput?, message?, classification?: { riskLevel, reason, stage, riskScore?, irreversible? }, policyContext?: { evaluatedElements, decisionChain }, approvalRequest?: { requestId, toolName, riskLevel, riskScore, irreversible, reason, context? } }. Risk scores: 0=safe, 40=moderate, 80=dangerous, 100=blocked; adjustments: irreversible(+10), network(+10), out-of-scope read(+10), file creation(+5). Stages: static_allow, static_deny, element_deny, element_allow, cli_approval, approval_required, default_allow.' },
     examples: [
       '{ operation: "permission_prompt", params: { tool_name: "Bash", input: { command: "npm test" } } }',
       '{ operation: "permission_prompt", params: { tool_name: "Edit", input: { file_path: "src/index.ts", old_string: "...", new_string: "..." } } }',

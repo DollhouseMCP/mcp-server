@@ -1,4 +1,5 @@
 import type { IntegrationEntryPoint } from '../../security/IntegrationEntryPoint.js';
+import type { ApprovalContextEnvelope } from '../../security/contextEnvelope.js';
 /**
  * Gatekeeper Type Definitions
  *
@@ -177,6 +178,8 @@ export interface CliApprovalPolicy {
  * approval-policy fields doesn't require breaking every call site.
  */
 export interface CreateCliApprovalArgs {
+  /** Untrusted display text, independent of the action and its authorization. */
+  context?: ApprovalContextEnvelope;
   entry_point?: IntegrationEntryPoint;
   toolName: string;
   toolInput: Record<string, unknown>;
@@ -197,6 +200,7 @@ export interface CreateCliApprovalArgs {
  * Created when permission_prompt encounters a tool that requires approval.
  */
 export interface CliApprovalRecord {
+  context?: ApprovalContextEnvelope;
   entry_point?: IntegrationEntryPoint;
   /** Unique request identifier (format: cli-<UUIDv4>) */
   requestId: string;
