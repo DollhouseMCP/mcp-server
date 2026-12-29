@@ -5,14 +5,14 @@ import { HOOK_PLATFORMS, readHookProfile } from '../../scripts/permission-hook-p
 import { antigravityHookCommand, hasAntigravityHook } from './antigravityHooks.js';
 import { HOOK_PLATFORM_LABELS, type HookPlatform } from './hookPlatforms.js';
 import {
-  ensureClaudePreToolUseHook, ensureCodexPreToolUseHook, ensureCursorPreToolUseHook,
+  ensureClaudePreToolUseHook, ensureClaudeCompactHook, ensureCodexPreToolUseHook, ensureCursorPreToolUseHook,
   ensureGeminiBeforeToolHook, ensureVsCodePreToolUseHook, ensureWindsurfHooks,
   ensureCodexHooksEnabled, hasVsCodeHookLocation,
 } from './permissionHookInstallers.js';
 import {
   getAntigravityHookSettingsPath, getClaudeHookSettingsPath, getCodexConfigPath, getCodexHookSettingsPath, getCursorHookSettingsPath,
   getGeminiHookSettingsPath, getGrokHomePath, getGrokHookCommand, getGrokHookSettingsPath, getInstalledHookCommand,
-  getPermissionHookRunDir, getPermissionHookScriptPath, getPrimaryHookScriptPath, hasGrokHome,
+  getPermissionHookRunDir, getPermissionHookScriptPath, getPrimaryHookScriptPath, getClaudeCompactCommand, getManagedHookAssets, hasGrokHome,
   getVsCodeHookSettingsPath, getVsCodeUserSettingsPath, getWindsurfHookSettingsPaths,
 } from './permissionHookShared.js';
 
@@ -60,6 +60,7 @@ async function wrapperRegistered(platform: HookPlatform, home: string): Promise<
   const command = await getInstalledHookCommand(host, home, script);
   const matches = await Promise.all(registration.paths(home).map(async path => {
     const settings = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
+    if (platform === 'claude_code' && ensureClaudeCompactHook(settings, getClaudeCompactCommand(home))) return false;
     // The existing merger reports whether it would have to add this registration.
     return !registration.ensure(settings, command).changed;
   }));
@@ -67,6 +68,10 @@ async function wrapperRegistered(platform: HookPlatform, home: string): Promise<
 }
 
 async function hostHookEnabled(platform: HookPlatform, home: string): Promise<boolean> {
+  if (platform === 'claude_code') {
+    const compact = getManagedHookAssets('claude-code', home).filter(asset => asset.kind === 'compact-helper');
+    await Promise.all(compact.map(asset => access(asset.targetPath, constants.X_OK)));
+  }
   if (platform === 'codex') return !ensureCodexHooksEnabled(await readFile(getCodexConfigPath(home), 'utf8')).changed;
   if (platform === 'vscode') {
     const settings = JSON.parse(await readFile(getVsCodeUserSettingsPath(home), 'utf8')) as Record<string, unknown>;

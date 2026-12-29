@@ -1,6 +1,37 @@
-import { generatePrescriptiveDigest, ActiveElementSummary } from '../../../src/server/PrescriptiveDigest.js';
+import { generateCompactRecovery, generatePrescriptiveDigest, ActiveElementSummary } from '../../../src/server/PrescriptiveDigest.js';
 
 describe('PrescriptiveDigest', () => {
+  describe('verified compact recovery', () => {
+    const element = { id: 'skill-123', type: 'skill', version: '1.2.3' };
+    const manifest = { elements: [element], truncated: false };
+
+    it('uses all policy contributors without injecting their names or actions', () => {
+      const current = generateCompactRecovery(manifest, [], 'discrete');
+      expect(current.additionalContext).toContain('get_active_elements({ include_instructions: true })');
+      const restricted = generateCompactRecovery(manifest, [{
+        type: 'agent', name: 'inactive-contributor',
+        metadata: { gatekeeper: { externalRestrictions: { description: 'private', allowPatterns: ['Read:*'] } } },
+      }], 'discrete');
+      expect(restricted.policyRevision).not.toBe(current.policyRevision);
+      expect(restricted.additionalContext).toContain('Summary only');
+      expect(restricted.additionalContext).not.toMatch(/include_instructions|inactive-contributor|deactivate_element|private/);
+    });
+
+    it('bounds complete entries and reserves the directive and revision', () => {
+      const elements = Array.from({ length: 64 }, (_, i) => ({ ...element, id: 'a-'.repeat(100) + i }));
+      const { additionalContext, policyRevision } = generateCompactRecovery({ elements, truncated: false }, [], 'mcpaql');
+      expect(additionalContext).toContain('list truncated');
+      expect(additionalContext).toContain(policyRevision);
+      expect(additionalContext).toContain('include_instructions: true');
+      expect(Buffer.byteLength(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } }))).toBeLessThanOrEqual(4096);
+      expect(additionalContext).not.toContain(elements.at(-1)!.id);
+    });
+
+    it.each([{ id: 'ghp_' + 'X'.repeat(36) }, { version: '1.0.0\nunsafe' }, { type: 'skill\nunsafe' }])('rejects unsafe metadata', fields => {
+      expect(() => generateCompactRecovery({ ...manifest, elements: [{ ...element, ...fields }] }, [], 'mcpaql')).toThrow('Unsafe recovery identity');
+    });
+  });
+
   describe('generatePrescriptiveDigest', () => {
     it('should return empty string for empty array', () => {
       expect(generatePrescriptiveDigest([])).toBe('');

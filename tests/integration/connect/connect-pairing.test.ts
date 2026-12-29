@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
-import { mkdtemp, rm, readFile, stat, readdir, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, realpath, stat, readdir, writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
@@ -8,6 +8,7 @@ let cli: typeof import('../../../src/cli/connect.js');
 import { CONNECT_CLIENTS, hookHost } from '../../../src/cli/connect/clients.js';
 import { commitLocalFiles } from '../../../src/cli/connect/files.js';
 import { antigravityHookCommand } from '../../../src/utils/antigravityHooks.js';
+import { hookScriptCommand } from '../../../src/utils/hookScriptCommand.js';
 import { getPrimaryHookScriptPath, quotedHookCommand } from '../../../src/utils/permissionHookShared.js';
 import { prepareLocalSetup } from '../../../src/cli/connect/staging.js';
 import { createHostedHookRouter } from '../../../src/web-console/modules/hooks/HostedHookRouter.js';
@@ -69,13 +70,6 @@ shell('connect: real PKCE, account pairing, staged installed hooks and productio
     }
     throw new Error('Fixture OAuth did not finish');
   }
-  async function allFiles(dir: string): Promise<string[]> {
-    const result: string[] = [];
-    for (const item of await readdir(dir, { withFileTypes: true })) {
-      const path = join(dir, item.name); if (item.isDirectory()) result.push(...await allFiles(path)); else result.push(path);
-    }
-    return result;
-  }
   it('pairs every supported client, preserves unrelated config, commits 0600 profiles and exercises actual installed wrappers', async () => {
     await mkdir(join(home, '.claude')); await writeFile(join(home, '.claude/settings.json'), '{"unrelated":true,"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo unrelated"}]}]}}', { mode: 0o600 });
     const fetchSpy: typeof fetch = async (url, init) => { const r = await fetch(url, init); if (String(url).endsWith('/hooks/v1/evaluate')) seen.push(await r.clone().json()); return r; };
@@ -109,41 +103,6 @@ shell('connect: real PKCE, account pairing, staged installed hooks and productio
     expect((await stat(diagnostic)).mode & 0o777).toBe(0o600);
     expect(await readFile(capture, 'utf8')).toContain('--config');
   }, 60_000);
-  it('upgrades local registrations and re-pairs all hosts without duplicating commands or changing other settings', async () => {
-    const setup: typeof import('../../../src/cli/connect/staging.js') = await import(new URL('../../../dist/cli/connect/staging.js', import.meta.url).href);
-    const owner = join(root, "another owner's home");
-    await mkdir(join(owner, '.claude'), { recursive: true, mode: 0o700 });
-    const script = getPrimaryHookScriptPath('claude-code', owner);
-    const unrelated = { type: 'command', command: 'bash ' + script + ' --custom' };
-    const claude = join(owner, '.claude/settings.json');
-    const existing = { type: 'command', command: 'bash ' + script };
-    const otherEvent = [{ hooks: [existing] }];
-    await writeFile(claude, JSON.stringify({
-      hooks: { PreToolUse: [{ matcher: 'Write', hooks: [existing, unrelated] }], SessionStart: otherEvent },
-    }));
-    const install = async () => {
-      const hooks = [...connectHosts].map(platform => ({ platform, profile: {
-        version: 1 as const, mode: 'remote' as const, token: randomUUID(), installationId: randomUUID(),
-        endpoint: harness.baseUrl + '/hooks/v1/evaluate',
-      } }));
-      const files = await setup.prepareLocalSetup(owner, [...CONNECT_CLIENTS], harness.baseUrl + '/mcp', 'dollhouse', hooks);
-      await commitLocalFiles(owner, files);
-    };
-    await install();
-    const { hooks } = JSON.parse(await readFile(claude, 'utf8'));
-    expect(hooks.SessionStart).toEqual(otherEvent);
-    expect(hooks.PreToolUse).toEqual([{
-      matcher: 'Write', hooks: [{ type: 'command', command: quotedHookCommand(script) }, unrelated],
-    }]);
-    const gravity = JSON.parse(await readFile(join(owner, '.gemini/config/hooks.json'), 'utf8'));
-    expect(gravity['dollhouse-gatekeeper'].PreToolUse[0].hooks[0].command)
-      .toBe(antigravityHookCommand(getPrimaryHookScriptPath('antigravity', owner)));
-    const settings = (await allFiles(owner)).filter(path => path.endsWith('.json') && !path.includes('/.dollhouse/'));
-    const snapshot = () => Promise.all(settings.map(path => readFile(path, 'utf8')));
-    const before = await snapshot();
-    await install();
-    expect(await snapshot()).toEqual(before);
-  }, 60_000);
   it('rejects a wrong PKCE verifier at the real AS, before issuing credentials or editing clients', async () => {
     const isolated = join(root, 'bad-verifier'); await mkdir(isolated);
     const count = f.store.rows.size;
@@ -168,6 +127,73 @@ shell('connect: real PKCE, account pairing, staged installed hooks and productio
     expect(files.map(file => file.relative)).toEqual(['.cursor/mcp.json']);
   });
 });
+
+shell('connect: staged hook installation', () => {
+  let owner: string;
+  beforeAll(async () => { owner = await mkdtemp(join(await realpath(tmpdir()), "connect-e2e-owner's home-")); });
+  afterAll(async () => { if (owner) await rm(owner, { recursive: true, force: true }); });
+
+  it('upgrades local registrations and re-pairs all hosts without duplicating commands or changing other settings', async () => {
+    const setup: typeof import('../../../src/cli/connect/staging.js') = await import(new URL('../../../dist/cli/connect/staging.js', import.meta.url).href);
+    const baseUrl = 'https://connect.example.test';
+    await mkdir(join(owner, '.claude'), { mode: 0o700 });
+    const script = getPrimaryHookScriptPath('claude-code', owner);
+    const compact = hookScriptCommand(join(owner, '.dollhouse', 'hooks', 'permission-compact.mjs'), 'direct');
+    const claude = join(owner, '.claude/settings.json');
+    const existing = { type: 'command', command: 'bash ' + script };
+    const unrelated = { type: 'command', command: existing.command + ' --custom' };
+    const otherEvent = [{ hooks: [existing] }];
+    const original = {
+      theme: 'dark',
+      hooks: {
+        PreToolUse: [{ matcher: 'Write', hooks: [existing, unrelated] }],
+        SessionStart: otherEvent,
+        Stop: [{ hooks: [unrelated] }],
+      },
+    };
+    await writeFile(claude, JSON.stringify(original));
+
+    const expected = {
+      ...original,
+      hooks: {
+        ...original.hooks,
+        PreToolUse: [{ matcher: 'Write', hooks: [{ type: 'command', command: quotedHookCommand(script) }, unrelated] }],
+        SessionStart: [...otherEvent, { matcher: 'compact', hooks: [{ type: 'command', command: compact, timeout: 6 }] }],
+      },
+    };
+    const installAndCheck = async () => {
+      const hooks = [...connectHosts].map(platform => ({ platform, profile: {
+        version: 1 as const, mode: 'remote' as const, token: randomUUID(), installationId: randomUUID(),
+        endpoint: baseUrl + '/hooks/v1/evaluate',
+      } }));
+      const files = await setup.prepareLocalSetup(owner, [...CONNECT_CLIENTS], baseUrl + '/mcp', 'dollhouse', hooks);
+      await commitLocalFiles(owner, files);
+      expect(JSON.parse(await readFile(claude, 'utf8'))).toEqual(expected);
+    };
+
+    await installAndCheck();
+    const gravity = JSON.parse(await readFile(join(owner, '.gemini/config/hooks.json'), 'utf8'));
+    expect(gravity['dollhouse-gatekeeper'].PreToolUse[0].hooks[0].command)
+      .toBe(antigravityHookCommand(getPrimaryHookScriptPath('antigravity', owner)));
+    const settings = (await allFiles(owner)).filter(path =>
+      (path.endsWith('.json') || path.endsWith('.toml')) && !path.includes('/.dollhouse/'));
+    const snapshot = () => Promise.all(settings.map(path => readFile(path, 'utf8')));
+    const before = await snapshot();
+    await installAndCheck();
+    expect(await snapshot()).toEqual(before);
+  }, 60_000);
+});
+
+async function allFiles(dir: string): Promise<string[]> {
+  const result: string[] = [];
+  for (const item of await readdir(dir, { withFileTypes: true })) {
+    const path = join(dir, item.name);
+    if (item.isDirectory()) result.push(...await allFiles(path));
+    else result.push(path);
+  }
+  return result;
+}
+
 function run(script: string, payload: unknown, home: string, bin: string): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.platform === 'win32' ? 'bash' : '/bin/bash', [script], { env: { PATH: bin + ':' + process.env.PATH, HOME: home, DOLLHOUSE_RUN_DIR: join(home, '.dollhouse/run'), DOLLHOUSE_HOOK_MAX_RETRIES: '0' }, stdio: ['pipe', 'pipe', 'pipe'] });

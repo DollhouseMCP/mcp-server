@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { fileURLToPath, URL } from 'node:url';
 import { detectHookPlatforms } from '../dist/src/utils/hookCliStatus.js';
+import { installPermissionHook } from '../dist/src/utils/permissionHookInstallers.js';
 import { HOOK_PLATFORMS, hookProfilePath } from '../dist/scripts/permission-hook-profile.mjs';
 
 const runFile = promisify(execFile);
@@ -86,6 +87,22 @@ test('detects all seven tools from their on-disk locations', async t => {
   assert.deepEqual((await detectHookPlatforms(home)).sort(), [...devices].sort());
 });
 
+test('installs the compact runtime and removes only managed Claude registrations', async t => {
+  const { home, run } = await privateHome(t);
+  const settingsPath = join(home, '.claude', 'settings.json');
+  await mkdir(join(home, '.claude'));
+  const original = { hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'user-hook' }] }] } };
+  await writeFile(settingsPath, JSON.stringify(original));
+  await installPermissionHook('claude-code', { homeDir: home });
+  const installed = JSON.parse(await readFile(settingsPath, 'utf8'));
+  assert.equal(installed.hooks.SessionStart[1].matcher, 'compact');
+  assert.match((await cli(home, run, ['status'])).stdout, /Claude Code.*✓/u);
+  const remove = ['uninstall', '--platform', 'claude-code'];
+  assert.match((await cli(home, run, remove)).stdout, /Removed/u);
+  assert.match((await cli(home, run, remove)).stdout, /No managed/u);
+  assert.deepEqual(JSON.parse(await readFile(settingsPath, 'utf8')), original);
+});
+
 test('explicit setup uses TLS and installs every named tool with a private profile, then reports actual status', async t => {
   const { home, run } = await privateHome(t);
   let issued;
@@ -116,6 +133,13 @@ test('explicit setup uses TLS and installs every named tool with a private profi
   assert.ok(!(result.stderr + result.stdout).includes(fixture.deviceCode));
   const status = await cli(home, run, ['status']);
   assert.equal([...status.stdout.matchAll(/✓/gu)].length, 7);
+  const settingsPath = join(home, '.claude', 'settings.json');
+  const settings = JSON.parse(await readFile(settingsPath, 'utf8'));
+  assert.equal(settings.hooks.SessionStart.length, 1);
+  assert.equal(settings.hooks.SessionStart[0].matcher, 'compact');
+  assert.match(settings.hooks.SessionStart[0].hooks[0].command, /permission-compact\.mjs/u);
+  await stat(join(home, '.dollhouse', 'hooks', 'permission-hook-peer.mjs'));
+  await stat(join(home, '.dollhouse', 'hooks', 'permission-compact.mjs'));
   await assert.rejects(stat(join(home, '.grok')), { code: 'ENOENT' });
   for (const install of issued.installations) {
     const path = hookProfilePath(run, install.platform);

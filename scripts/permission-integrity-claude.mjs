@@ -28,7 +28,7 @@ function stringEnd(bytes, start) {
   }
 }
 
-function project(bytes) {
+function project(bytes, selection = fields) {
   let pos = 0;
   function peek() {
     while (bytes[pos] <= 32) pos++;
@@ -87,9 +87,20 @@ function project(bytes) {
     const item = value(include && schema[key], depth + 1);
     if (include && item !== undefined) out[key] = item;
   }
-  const result = value(fields, 0);
+  const result = value(selection, 0);
   if (peek() !== undefined) throw new SyntaxError('Trailing data after JSON value');
   return result;
+}
+
+// A compaction summary may quote older markers. Only a top-level system
+// record identifies a committed boundary. Never decode message contents.
+export function compactBoundary(bytes, sessionId) {
+  const row = project(bytes, { type: true, subtype: true, uuid: true, sessionId: true });
+  if (row?.type !== 'system' || row.subtype !== 'compact_boundary') return undefined;
+  if (row.sessionId !== sessionId || typeof row.uuid !== 'string' || !row.uuid) {
+    throw new Error('Unverified compaction boundary');
+  }
+  return row.uuid;
 }
 
 function varint(cursor) {

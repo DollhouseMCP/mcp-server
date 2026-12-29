@@ -34,6 +34,8 @@ const REQUIRED_PACKAGE_ENTRIES = [
   'scripts/permission-hook-input.jq',
   'scripts/permission-hook-response.jq',
   'scripts/permission-hook-profile.mjs',
+  'scripts/permission-hook-peer.mjs',
+  'scripts/permission-compact.mjs',
   'scripts/permission-integrity.mjs',
   'scripts/permission-integrity-claude.mjs',
   'scripts/permission-integrity-signals.mjs',

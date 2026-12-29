@@ -10,6 +10,7 @@ import { appendPermissionDiagnostic, getPermissionDiagnosticPath } from './permi
 const TOKEN = /^[A-Za-z0-9._~+/-]+=*$/u;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const MAX_PROFILE_BYTES = 16 * 1024;
+const MAX_RECOVERY_KEYS = 128;
 export const HOOK_PLATFORMS = Object.freeze({ claude_code: 'claude-code', codex: 'codex', cursor: 'cursor',
   vscode: 'vscode', gemini: 'gemini-cli', windsurf: 'windsurf', antigravity: 'antigravity', custom: 'custom' });
 
@@ -144,6 +145,24 @@ async function writePrivateState(runDir, path, data) {
     finally { await file.close(); }
     await rename(pending, path);
   } finally { await rm(pending, { force: true }); }
+}
+
+/** Serialize concurrent hook processes. Store only digests, never context or
+ * credentials. An unavailable authority does not consume a delivery. */
+export async function claimCompactRecovery(runDir, sessionKey, boundary, revision) {
+  if (!/^[a-f0-9]{64}$/u.test(sessionKey)) throw new Error('Invalid compact session');
+  const path = join(runDir, `compact-${sessionKey}.json`);
+  const digest = createHash('sha256').update(JSON.stringify([sessionKey, boundary, revision])).digest('hex');
+  await verifyRunDirectory(runDir);
+  return withRecoverableFileWriteLock(path + '.lock', async () => {
+    const seen = await readPrivateState(runDir, path) ?? [];
+    if (!Array.isArray(seen) || seen.length > MAX_RECOVERY_KEYS || !seen.every(key => typeof key === 'string' && /^[a-f0-9]{64}$/u.test(key))) {
+      throw new Error('Invalid recovery checkpoint');
+    }
+    if (seen.includes(digest)) return false;
+    await writePrivateState(runDir, path, [...seen, digest].slice(-MAX_RECOVERY_KEYS));
+    return true;
+  }, 1000);
 }
 
 /** Invoked only by the owner control path after its out-of-band authentication. */

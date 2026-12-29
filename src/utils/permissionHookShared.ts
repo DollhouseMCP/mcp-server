@@ -104,7 +104,7 @@ export interface PermissionHookStartupRepairSummary {
 }
 
 export interface HookAssetDescriptor {
-  kind: 'bridge' | 'port-helper' | 'config-helper' | 'input-helper' | 'response-helper' | 'profile-helper' | 'diagnostics-helper' | 'lock-helper' | 'integrity-helper' | 'wrapper';
+  kind: 'bridge' | 'port-helper' | 'config-helper' | 'input-helper' | 'response-helper' | 'profile-helper' | 'diagnostics-helper' | 'lock-helper' | 'integrity-helper' | 'compact-helper' | 'wrapper';
   sourcePath: string;
   targetPath: string;
 }
@@ -162,6 +162,10 @@ function hookAssetsDirectory(homeDir: string): string {
 
 export function getPermissionHookScriptPath(homeDir = homedir()): string {
   return join(hookAssetsDirectory(homeDir), 'pretooluse-dollhouse.sh');
+}
+
+export function getClaudeCompactCommand(homeDir: string): string {
+  return hookScriptCommand(join(hookAssetsDirectory(homeDir), 'permission-compact.mjs'), 'direct');
 }
 
 export function getPermissionHookRunDir(homeDir = homedir()): string {
@@ -334,6 +338,11 @@ export function getManagedHookAssets(
     },
   ];
 
+  if (normalized === 'claude-code') {
+    for (const file of ['permission-hook-peer.mjs', 'permission-compact.mjs']) {
+      assets.push({ kind: 'compact-helper', sourcePath: join(repoRootFromModule(), 'scripts', file), targetPath: join(hooksDir, file) });
+    }
+  }
   const wrapperTargetPath = getHookWrapperPath(normalized, homeDir);
   if (wrapperTargetPath) {
     assets.push({
