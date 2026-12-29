@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { stripVTControlCharacters } from 'node:util';
-import { contextEnvelope, type AlertContextEnvelope } from '../security/contextEnvelope.js';
+import { contextEnvelope, type ApprovalContextEnvelope } from '../security/contextEnvelope.js';
 import type { IntegrationEvent } from '../web-console/modules/companion/CompanionIngestRouter.js';
 import { encryptedPayloads, type EncryptedPayload } from '../web-console/modules/companion/PushEncryption.js';
 
-type Notice = Readonly<{ title: string; body: string; context: AlertContextEnvelope }>;
+type Notice = Readonly<{ title: string; body: string; context: ApprovalContextEnvelope }>;
 
 export interface HostStallOptions {
   enabled?: boolean;
@@ -15,7 +15,7 @@ export interface HostStallOptions {
 }
 
 interface Session {
-  readonly context: AlertContextEnvelope;
+  readonly context: ApprovalContextEnvelope;
   eventId?: string;
   pending: boolean;
 }
@@ -57,7 +57,7 @@ export class HostStallNotifier {
     }
   }
 
-  register(sessionId: string, context: AlertContextEnvelope): void {
+  register(sessionId: string, context: ApprovalContextEnvelope): void {
     if (this.#options.enabled !== true) return;
     if (!sessionId.trim() || sessionId.length > 256 || this.#sessions.has(sessionId)) {
       throw new Error('Invalid or already registered session');

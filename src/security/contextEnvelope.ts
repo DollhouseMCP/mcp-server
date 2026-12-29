@@ -66,7 +66,6 @@ function isContextObject(value: unknown): boolean {
 
 export const contextEnvelope = z.custom<z.input<typeof fields>>(isContextObject).pipe(fields).readonly();
 export type ApprovalContextEnvelope = z.output<typeof contextEnvelope>;
-export type AlertContextEnvelope = ApprovalContextEnvelope;
 
 /** Project untrusted stored data without reflecting validation diagnostics. */
 export function projectContext(value: unknown): { context?: ApprovalContextEnvelope } {
