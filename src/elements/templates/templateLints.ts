@@ -1,7 +1,8 @@
 import type { CompiledTemplate, TemplateExample, TemplateMetadata, TemplateSections, TemplateVariable } from './Template.js';
 
 export const VARIABLE_PATTERN = /\{\{\s*([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*\}\}/g;
-const MULTILINE = /\b(?:lists?|rows?|commands?|multi[- ]?(?:line|item)s?|multiple items|several items|newlines?)\b/i;
+const MULTILINE_WORDS = /\b(?:list|row|command|newline)s?\b/i;
+const MULTILINE_PHRASES = /\b(?:multi[- ]?(?:line|item)s?|multiple items|several items)\b/i;
 
 function variableName(path: string, declared: ReadonlySet<string>): string {
   // resolveVariable traverses the root even when save also derived the full path.
@@ -26,7 +27,9 @@ function* tableRows(body: string): Generator<string> {
 }
 
 function maySpanLines(variable: TemplateVariable): boolean {
-  return variable.type === 'array' || MULTILINE.test(variable.description ?? '')
+  if (variable.type === 'array') return true;
+  const description = variable.description ?? '';
+  return MULTILINE_WORDS.test(description) || MULTILINE_PHRASES.test(description)
     || (typeof variable.default === 'string' && /[\r\n]/.test(variable.default));
 }
 
