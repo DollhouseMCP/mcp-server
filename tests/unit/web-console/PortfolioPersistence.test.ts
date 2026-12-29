@@ -90,6 +90,32 @@ describe.each(CONSOLE_PORTFOLIO_ELEMENT_TYPES)('portfolio persistence: %s', type
 
 });
 
+it('lists the logical memory name without changing the stored spelling or loading a definition', async () => {
+  const { directory, managers, store } = fixture();
+  const dir = path.join(directory, 'memories');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'legacy.yaml'), 'metadata: {name: "R&D", description: Research notes}\nentries: []\n');
+  const load = jest.spyOn(managers.memories, 'load');
+  const report = await store.summarizeByUser(USER_ID, { type: 'memories' });
+  expect(report).toMatchObject({ complete: true, failures: [], items: [{
+    name: 'RD', canonicalName: 'rd', displayName: 'R&D', description: 'Research notes',
+  }] });
+  expect((await managers.memories.summaryReport()).items).toMatchObject([{ name: 'R&D' }]);
+  expect(load).not.toHaveBeenCalled();
+});
+
+it('reports an invalid memory name without exposing its card or dropping a readable neighbor', async () => {
+  const { directory, store } = fixture();
+  const dir = path.join(directory, 'memories');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'bad.yaml'), 'metadata: {name: "!!!", description: Private notes}\nentries: []\n');
+  fs.writeFileSync(path.join(dir, 'good.yaml'), 'metadata: {name: Good}\nentries: []\n');
+  const report = await store.summarizeByUser(USER_ID, { type: 'memories' });
+  expect(report).toMatchObject({ complete: false, items: [{ name: 'Good' }], failures: [{ reference: 'bad.yaml' }] });
+  expect(report.failures[0].error.failures[0].reason).toBe('name has an invalid field value');
+  expect(JSON.stringify(report)).not.toContain('Private notes');
+});
+
 it('refuses an indexed row belonging to a different user', async () => {
   const { managers, store } = fixture();
   jest.spyOn(managers.memories, 'summaryReport').mockResolvedValue({ complete: true, failures: [], items: [{

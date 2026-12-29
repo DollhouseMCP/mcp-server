@@ -179,9 +179,9 @@ export class MemoryDefinitionReader {
     const result = this.validationService.validateAndSanitizeInput(input, {
       maxLength: SECURITY_LIMITS.MAX_NAME_LENGTH, allowSpaces: true,
     });
-    return result.isValid && result.sanitizedValue !== undefined
-      ? { name: result.sanitizedValue }
-      : { refusal: new Error(`Invalid memory name: ${result.errors?.join(', ')}`) };
+    if (result.isValid && result.sanitizedValue !== undefined) return { name: result.sanitizedValue };
+    const error = new Error(`Invalid memory name: ${result.errors?.join(', ')}`);
+    return { refusal: markContentRejection(error, 'name', undefined, loadIssue('name has an invalid field value')) };
   }
 
   private parseMemoryFile(parsed: ParsedMemoryData): { metadata: MemoryMetadata; content: string } {
@@ -193,7 +193,7 @@ export class MemoryDefinitionReader {
     // Validate original fields before sanitizing so normalization cannot mask invalid input.
     const nameInput = metadataSource.name || DEFAULT_MEMORY_NAME;
     const checkedName = this.validateMemoryName(nameInput);
-    if ('refusal' in checkedName) throw markContentRejection(checkedName.refusal, 'name', undefined, loadIssue('name has an invalid field value'));
+    if ('refusal' in checkedName) throw checkedName.refusal;
     const sanitizedName = checkedName.name;
 
     let sanitizedDescription = '';

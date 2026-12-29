@@ -27,8 +27,10 @@ export interface StorageItemMetadata {
 export interface ElementIndexEntry {
   /** Relative path within the element directory */
   filePath: string;
-  /** Element name from frontmatter */
+  /** Element name from storage, or the logical identity in a verified summary. */
   name: string;
+  /** Original spelling for display in a verified memory summary. */
+  displayName?: string;
   /** Element description from frontmatter */
   description: string;
   /** Semantic version string */

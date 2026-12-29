@@ -400,7 +400,14 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
 
   async readCollection(options?: StorageCollectionOptions) {
     const diff = await this.scan();
-    const snapshot = await this.querySummaries(options);
+    // Browsing needs per-row refusals. Hydration needs every locator, even for
+    // unreadable definitions, and a failed inventory must fail the whole read.
+    const snapshot = options?.verifySources
+      ? await this.querySummaries(options)
+      : {
+          entries: await this.listSummaries({ includePublic: options?.includePublic, freshMetadata: true }),
+          unindexed: new Map<string, UnindexedEntry>(),
+        };
     return { ...snapshot, authoritative: true, complete: snapshot.unindexed.size === 0, includesPublic: true, diff };
   }
 

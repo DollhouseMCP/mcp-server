@@ -168,7 +168,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
         if (tag && !tags.some(value => value.toLowerCase() === tag)) continue;
         items.push({
           userId, type, name: entry.name, canonicalName: canonicalizePortfolioElementName(entry.name),
-          displayName: entry.name, version: 1, updatedAt: new Date(entry.mtimeMs),
+          displayName: entry.displayName ?? entry.name, version: 1, updatedAt: new Date(entry.mtimeMs),
           validationStatus: 'unknown', tags, ...portfolioCardFields(entry, type),
         });
       }

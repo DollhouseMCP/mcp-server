@@ -43,7 +43,7 @@ const _packageLocator = new PackageResourceLocator();
 // override's return-type annotation if needed in future.
 import { isAbsentPathError } from '../../services/FileOperationsService.js';
 import { sanitizeStorageError } from '../../storage/StorageScanError.js';
-import { collectionReportNotice, requireCompleteCollection, type CollectionReport } from '../base/CollectionReport.js';
+import { collectionReportNotice, collectionSurvivors, requireCompleteCollection, type CollectionReport } from '../base/CollectionReport.js';
 import { ElementIndeterminateError, ElementMissingError, ElementReadError, callerReadFailure, elementReadFailure, isRejectedDefinition } from '../base/ElementReadError.js';
 import { ValidationError } from '../../security/errors.js';
 import { BoundedDiagnosticMap } from '../../utils/BoundedDiagnosticMap.js';
@@ -1611,10 +1611,29 @@ export class MemoryManager extends BaseElementManager<Memory> {
     return this.readMemoryReport(options);
   }
 
-  override summaryReport(options?: StorageCollectionOptions): Promise<CollectionReport<ElementIndexEntry>> {
+  override async summaryReport(options?: StorageCollectionOptions): Promise<CollectionReport<ElementIndexEntry>> {
     this.assertReportOptions(options);
-    // The storage snapshot supplies the same newest-owner shadowsSurvivors verdict as listReport.
-    return super.summaryReport(options);
+    const report = await super.summaryReport(options);
+    if (!options?.verifySources) return report;
+
+    // Use the loader's name for LIST, keeping the original spelling for display.
+    // Guarded lookups and sync still need the unmodified storage entries.
+    const items: ElementIndexEntry[] = [];
+    const failures = [...report.failures];
+    for (const entry of report.items) {
+      const checked = this.reader.validateMemoryName(entry.name);
+      if ('refusal' in checked) {
+        const error = elementReadFailure(checked.refusal, entry.filePath);
+        if (!(error instanceof ElementReadError)) throw error;
+        failures.push({ reference: entry.filePath, elementName: entry.name, error });
+      } else {
+        items.push({ ...entry, name: checked.name, displayName: entry.name });
+      }
+    }
+    if (!failures.length) return { ...report, items };
+    // A failed newer copy may shadow a survivor under its logical name.
+    const normalized = { ...report, items, failures, complete: false };
+    return { ...normalized, items: collectionSurvivors(normalized, entry => entry.name) };
   }
 
   private assertReportOptions(options?: { includePublic?: boolean }): void {
