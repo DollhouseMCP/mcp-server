@@ -42,12 +42,18 @@ describe('PostgresConsoleAuditRetentionStore.sweepExpired', () => {
     expect(query.sql).toContain(`event.${column} <`);
     expect(query.sql).toContain('FOR UPDATE OF event SKIP LOCKED');
     expect(query.sql).toContain('plan.user_id = event.user_id');
-    expect(query.params).toEqual([NOW.toISOString(), 90, 90, 500]);
+    const cutoff = NOW.toISOString();
+    if (target === 'hookDecisions') {
+      expect(query.sql).toContain("AND event.created_at < $4::timestamptz - INTERVAL '24 hours' ORDER BY event.created_at");
+      expect(query.params).toEqual([cutoff, 90, 90, cutoff, 500]);
+    } else {
+      expect(query.params).toEqual([cutoff, 90, 90, 500]);
+    }
   });
 
-  it('caps even a perpetually full queue at ten batches', async () => {
+  it.each(['sessionActivityEvents', 'hookDecisions'] as const)('caps a full %s queue at ten batches', async target => {
     const execute = jest.fn(async () => ({ count: 500 }));
-    const store = new PostgresConsoleAuditRetentionStore({ execute } as unknown as DatabaseInstance, 'sessionActivityEvents');
+    const store = new PostgresConsoleAuditRetentionStore({ execute } as unknown as DatabaseInstance, target);
     await expect(store.sweepExpired(NOW)).resolves.toBe(5000);
     expect(execute).toHaveBeenCalledTimes(10);
   });

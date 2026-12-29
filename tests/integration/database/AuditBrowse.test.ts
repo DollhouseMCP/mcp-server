@@ -4,6 +4,7 @@ import { sql } from 'drizzle-orm';
 
 import { PostgresAdminAuditWriter } from '../../../src/web-console/audit/PostgresAdminAuditWriter.js';
 import { parseListQuery, type AuditFeed } from '../../../src/web-console/modules/audit/AuditBrowse.js';
+import { approvalAuditDetail } from '../../../src/web-console/modules/audit/PostgresAuditBrowse.js';
 import {
   PostgresAdminAuditQuery, PostgresApprovalAuditQuery, PostgresAuthenticationAuditQuery,
 } from '../../../src/web-console/modules/audit/index.js';
@@ -69,6 +70,17 @@ required('Audit browsing on PostgreSQL', () => {
       await tx.execute(sql`UPDATE pg_temp.admin_audit_events SET chain_hmac = ${randomBytes(32)}
         WHERE operation = 'audit.second'`);
       await checkBoth('chain_prev_mismatch');
+    });
+  });
+
+  it('can use separate indexes for hook details and the deployment-wide Approvals watermark', async () => {
+    await getTestAdminDb().transaction(async tx => {
+      // Check index eligibility even when the test tables are small enough for a sequential scan.
+      await tx.execute(sql`SET LOCAL enable_seqscan = off`);
+      const detail = await tx.execute(sql`EXPLAIN (COSTS OFF) ${approvalAuditDetail('hook-' + randomUUID())}`);
+      const watermark = await tx.execute(sql`EXPLAIN (COSTS OFF) SELECT max(created_at) FROM hook_decisions`);
+      expect(detail.map(row => row['QUERY PLAN']).join('\n')).toContain('hook_decisions_pkey');
+      expect(watermark.map(row => row['QUERY PLAN']).join('\n')).toContain('hook_decisions_created_idx');
     });
   });
 

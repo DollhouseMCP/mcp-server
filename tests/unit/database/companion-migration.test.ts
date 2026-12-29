@@ -11,7 +11,7 @@ const tag = '0074_companion_push_devices';
 const challengeTag = '0076_companion_auth_challenges';
 const pushTag = '0079_companion_push_encryption';
 const replyTag = '0080_companion_alert_replies';
-const sourceTag = '0081_companion_dollhouse_source';
+const sourceTag = '0082_companion_dollhouse_source';
 const replyMigration = readFileSync(new URL(replyTag + '.sql', folder), 'utf8').replaceAll('\r\n', '\n');
 const pushMigration = readFileSync(new URL(pushTag + '.sql', folder), 'utf8');
 const extension = readFileSync(new URL(challengeTag + '.sql', folder), 'utf8').replaceAll('\r\n', '\n');
@@ -28,8 +28,8 @@ describe('Companion migration and Drizzle schemas', () => {
     expect(entries[79].when).toBeGreaterThan(entries[78].when);
     expect(entries[80]).toMatchObject({ idx: 80, tag: replyTag, breakpoints: true, version: '7' });
     expect(entries[80].when).toBeGreaterThan(entries[79].when);
-    expect(entries[81]).toMatchObject({ idx: 81, tag: sourceTag, breakpoints: true, version: '7' });
-    expect(entries[81].when).toBeGreaterThan(entries[80].when);
+    expect(entries[82]).toMatchObject({ idx: 82, tag: sourceTag, breakpoints: true, version: '7' });
+    expect(entries[82].when).toBeGreaterThan(entries[81].when);
   });
 
   it('widens the reply constraint to the same wire names as the schema', () => {

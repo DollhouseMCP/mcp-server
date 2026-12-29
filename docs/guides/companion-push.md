@@ -4,7 +4,7 @@ The mobile app registers devices, reviews Gatekeeper requests, manages integrati
 
 ## Server setup
 
-Enable the hosted Companion API with `DOLLHOUSE_COMPANION_API_ENABLED=true`. Apply PostgreSQL migrations through 0081 before upgrading the server. Migration 0081 allows `dollhouse` on encrypted replies without rewriting existing tokens or replies. Existing registrations start without a push encryption key. Configure both application and system database roles for the hosted API. Configure `DOLLHOUSE_DB_SECRET_KEK` and `DOLLHOUSE_DB_SECRET_KEK_ID` before registration. Registration fails closed if the server cannot encrypt device credentials. Keep the previous wrapping key in `DOLLHOUSE_DB_SECRET_KEKS_RETIRED` until affected devices have registered again.
+Enable the hosted Companion API with `DOLLHOUSE_COMPANION_API_ENABLED=true`. Apply PostgreSQL migrations through 0082 before upgrading the server. Migration 0082 allows `dollhouse` on encrypted replies without rewriting existing tokens or replies. Existing registrations start without a push encryption key. Configure both application and system database roles for the hosted API. Configure `DOLLHOUSE_DB_SECRET_KEK` and `DOLLHOUSE_DB_SECRET_KEK_ID` before registration. Registration fails closed if the server cannot encrypt device credentials. Keep the previous wrapping key in `DOLLHOUSE_DB_SECRET_KEKS_RETIRED` until affected devices have registered again.
 
 ## Sending alerts
 

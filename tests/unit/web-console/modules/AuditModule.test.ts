@@ -1,5 +1,8 @@
 import { describe, expect, it } from '@jest/globals';
 import { parseListQuery } from '../../../../src/web-console/modules/audit/AuditBrowse.js';
+import {
+  CONSOLE_ADMIN_STEPUP_ACR, isElevationValidForRoute, type ConsoleAuthenticatedContext,
+} from '../../../../src/web-console/platform/ConsolePlatformTypes.js';
 
 import {
   InMemoryAdminAuditQuery,
@@ -36,7 +39,7 @@ const ADMIN_AUDIT_EXPORT_PATH = '/api/v1/admin/audit/admin/export';
 const TEST_CORRELATION_ID = 'correlation-1';
 
 function adminRow(overrides: Partial<AdminAuditRow> = {}): AdminAuditRow {
-  const row = {
+  const row: AdminAuditRow = {
     id: ADMIN_AUDIT_ID,
     sequenceId: 1,
     occurredAt: NOW,
@@ -483,6 +486,24 @@ describe('AuditModule', () => {
       result: 'failed',
     });
   });
+
+  it.each(['/api/v1/admin/audit/approvals', '/api/v1/admin/audit/approvals/:id'])(
+    'requires audit elevation for deployment-wide hook metadata at %s', path => {
+      const route = findRoute(createModule().routes, 'GET', path);
+      const owner: ConsoleAuthenticatedContext = {
+        sessionIdHash: SESSION_HASH, userId: ADMIN_AUDIT_ID, authSub: 'owner', authzVersion: 1,
+        grantedCapabilities: ['console:self'], elevation: null,
+      };
+      const proof = { acr: CONSOLE_ADMIN_STEPUP_ACR, amr: ['otp'], authTime: NOW, expiresAt: new Date(NOW.getTime() + 60_000) };
+      expect(isElevationValidForRoute(owner, route, NOW)).toBe(false);
+      expect(isElevationValidForRoute({
+        ...owner, grantedCapabilities: ['console:admin:accounts'], elevation: { ...proof, capabilities: ['console:admin:accounts'] },
+      }, route, NOW)).toBe(false);
+      expect(isElevationValidForRoute({
+        ...owner, grantedCapabilities: [AUDIT_CAPABILITY], elevation: { ...proof, capabilities: [AUDIT_CAPABILITY] },
+      }, route, NOW)).toBe(true);
+    },
+  );
 
   it('lists approval audit metadata without prompt, input, output, or digest fields', async () => {
     const route = findRoute(createAuditModule({

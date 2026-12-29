@@ -83,6 +83,17 @@ describe('permission hook credentials', () => {
     });
 
   const itPosix = typeof process.getuid === 'function' ? it : it.skip;
+  itPosix('keeps an owned 0755 run directory and creates a private custom profile', async () => {
+    await mkdir(runDir);
+    await chmod(runDir, 0o755);
+    const profile = await ensureHookProfile(runDir, 'custom');
+    expect((await stat(runDir)).mode & 0o777).toBe(0o755);
+    expect((await stat(hookProfilePath(runDir, 'custom'))).mode & 0o777).toBe(0o600);
+    await expect(readHookProfile(runDir, 'custom')).resolves.toEqual(profile);
+    await chmod(runDir, 0o775);
+    await expect(readHookProfile(runDir, 'custom')).rejects.toThrow('unavailable');
+  });
+
   itPosix('refuses unsafe permissions without exposing or replacing existing contents', async () => {
     const profile = await ensureHookProfile(runDir);
     await chmod(hookProfilePath(runDir), 0o644);
