@@ -404,8 +404,10 @@ function renderCards(grid, items, previous) {
   const updated = cards[index];
   previous.setAttribute('aria-label', updated.getAttribute('aria-label'));
   previous.replaceChildren(...updated.childNodes);
-  for (const child of [...grid.children]) {
+  for (let child = grid.firstElementChild; child; ) {
+    const next = child.nextElementSibling;
     if (child !== previous) child.remove();
+    child = next;
   }
   previous.before(...cards.slice(0, index));
   previous.after(...cards.slice(index + 1));
