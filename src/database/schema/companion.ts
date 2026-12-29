@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 import { boolean, check, index, jsonb, pgTable, primaryKey, text, timestamp, unique, uuid } from 'drizzle-orm/pg-core';
 import { users } from './users.js';
+import { COMPANION_SOURCES } from '../../constants/companionSources.js';
 
 export const companionPushDevices = pgTable('companion_push_devices', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -43,7 +44,7 @@ export const companionAlertReplies = pgTable('companion_alert_replies', {
   replyId: uuid('reply_id').notNull(),
   userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
   alertId: uuid('alert_id').notNull(),
-  source: text('source', { enum: ['zulip', 'agent', 'webhook', 'generic'] }).notNull(),
+  source: text('source', { enum: COMPANION_SOURCES }).notNull(),
   keyId: text('key_id').notNull(),
   alg: text('alg').notNull(),
   epk: text('epk'),
@@ -58,7 +59,7 @@ export const companionAlertReplies = pgTable('companion_alert_replies', {
   index('companion_alert_replies_poll_idx').on(t.userId, t.status, t.createdAt),
   index('companion_alert_replies_alert_idx').on(t.userId, t.alertId, t.createdAt.desc()),
   index('companion_alert_replies_expiry_idx').on(t.expiresAt),
-  check('companion_alert_replies_source_check', sql`${t.source} IN ('zulip', 'agent', 'webhook', 'generic')`),
+  check('companion_alert_replies_source_check', sql`${t.source} IN ('zulip', 'agent', 'webhook', 'dollhouse', 'generic')`),
   check('companion_alert_replies_status_check', sql`${t.status} IN ('queued', 'acked')`),
   check('companion_alert_replies_expiry_check', sql`${t.expiresAt} > ${t.createdAt}`),
   check('companion_alert_replies_envelope_check', sql`

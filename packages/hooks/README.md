@@ -135,7 +135,7 @@ dollhouse-hooks companion token revoke TOKEN_ID --endpoint "$console"
 unset DOLLHOUSE_CONSOLE_SESSION DOLLHOUSE_CONSOLE_CSRF
 ```
 
-Choose `zulip`, `agent`, or `webhook` to limit the source. Use `generic` for all sources. Expiration is 1–365 days and defaults to 30. Mint prints the token once. Save it as `DOLLHOUSE_COMPANION_INGEST_TOKEN` in the bridge’s secret manager. List shows active metadata only. Omit `--json` for a table.
+Choose `zulip`, `agent`, `webhook`, or `dollhouse` to limit the source. Use `--source dollhouse` for core system alerts. Use `generic` for all sources. Expiration is 1–365 days and defaults to 30. Mint prints the token once. Save it as `DOLLHOUSE_COMPANION_INGEST_TOKEN` in the bridge’s secret manager. List shows active metadata only. Omit `--json` for a table.
 
 - **Pipelines** can add `--quiet` to mint for just the token and a newline on stdout.
 - **macOS** can add `--keychain` to store the token under service `DollhouseMCP.Companion` and the token ID as account. `--keychain-service my.bridge` selects a custom service and implies Keychain storage. This mode prints only the storage location and cannot be combined with `--quiet`.

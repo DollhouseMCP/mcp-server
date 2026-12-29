@@ -1,6 +1,7 @@
 import { describe, expect, it } from '@jest/globals';
 import { readFileSync } from 'node:fs';
 import { getTableConfig } from 'drizzle-orm/pg-core';
+import { COMPANION_SOURCES } from '../../../src/constants/companionSources.js';
 import {
   companionAlertReplies, companionAuthChallenges, companionIngestTokens, companionPushDevices,
 } from '../../../src/database/schema/index.js';
@@ -10,6 +11,7 @@ const tag = '0074_companion_push_devices';
 const challengeTag = '0076_companion_auth_challenges';
 const pushTag = '0079_companion_push_encryption';
 const replyTag = '0080_companion_alert_replies';
+const sourceTag = '0081_companion_dollhouse_source';
 const replyMigration = readFileSync(new URL(replyTag + '.sql', folder), 'utf8').replaceAll('\r\n', '\n');
 const pushMigration = readFileSync(new URL(pushTag + '.sql', folder), 'utf8');
 const extension = readFileSync(new URL(challengeTag + '.sql', folder), 'utf8').replaceAll('\r\n', '\n');
@@ -26,6 +28,15 @@ describe('Companion migration and Drizzle schemas', () => {
     expect(entries[79].when).toBeGreaterThan(entries[78].when);
     expect(entries[80]).toMatchObject({ idx: 80, tag: replyTag, breakpoints: true, version: '7' });
     expect(entries[80].when).toBeGreaterThan(entries[79].when);
+    expect(entries[81]).toMatchObject({ idx: 81, tag: sourceTag, breakpoints: true, version: '7' });
+    expect(entries[81].when).toBeGreaterThan(entries[80].when);
+  });
+
+  it('widens the reply constraint to the same wire names as the schema', () => {
+    const ddl = readFileSync(new URL(sourceTag + '.sql', folder), 'utf8');
+    expect(companionAlertReplies.source.enumValues).toEqual(COMPANION_SOURCES);
+    expect(ddl).toContain('DROP CONSTRAINT "companion_alert_replies_source_check"');
+    expect(ddl).toContain(`CHECK ("source" IN ('${COMPANION_SOURCES.join("', '")}'))`);
   });
 
   it.each([companionPushDevices, companionIngestTokens, companionAuthChallenges, companionAlertReplies])('matches the SQL columns and owner policy', table => {

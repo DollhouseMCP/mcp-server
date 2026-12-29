@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { COMPANION_SOURCES } from '../../../constants/companionSources.js';
 
 // Buffer's decoder also accepts padding, alternate alphabets and nonzero pad bits.
 const publicKey = z.string().regex(/^[A-Za-z0-9_-]{43}$/u).refine(value => {
@@ -24,7 +25,7 @@ const envelopeFields = {
 
 const encryptedPayload = z.strictObject({ ...envelopeFields, device_id: z.uuid().toLowerCase() });
 
-export const companionSource = z.enum(['zulip', 'agent', 'webhook', 'generic']);
+export const companionSource = z.enum(COMPANION_SOURCES);
 export const encryptedReplyEnvelope = z.strictObject({
   ...envelopeFields,
   reply_id: z.uuid().toLowerCase(),

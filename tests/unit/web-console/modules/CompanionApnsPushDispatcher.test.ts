@@ -112,17 +112,18 @@ describe('Companion APNs HTTP/2 delivery', () => {
       aps: { alert, category: 'GATEKEEPER_APPROVAL', 'interruption-level': 'time-sensitive' } });
   });
 
-  it('sends integration display text, category and routing fields on the wire', async () => {
+  const sources = ['agent', 'dollhouse'] as const;
+  it.each(sources)('sends %s display text, category and routing fields on the wire', async source => {
     const display = { title: 'Build', subtitle: 'Update', body: 'Complete' };
     const url = 'https://example.org/build';
-    const userInfo = { ...display, alert_id: 'alert', source: 'agent' as const, thread_id: 'job',
+    const userInfo = { ...display, alert_id: 'alert', source, thread_id: 'job',
       url, deep_link_url: url, created_at: new Date().toISOString() };
     await f.dispatcher.dispatch(user, { ...display, category: 'INTEGRATION_ALERT', userInfo, collapseId: 'job' });
     expect(f.received[0].headers['apns-collapse-id']).toBe('job');
     expect(JSON.parse(f.received[0].body)).toEqual({ ...userInfo, aps: { alert: display, category: 'INTEGRATION_ALERT' } });
   });
 
-  it('routes exactly one opaque envelope per matching device, excluding stale, legacy and untargeted devices', async () => {
+  it.each(sources)('routes one opaque %s envelope per matching device, excluding stale, legacy and untargeted devices', async source => {
     const second = { ...f.target, id: randomUUID(), token: randomBytes(32).toString('hex'), pushKey: pushKey() };
     const stale = { ...f.target, id: randomUUID() };
     const legacy = { ...f.target, id: randomUUID(), pushKey: undefined };
@@ -130,7 +131,7 @@ describe('Companion APNs HTTP/2 delivery', () => {
     const firstPayload = envelope(f.target.id, f.target.pushKey);
     const secondPayload = envelope(second.id, second.pushKey);
     const encrypted_payloads = [firstPayload, secondPayload, envelope(stale.id, pushKey()), envelope(legacy.id, pushKey())];
-    const metadata = { source: 'agent' as const, alert_id: randomUUID(), created_at: new Date().toISOString() };
+    const metadata = { source, alert_id: randomUUID(), created_at: new Date().toISOString() };
     const push = { ...metadata, encrypted: true as const, encrypted_payloads };
     expect(await f.dispatcher.dispatchEncrypted(user, push)).toBe(2);
     expect(f.devices.deliveryTargets).toHaveBeenCalledWith(user, 'sandbox', false, encrypted_payloads.map(p => p.device_id));

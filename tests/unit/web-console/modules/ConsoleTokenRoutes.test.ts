@@ -10,6 +10,9 @@ import {
   InMemoryRuntimeSessionControlStore, InMemoryUserIntegrationStore,
 } from '../../../../src/web-console/index.js';
 import type { ConsoleTokenOptions } from '../../../../src/web-console/modules/companion/ConsoleTokenRoutes.js';
+import type { ApnsPushDispatcher } from '../../../../src/web-console/modules/companion/ApnsPushDispatcher.js';
+import { RecentAlerts } from '../../../../src/web-console/modules/companion/RecentAlerts.js';
+import { envelope, pushKey } from '../../../helpers/web-console/companionPush.js';
 
 const path = '/api/v1/me/companion/ingest-tokens';
 const origin = 'https://console.example.test';
@@ -25,7 +28,7 @@ function headers(userId = owner) {
   };
 }
 
-async function fixture() {
+async function fixture(testPush?: ConsoleTokenOptions['testPush']) {
   const sessionStore = new InMemoryConsoleSessionStore();
   const opaqueValues = new HmacConsoleOpaqueValueService(randomBytes(32));
   const now = new Date();
@@ -61,7 +64,7 @@ async function fixture() {
   const registry = new ConsoleModuleRegistry();
   registry.register(createIntegrationModule({
     integrationStore: new InMemoryUserIntegrationStore(),
-    companionTokens: { store, windows: new InMemoryRateLimitStore() },
+    companionTokens: { store, windows: new InMemoryRateLimitStore(), testPush },
   }));
   const app = express();
   app.use(express.json());
@@ -75,7 +78,120 @@ async function fixture() {
 
 afterEach(() => { jest.restoreAllMocks(); });
 
+describe('Console encrypted test notification', () => {
+  const keysPath = '/api/v1/me/companion/push-keys';
+  const sendPath = '/api/v1/me/companion/test-notification';
+  const alerts = new RecentAlerts(true);
+  afterEach(() => alerts.close());
+
+  async function testFixture() {
+    const key = pushKey();
+    const device = { device_id: randomUUID(), registered_at: new Date(), last_seen_at: new Date(),
+      app_version: null, device_label: 'private', bundle_id: 'org.example.app', apns_environment: 'sandbox' as const };
+    const item = envelope(device.device_id, key);
+    const list = jest.fn(async (userId: string) => userId === owner ? [
+      { ...device, push_encryption_key: key },
+      { ...device, device_id: randomUUID(), apns_environment: 'production' as const, push_encryption_key: pushKey() },
+      { ...device, device_id: randomUUID() },
+    ] : []);
+    const dispatchEncrypted = jest.fn<ApnsPushDispatcher['dispatchEncrypted']>(async () => 1);
+    const { client, rows } = await fixture({ devices: { list }, environment: 'sandbox', push: { dispatchEncrypted }, alerts });
+    const body = { encrypted_payloads: [item] };
+    const send = (auth = headers()) => client.post(sendPath).set(auth).send(body);
+    return { client, rows, list, dispatchEncrypted, key, item, body, send };
+  }
+
+  it('omits both routes when push delivery is unavailable', async () => {
+    const { client } = await fixture();
+    await client.get(keysPath).set(headers()).expect(404);
+    await client.post(sendPath).set(headers()).send({}).expect(404);
+  });
+
+  it('requires a session, same-origin CSRF and an idempotency key before device lookup', async () => {
+    const { client, list, send, dispatchEncrypted, body } = await testFixture();
+    await client.get(keysPath).expect(401);
+    await client.post(sendPath).auth(token(), { type: 'bearer' }).send(body).expect(401);
+    await send().unset('X-CSRF-Token').expect(403);
+    await send().set('Origin', 'https://other.test').expect(403);
+    await send().unset('Idempotency-Key').expect(422);
+    expect(list).not.toHaveBeenCalled();
+    expect(dispatchEncrypted).not.toHaveBeenCalled();
+  });
+
+  it('projects only eligible owner keys, records ciphertext once and returns APNs acceptance without any token', async () => {
+    const { client, rows, send, item, key, dispatchEncrypted } = await testFixture();
+    const log = jest.spyOn(SecurityMonitor, 'logSecurityEvent').mockImplementation(() => {});
+    await client.get(keysPath).set(headers(other)).expect(200, { push_keys: [] });
+    await client.get(keysPath).set(headers()).expect('Cache-Control', 'no-store')
+      .expect(200, { push_keys: [{ device_id: item.device_id, ...key }] });
+    const auth = headers();
+    const first = await send(auth).expect('Cache-Control', 'no-store').expect(200);
+    const { alert_id } = first.body;
+    expect(first.body).toEqual({ alert_id: expect.any(String), source: 'dollhouse', apns_accepted: 1 });
+    await send(auth).expect(200, first.body);
+    const alert = { alert_id, created_at: expect.any(String), source: 'dollhouse' as const, encrypted: true as const, encrypted_payloads: [item] };
+    expect(alerts.list(owner)).toEqual([alert]);
+    expect(alerts.list(other)).toEqual([]);
+    expect(dispatchEncrypted).toHaveBeenCalledTimes(1);
+    expect(dispatchEncrypted).toHaveBeenCalledWith(owner, alert);
+    expect(rows).toHaveLength(0);
+    for (const secret of [item.ct, item.epk, item.nonce, key.public_key]) {
+      expect(JSON.stringify(log.mock.calls)).not.toContain(secret);
+    }
+  });
+
+  it.each([{ source: 'zulip' }, { body: 'private' }, { user_id: other }, { encrypted_payloads: [] }])(
+    'rejects client-controlled routing, plaintext and missing envelopes %j', async patch => {
+      const { client, body, list, dispatchEncrypted } = await testFixture();
+      await client.post(sendPath).set(headers()).send({ ...body, ...patch }).expect(400);
+      expect(list).not.toHaveBeenCalled();
+      expect(dispatchEncrypted).not.toHaveBeenCalled();
+    });
+
+  it('fails closed on missing or rotated keys and redacts store errors', async () => {
+    const { client, item, list, send, dispatchEncrypted } = await testFixture();
+    await send(headers(other)).expect(409);
+    await client.post(sendPath).set(headers()).send({ encrypted_payloads: [{ ...item, key_id: 'old' }] }).expect(409);
+    list.mockRejectedValueOnce(new Error(item.ct));
+    const unavailable = await send().expect(503);
+    expect(unavailable.text).not.toContain(item.ct);
+    expect(alerts.list(owner)).toEqual([]);
+    expect(alerts.list(other)).toEqual([]);
+    expect(dispatchEncrypted).not.toHaveBeenCalled();
+  });
+
+  it('reports failed APNs delivery and limits attempts separately per owner', async () => {
+    const { send, dispatchEncrypted } = await testFixture();
+    dispatchEncrypted.mockResolvedValue(0);
+    for (let i = 0; i < 3; i++) expect((await send().expect(200)).body.apns_accepted).toBe(0);
+    await send().expect(429);
+    await send(headers(other)).expect(409);
+    expect(dispatchEncrypted).toHaveBeenCalledTimes(3);
+  });
+
+  it('limits test sends across burst windows without consuming key discovery quota', async () => {
+    const { client, send, dispatchEncrypted } = await testFixture();
+    const start = Date.now();
+    const clock = jest.spyOn(Date, 'now');
+    for (let i = 0; i < 10; i++) {
+      clock.mockReturnValue(start + i * 60_000);
+      await send().expect(200);
+    }
+    await send().expect(429);
+    await client.get(keysPath).set(headers()).expect(200);
+    expect(dispatchEncrypted).toHaveBeenCalledTimes(10);
+  });
+});
+
 describe('Companion token self-service', () => {
+  it('mints and lists a dedicated Dollhouse token', async () => {
+    const { client } = await fixture();
+    const created = await client.post(path).set(headers()).send({ ...input, source_scope: 'dollhouse' }).expect(201);
+    expect(created.body.source_scope).toBe('dollhouse');
+    const listed = await client.get(path).set(headers()).expect(200);
+    expect(listed.body.tokens).toEqual([expect.objectContaining({ source_scope: 'dollhouse', token_id: created.body.token_id })]);
+  });
+
   it('requires a session on all routes and same-origin session-bound CSRF on both writes', async () => {
     const { client, rows } = await fixture();
     const target = path + '/' + randomUUID();
