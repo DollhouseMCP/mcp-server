@@ -101,6 +101,7 @@ examples:
     const write = (pathName: string, source: string) => writeFile(path.join(env.testDir, pathName + '.md'), source);
     await write('personas/author', '---\nname: author\ndescription: Writer\n---\nWrite the report.');
     await write('personas/observer', '---\nname: observer\ndescription: Reviewer\ninstructions: ""\n---\nReference data only.');
+    await write('personas/editor', '---\nname: editor\ndescription: Editor\nformat_version: v2\ninstructions: ""\n---\nEditorial notes.');
     await write('ensembles/review', `---
 name: review
 description: Independent review
@@ -109,6 +110,7 @@ conflictResolution: last-write
 elements:
   - { element_name: author, element_type: persona, role: primary, priority: 100, activation: always }
   - { element_name: observer, element_type: persona, role: monitor, priority: 98, activation: always }
+  - { element_name: editor, element_type: persona, role: support, priority: 90, activation: conditional }
   - { element_name: missing, element_type: skill, role: support, priority: 80, activation: always }
   - { element_name: missing-core, element_type: skill, role: core, priority: 70, activation: always }
 ---
@@ -120,6 +122,7 @@ Check results.`);
     expect(review).toContain('outranks core');
     expect(review).toContain('Missing member');
     expect(review).toContain("Empty instructions for persona 'observer'");
+    expect(review).toContain("Empty instructions for persona 'editor'");
     expect(review).not.toContain("Empty instructions for persona 'author'");
   });
 

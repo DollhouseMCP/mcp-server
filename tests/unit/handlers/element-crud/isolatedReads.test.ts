@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from '@jest/globals';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { SecureYamlParser } from '../../../../src/security/secureYamlParser.js';
 import { SkillActivationStrategy } from '../../../../src/handlers/strategies/SkillActivationStrategy.js';
 import { TemplateActivationStrategy } from '../../../../src/handlers/strategies/TemplateActivationStrategy.js';
 import { TemplateRenderer } from '../../../../src/utils/TemplateRenderer.js';
@@ -69,6 +70,28 @@ variables:
       const observer = await manager.load('observer.md');
       expect(observer.instructions.trim()).toBe('');
       expect(observer.content).toContain('Reference text only.');
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it('uses the v2 body at runtime without promoting it to authored instructions on export', async () => {
+    const manager = createRealPersonaManager(env.testDir);
+    try {
+      const body = '# editor\n\nEditorial notes.';
+      const source = `---\nname: editor\ndescription: Editor\nformat_version: v2\ninstructions: ""\n---\n${body}`;
+      await writeFile(join(env.testDir, 'personas', 'editor.md'), source);
+      const editor = await manager.load('editor.md');
+      expect(editor.instructions.trim()).toBe(body);
+      expect(editor.content).toBe('');
+      const exported = await manager.exportElement(editor);
+      const parsed = SecureYamlParser.safeMatter(exported);
+      expect(parsed.data.instructions).toBe('');
+      expect(parsed.content.trim()).toBe(body);
+      const imported = await manager.importElement(exported);
+      expect(imported.instructions.trim()).toBe(body);
+      imported.instructions = 'Check every claim.';
+      expect(SecureYamlParser.safeMatter(await manager.exportElement(imported)).data.instructions).toBe('Check every claim.');
     } finally {
       await manager.dispose();
     }

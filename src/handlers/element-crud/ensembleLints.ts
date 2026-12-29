@@ -1,6 +1,7 @@
 import { sequentialActivationOrder } from '../../elements/ensembles/ensembleConfiguration.js';
 import type { BaseElement } from '../../elements/BaseElement.js';
 import type { EnsembleElement, EnsembleMetadata } from '../../elements/ensembles/types.js';
+import { PersonaElement } from '../../persona/PersonaElement.js';
 import { ElementType } from '../../portfolio/types.js';
 import { escapeRegex } from '../../security/dosProtection.js';
 import { normalizeElementType, toSingularLabel } from '../../utils/elementTypeNormalization.js';
@@ -67,8 +68,8 @@ function wiringWarnings(metadata: EnsembleMetadata, members: EnsembleElement[]):
 
 function missingInstructions(type: ElementType, element: BaseElement): boolean {
   if (type === ElementType.MEMORY || type === ElementType.ENSEMBLE) return false;
-  // PersonaManager already maps legacy bodies to instructions. A separate
-  // reference body must not hide an explicitly empty instructions field.
+  // A runtime body fallback must not hide an explicitly empty frontmatter field.
+  if (element instanceof PersonaElement && element.usesInstructionFallback) return true;
   const instructions = type === ElementType.PERSONA ? element.instructions : instructionsFor(element);
   return !instructions?.trim();
 }

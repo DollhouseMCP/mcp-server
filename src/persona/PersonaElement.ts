@@ -14,6 +14,9 @@ import { SecureYamlParser } from '../security/secureYamlParser.js';
 import { MetadataService } from '../services/MetadataService.js';
 import { sanitizeGatekeeperPolicy } from '../handlers/mcp-aql/policies/ElementPolicies.js';
 
+// Object.assign copies this to detached edit candidates, while JSON omits it.
+const instructionFallback = Symbol('instructionFallback');
+
 // Extend IElementMetadata with persona-specific fields
 export interface PersonaElementMetadata extends IElementMetadata {
   type?: ElementType.PERSONA;               // Persona type constraint for type safety
@@ -34,6 +37,22 @@ export class PersonaElement extends BaseElement implements IElement {
   // instructions and content inherited from BaseElement (v2.0 dual-field architecture)
   public filename: string;
   public declare metadata: PersonaElementMetadata;
+  private [instructionFallback]?: string;
+
+  /** Stored v2 personas historically use the body for an empty instruction string.
+   * Unversioned definitions keep an explicit blank separate from reference text. */
+  loadDefinitionText(instructions: string | null | undefined, body: string, formatVersion?: unknown): void {
+    const fallback = formatVersion === 'v2' && instructions === '';
+    const separate = !fallback && (typeof instructions === 'string' || instructions === null);
+    this.instructions = separate ? instructions ?? '' : body;
+    this.content = separate ? body : '';
+    this[instructionFallback] = fallback ? body : undefined;
+  }
+
+  /** Preserve the authored split for linting and serialization until the text is edited. */
+  get usesInstructionFallback(): boolean {
+    return this[instructionFallback] === this.instructions && this.content === '';
+  }
 
   /**
    * Backward compatibility: provide unique_id as an alias for id
@@ -273,17 +292,7 @@ export class PersonaElement extends BaseElement implements IElement {
 
       this.importDefinitionExtensions(parsed.data.extensions);
 
-      // Dual-field loading: detect v2 format (instructions in YAML frontmatter)
-      const bodyText = parsed.content.trim();
-      if (metadata.instructions) {
-        // v2 format: instructions from YAML, body text is content (reference material)
-        this.instructions = metadata.instructions;
-        this.content = bodyText;
-      } else {
-        // v1 format: body text maps to instructions (it IS behavioral directives)
-        this.instructions = bodyText;
-        this.content = '';
-      }
+      this.loadDefinitionText(metadata.instructions, parsed.content.trim(), parsed.data.format_version);
 
       // Update ID if provided
       if (metadata.unique_id) {

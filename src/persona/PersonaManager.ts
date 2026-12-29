@@ -1489,27 +1489,15 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
     // Filename is derived from name - use inherited getElementFilename() for consistent normalization
     const filename = this.getElementFilename(metadata.name);
 
-    // An explicit empty field still separates reference material from directives.
-    delete (metadata as any).format_version;  // Strip marker from runtime metadata
-    const metadataInstructions = metadata.instructions;
-    const hasInstructions = typeof metadataInstructions === 'string' || metadataInstructions === null;
-    const instructions = hasInstructions ? metadataInstructions ?? '' : bodyText;
-    const content = hasInstructions ? bodyText : '';
+    const { format_version, instructions, ...cleanMetadata } = metadata as PersonaElementMetadata & { format_version?: unknown };
 
-    // Strip instructions from metadata to prevent duplicate YAML keys during serialization
-    const { instructions: _stripInstr, ...cleanMetadata } = metadata as any;
-
-    // Create PersonaElement instance - metadata is already PersonaElementMetadata with correct types
     const personaElement = new PersonaElement(
-      {
-        ...cleanMetadata,
-        unique_id: uniqueId
-      },
-      instructions,
+      { ...cleanMetadata, unique_id: uniqueId },
+      undefined,
       filename,
-      this.metadataService,
-      content
+      this.metadataService
     );
+    personaElement.loadDefinitionText(instructions, bodyText, format_version);
 
     // Set the ID to match unique_id for consistency
     personaElement.id = uniqueId;
@@ -1528,7 +1516,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       metadata.unique_id = element.id;
 
       // v2.0 dual-field format: instructions in YAML frontmatter
-      metadata.instructions = element.instructions;
+      metadata.instructions = element.usesInstructionFallback ? '' : element.instructions;
 
       // Build body: content (reference material) below '---', with name heading.
       // The prepend is idempotent: an element round-trips through serialize more
@@ -1536,7 +1524,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       // flip turns a previously-serialized body into `content` — so re-adding the
       // heading unconditionally would stack duplicate "# name" titles on each pass.
       const name = element.metadata.name;
-      const bodyContent = element.content || '';
+      const bodyContent = element.usesInstructionFallback ? element.instructions : element.content || '';
       const description = element.metadata.description.trim();
 
       let body: string;
@@ -1593,57 +1581,25 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
 
   importElement(data: string, format: 'json' | 'yaml' | 'markdown' = 'markdown'): Promise<PersonaElement> {
     return this.settle(() => {
-      let metadata: PersonaMetadata;
-      let instructions: string;
-      let content: string;
-      let extensions: Record<string, unknown> | undefined;
-
       if (format === 'json' || format === 'yaml') {
         const parsed = JSON.parse(data) as Persona;
-        metadata = parsed.metadata;
-        extensions = (parsed as unknown as { extensions?: Record<string, unknown> }).extensions;
-        instructions = parsed.instructions || '';
-        content = parsed.content || '';
-      } else {
-        this.validateImportYaml(data);
-
-        const parsed = SecureYamlParser.safeMatter(data);
-
-        // SECURITY: Validate metadata keys to prevent prototype pollution
-        this.validateMetadataKeys(parsed.data);
-
-        metadata = parsed.data as PersonaMetadata;
-        extensions = parsed.data.extensions;
-        const bodyText = parsed.content;
-
-        // Dual-field loading: detect v2 format (instructions in YAML frontmatter)
-        if (typeof metadata.instructions === 'string') {
-          // v2 format: instructions from YAML, body text is content (reference material)
-          instructions = metadata.instructions;
-          content = bodyText;
-        } else {
-          // v1 format: body text maps to instructions (it IS behavioral directives)
-          instructions = bodyText;
-          content = '';
-        }
+        const element = this.createElement(this.toPersonaElementMetadata(parsed.metadata), parsed.instructions || '');
+        element.content = parsed.content || '';
+        element.importDefinitionExtensions(parsed.extensions);
+        return element;
       }
 
-      // Convert legacy PersonaMetadata to PersonaElementMetadata before creating element
-      const elementMetadata = this.toPersonaElementMetadata(metadata);
-      const element = this.createElement(elementMetadata, instructions);
-      element.content = content;
-      element.importDefinitionExtensions(extensions);
+      this.validateImportYaml(data);
+      const parsed = SecureYamlParser.safeMatter(data);
+      this.validateMetadataKeys(parsed.data);
+      const element = this.createElement(this.toPersonaElementMetadata(parsed.data as PersonaMetadata), parsed.content);
+      element.importDefinitionExtensions(parsed.data.extensions);
       return element;
     });
   }
 
   async exportElement(persona: PersonaElement, _format: 'json' | 'yaml' | 'markdown' = 'markdown'): Promise<string> {
-    // Use base element serialization for secure YAML generation
-    // Pass instructions (behavioral directives) as the primary text
-    const element = this.createElement(persona.metadata, persona.instructions);
-    persona.copyDefinitionExtensionsTo(element);
-    element.content = persona.content;  // Preserve reference material
-    return await this.serializeElement(element);
+    return this.serializeElement(persona);
   }
 
   protected override canDelete(element: PersonaElement): Promise<{ allowed: boolean; reason?: string }> {
