@@ -1003,13 +1003,15 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
   async create(data: Partial<PersonaElementMetadata> & { content?: string; instructions?: string }): Promise<PersonaElement> {
     this.initializePathValidator();
 
-    // Extract name and description with defaults
-    const name = data.name || 'new-persona';
-    const description = data.description || '';
-    // Dual-field: instructions = behavioral directives, content = reference material
-    // Both are first-class fields. Instructions is the primary field for personas.
-    const instructions = data.instructions ?? '';
-    const content = data.content ?? '';
+    // Keep both text fields and the separately validated inputs out of metadata overrides.
+    const {
+      name: rawName, description: rawDescription, instructions: rawInstructions,
+      content: rawContent, triggers, ...metadataOverrides
+    } = data;
+    const name = rawName || 'new-persona';
+    const description = rawDescription || '';
+    const instructions = rawInstructions ?? '';
+    const content = rawContent ?? '';
 
     // If neither provided, error
     if ((!instructions || instructions.trim().length === 0) && (!content || content.trim().length === 0)) {
@@ -1038,11 +1040,11 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
 
     // Parse triggers from data
     let triggersString: string | undefined;
-    if (data.triggers) {
-      if (Array.isArray(data.triggers)) {
-        triggersString = data.triggers.join(', ');
-      } else if (typeof data.triggers === 'string') {
-        triggersString = data.triggers;
+    if (triggers) {
+      if (Array.isArray(triggers)) {
+        triggersString = triggers.join(', ');
+      } else if (typeof triggers === 'string') {
+        triggersString = triggers;
       }
     }
 
@@ -1050,9 +1052,6 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
     const validatedInputs = this.validatePersonaInputs(name, description, effectiveInstructions, triggersString);
 
     const persona = await this.saveNewElement(validatedInputs.sanitizedName, async options => {
-      // Build metadata overrides from remaining data fields
-      const { name: _n, description: _d, content: _c, instructions: _i, triggers: _t, ...metadataOverrides } = data;
-
       // Build metadata with defaults and optional overrides
       const metadata = this.buildPersonaMetadata(validatedInputs, metadataOverrides as Partial<PersonaMetadata>);
 
@@ -1400,17 +1399,12 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       // Convert legacy PersonaMetadata to PersonaElementMetadata
       const elementMetadata = this.toPersonaElementMetadata(result.persona.metadata);
 
-      // Fix #906: For v1 format imports (no instructions in frontmatter), the markdown
-      // body must stay as the document body below '---', not be stuffed into the YAML
-      // instructions field. Setting instructions to the description triggers the v2 path
-      // in createElement(), keeping bodyText as content (document body).
-      if (!elementMetadata.instructions && !result.persona.content && result.persona.instructions) {
-        elementMetadata.instructions = result.persona.instructions;
-      }
-      if (!elementMetadata.instructions && result.persona.content) {
-        // Prefer description (concise behavioral summary) over name (just a label).
-        // name is guaranteed to exist (validated by PersonaImporter.validateAndEnrichMetadata).
-        elementMetadata.instructions = elementMetadata.description || elementMetadata.name;
+      // Only a missing field needs the v1 import default (#906). Keep the
+      // markdown body below the frontmatter and respect explicit blanks.
+      if (elementMetadata.instructions === undefined) {
+        elementMetadata.instructions = result.persona.content
+          ? elementMetadata.description || elementMetadata.name
+          : result.persona.instructions;
       }
 
       const personaToSave = this.createElement(elementMetadata, result.persona.content);
@@ -1515,8 +1509,10 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       metadata.format_version = 'v2';  // Fix #912: Explicit format marker
       metadata.unique_id = element.id;
 
-      // v2.0 dual-field format: instructions in YAML frontmatter
-      metadata.instructions = element.usesInstructionFallback ? '' : element.instructions;
+      // In v2 an empty string selects the legacy body fallback. YAML null keeps
+      // explicitly blank instructions separate from the reference body.
+      const fallback = element.usesInstructionFallback;
+      const instructions = fallback ? '' : element.instructions || null;
 
       // Build body: content (reference material) below '---', with name heading.
       // The prepend is idempotent: an element round-trips through serialize more
@@ -1524,7 +1520,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       // flip turns a previously-serialized body into `content` — so re-adding the
       // heading unconditionally would stack duplicate "# name" titles on each pass.
       const name = element.metadata.name;
-      const bodyContent = element.usesInstructionFallback ? element.instructions : element.content || '';
+      const bodyContent = fallback ? element.instructions : element.content || '';
       const description = element.metadata.description.trim();
 
       let body: string;
@@ -1538,10 +1534,12 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
         body = `# ${name}`;
       }
 
-      // Fix #909: Use SerializationService instead of manual YAML construction.
-      // JSON schema preserves booleans and numbers; remove-both cleans null/undefined.
-      const personaContent = this.serializationService.createFrontmatter({ ...this.serializationService.cleanMetadata(metadata, { strategy: 'remove-both' }),
-        ...element.persistedExtensionFields() }, body, {
+      // Add instructions after cleaning so the explicit null survives.
+      const personaContent = this.serializationService.createFrontmatter({
+        ...this.serializationService.cleanMetadata(metadata, { strategy: 'remove-both' }),
+        instructions,
+        ...element.persistedExtensionFields()
+      }, body, {
         method: 'manual',
         schema: 'json',
         cleanMetadata: false,

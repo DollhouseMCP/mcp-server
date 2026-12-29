@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from '@jest/globals';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { PersonaExporter } from '../../../../src/persona/export-import/PersonaExporter.js';
+import { PersonaImporter } from '../../../../src/persona/export-import/PersonaImporter.js';
 import { SecureYamlParser } from '../../../../src/security/secureYamlParser.js';
 import { SkillActivationStrategy } from '../../../../src/handlers/strategies/SkillActivationStrategy.js';
 import { TemplateActivationStrategy } from '../../../../src/handlers/strategies/TemplateActivationStrategy.js';
@@ -54,7 +56,9 @@ variables:
       const report = await manager.listReport();
       expect(report.complete).toBe(false);
       expect(report.items.map(item => item.metadata.name)).toContain('Verification Report');
-      expect(report.failures.map(f => f.reference).sort()).toEqual(['broken.md', ...rejected.map(name => name + '.md')]);
+      const failures = ['broken.md', ...rejected.map(name => name + '.md')];
+      expect(report.failures).toHaveLength(failures.length);
+      expect(report.failures.map(f => f.reference)).toEqual(expect.arrayContaining(failures));
       expect((await strategy.getElementDetails('appendix.md')).content[0].text).toContain(instructions);
       await expect(strategy.getElementDetails('legacy-0.md')).rejects.toThrow();
     } finally {
@@ -62,14 +66,64 @@ variables:
     }
   });
 
-  it.each(['""', 'null', '"   "'])('keeps explicit blank persona instructions (%s) separate from the body', async field => {
+  it.each([
+    { field: '""', expected: '', stored: null },
+    { field: 'null', expected: '', stored: null },
+    { field: '"   "', expected: '   ', stored: '   ' },
+  ])('round-trips blank persona instructions ($field) separately from the body', async ({ field, expected, stored }) => {
     const manager = createRealPersonaManager(env.testDir);
     try {
+      const body = 'Reference text only.';
       await writeFile(join(env.testDir, 'personas', 'observer.md'),
-        `---\nname: observer\ndescription: Reviewer\ninstructions: ${field}\n---\nReference text only.`);
+        `---\nname: observer\ndescription: Reviewer\ninstructions: ${field}\n---\n${body}`);
       const observer = await manager.load('observer.md');
-      expect(observer.instructions.trim()).toBe('');
-      expect(observer.content).toContain('Reference text only.');
+      expect(observer.instructions).toBe(expected);
+      expect(observer.content).toContain(body);
+
+      observer.metadata.description = 'Updated reviewer';
+      await manager.save(observer, 'observer.md');
+      manager.clearCache();
+      const reloaded = await manager.load('observer.md');
+      expect(reloaded.metadata.description).toBe('Updated reviewer');
+      expect(reloaded.instructions).toBe(expected);
+      expect(reloaded.content.trim()).toBe(`# observer\n\n${body}`);
+
+      const exported = await manager.exportElement(reloaded);
+      expect(SecureYamlParser.safeMatter(exported).data).toMatchObject({
+        format_version: 'v2', instructions: stored,
+      });
+      const imported = await manager.importElement(exported);
+      expect(imported.instructions).toBe(expected);
+      expect(imported.content).toBe(reloaded.content);
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it.each(['markdown', 'json'])('keeps cleared instructions blank through validated %s persona import', async format => {
+    const manager = createRealPersonaManager(env.testDir, { personaImporter: new PersonaImporter(env.testDir, 'tester') });
+    try {
+      const persona = await manager.importElement(
+        '---\nname: reader\ndescription: Reference reader\nformat_version: v2\ninstructions: Check the facts.\n---\nReference text only.');
+      persona.instructions = '';
+      const exported = format === 'markdown'
+        ? await manager.exportElement(persona)
+        : JSON.stringify(new PersonaExporter('tester').exportPersona(persona));
+      const result = await manager.importPersona(exported);
+      expect(result.success).toBe(true);
+      expect(result.persona?.instructions).toBe('');
+      expect(result.persona?.content.trim()).toBe('# reader\n\nReference text only.');
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it('still rejects non-text persona instructions other than the null marker', async () => {
+    const manager = createRealPersonaManager(env.testDir);
+    try {
+      const source = '---\nname: reader\ndescription: Reference reader\nformat_version: v2\ninstructions: false\n---\nReference text only.';
+      await expect(manager.validateDefinitionRequest(source, { kind: 'create' }, 'authoring'))
+        .rejects.toMatchObject({ issues: [expect.objectContaining({ path: 'instructions' })] });
     } finally {
       await manager.dispose();
     }
@@ -90,6 +144,8 @@ variables:
       expect(parsed.content.trim()).toBe(body);
       const imported = await manager.importElement(exported);
       expect(imported.instructions.trim()).toBe(body);
+      expect(imported.content).toBe('');
+      expect(imported.usesInstructionFallback).toBe(true);
       imported.instructions = 'Check every claim.';
       expect(SecureYamlParser.safeMatter(await manager.exportElement(imported)).data.instructions).toBe('Check every claim.');
     } finally {

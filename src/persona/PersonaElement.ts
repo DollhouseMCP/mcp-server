@@ -39,8 +39,8 @@ export class PersonaElement extends BaseElement implements IElement {
   public declare metadata: PersonaElementMetadata;
   private [instructionFallback]?: string;
 
-  /** Stored v2 personas historically use the body for an empty instruction string.
-   * Unversioned definitions keep an explicit blank separate from reference text. */
+  /** Only v2's legacy empty string selects body fallback. YAML null always
+   * marks explicitly blank instructions, including after a v2 round trip. */
   loadDefinitionText(instructions: string | null | undefined, body: string, formatVersion?: unknown): void {
     const fallback = formatVersion === 'v2' && instructions === '';
     const separate = !fallback && (typeof instructions === 'string' || instructions === null);
@@ -154,8 +154,13 @@ export class PersonaElement extends BaseElement implements IElement {
     };
   }
 
+  /** A reference body satisfies the text requirement even when instructions are whitespace. */
+  private get validationText(): string {
+    return this.instructions.trim() ? this.instructions : this.content;
+  }
+
   public override definitionErrors() {
-    return [...super.definitionErrors(), ...personaErrors(this.instructions || this.content)];
+    return [...super.definitionErrors(), ...personaErrors(this.validationText)];
   }
 
   /**
@@ -171,7 +176,7 @@ export class PersonaElement extends BaseElement implements IElement {
     // Add persona-specific validation rules
 
     // Instructions should not be empty (primary field for personas)
-    const effectiveInstructions = this.instructions || this.content;
+    const effectiveInstructions = this.validationText;
     result.errors.push(...personaErrors(effectiveInstructions));
     // Instructions should be reasonable length
     if (effectiveInstructions && effectiveInstructions.length > 10000) {
