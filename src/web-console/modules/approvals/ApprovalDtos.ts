@@ -1,4 +1,5 @@
 import type { IntegrationEntryPoint } from '../../../security/IntegrationEntryPoint.js';
+import type { ApprovalContextEnvelope } from '../../../security/contextEnvelope.js';
 export type ConsoleApprovalStatus =
   | 'pending'
   | 'approved'
@@ -9,6 +10,7 @@ export type ConsoleApprovalStatus =
 export type ConsoleApprovalScope = 'once' | 'session' | 'input_session';
 
 export interface SessionApprovalDto {
+  readonly context?: ApprovalContextEnvelope;
   readonly source: 'mcp_aql' | 'supervision_gateway';
   readonly entry_point?: IntegrationEntryPoint;
   readonly approval_id: string;

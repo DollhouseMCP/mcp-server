@@ -57,6 +57,8 @@ Exit status zero alone never authorizes a call. The custom wrapper returns `deny
 
 ## Direct HTTPS API
 
+See [host approvals and local stall alerts](../guides/host-context-and-stalls.md) for the optional top-level `context` object, platform-specific handling of confirmations and the opt-in Companion adapter.
+
 Use **Connect → Local Hooks → Advanced → Manual token setup** to issue a custom installation. Store its token and installation UUID together in private storage. The token grants only `permission:evaluate`. Keep it out of arguments, shell history, logs, repositories and browser code.
 
 Send a single `POST /hooks/v1/evaluate` to the issued origin over HTTPS. Verify the certificate chain and hostname. Never follow redirects with the token. Set `Content-Type: application/json` and `Authorization: Bearer <installation-token>` in the HTTP client. The JSON body limit is 256 KiB.

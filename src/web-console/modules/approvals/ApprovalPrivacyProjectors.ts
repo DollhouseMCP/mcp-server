@@ -1,4 +1,5 @@
 import { isIntegrationEntryPoint } from '../../../security/IntegrationEntryPoint.js';
+import { projectContext } from '../../../security/contextEnvelope.js';
 import type {
   ConsoleApprovalScope,
   ConsoleApprovalStatus,
@@ -17,6 +18,7 @@ const APPROVAL_STATUSES = new Set<ConsoleApprovalStatus>([
 export function projectSessionApproval(value: unknown): SessionApprovalDto {
   const input = asRecord(value);
   return {
+    ...projectContext(input.context),
     ...(isIntegrationEntryPoint(input.entry_point) ? { entry_point: input.entry_point } : {}),
     source: input.source === 'supervision_gateway' ? 'supervision_gateway' : 'mcp_aql',
     approval_id: stringField(input.approval_id),

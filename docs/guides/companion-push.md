@@ -80,6 +80,8 @@ Sign the UTF-8 string formed by joining these six values with LF using ES256. Us
 
 ## Gatekeeper approvals
 
+Approval responses can include [structured host context](host-context-and-stalls.md#shared-context). Fetch it from the authenticated API. Approval pushes never include this object.
+
 With the [AI Supervision Gateway](supervision-gateway.md) linked, the same queue includes holds from that account's gateway tenant. Use the returned identifiers unchanged. The `source` field distinguishes `mcp_aql` and `supervision_gateway`. Gateway approvals are single-use and accept only the `once` scope. A stale decision returns HTTP 409 with `confirmation_not_pending`. Refresh the queue after a conflict. A `gateway_unavailable` flag on the list means the response contains only local approvals.
 
 | Request | Result |
@@ -149,7 +151,9 @@ Call `POST /api/v1/companion/events/ingest` with `Authorization: Bearer <ingest-
 
 ### INTEGRATION_ALERT notification
 
-The first 64 characters of `event_id` form the APNs collapse ID. The server includes both link keys when a link is present.
+With optional [structured context](host-context-and-stalls.md#companion-delivery), the server sends only a generic “Dollhouse” / “New alert” notification with `alert_id`, `source` and `created_at`. The alert UUID is the collapse ID. The authenticated recent feed includes redacted context even when body retention is disabled. For encrypted events, place context only inside the ciphertext.
+
+Without context, the first 64 characters of `event_id` form the APNs collapse ID. The server includes both link keys when a link is present.
 
 ```json
 {

@@ -7,6 +7,7 @@ import type { CompanionDeviceStore } from './CompanionDeviceStore.js';
 import type { CompanionReplyStore } from './CompanionReplyStore.js';
 import { companionSource as source, encryptedPayloads } from './PushEncryption.js';
 import { SecurityMonitor } from '../../../security/securityMonitor.js';
+import { contextEnvelope } from '../../../security/contextEnvelope.js';
 import type { RecentAlerts } from './RecentAlerts.js';
 
 const pollQuery = z.strictObject({
@@ -50,6 +51,8 @@ const eventFields = {
 
 const integrationEvent = z.strictObject({
   ...eventFields,
+  // Never extend eventFields: it is also the cleartext E2EE wrapper.
+  context: contextEnvelope.optional(),
   title: text(120),
   subtitle: text(120).optional(),
   body: text(500),

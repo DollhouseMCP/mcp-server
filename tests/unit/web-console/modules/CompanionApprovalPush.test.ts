@@ -9,6 +9,10 @@ import { logger } from '../../../../src/utils/logger.js';
 import { createApprovalNotifier } from '../../../../src/web-console/modules/companion/ApprovalNotifier.js';
 import type { ApnsPushDispatcher } from '../../../../src/web-console/modules/companion/ApnsPushDispatcher.js';
 import { HostedHookApprovals } from '../../../../src/web-console/modules/hooks/HostedHookApprovals.js';
+import { parseHostedHookInput } from '../../../../src/web-console/modules/hooks/HostedHookRouter.js';
+import { ApprovalService } from '../../../../src/web-console/modules/approvals/ApprovalService.js';
+import { projectSessionApproval } from '../../../../src/web-console/modules/approvals/ApprovalPrivacyProjectors.js';
+import { toConsoleApprovalRecord } from '../../../../src/web-console/modules/approvals/ApprovalStore.js';
 import { hostedHookFixture } from '../../../helpers/hostedHookFixture.js';
 
 const args = { toolName: 'Bash', riskLevel: 'high', riskScore: 100, irreversible: false,
@@ -37,10 +41,30 @@ function checkAlert(dispatch: ReturnType<typeof fixture>['dispatch'], user: stri
 describe('Companion approval creation notifications', () => {
   afterEach(() => { jest.restoreAllMocks(); });
 
+  it('rejects invalid context on direct creation before storing or notifying', async () => {
+    const { session, dispatch } = fixture();
+    await expect(session.createCliApprovalRequest({ ...args, context: { reason: 'x'.repeat(257) } }))
+      .rejects.toThrow('Invalid approval context');
+    expect(session.getPendingCliApprovals()).toEqual([]);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('parses structured context from native and normalized hooks without selecting a session', () => {
+    const context = { host_client: 'custom', recent_step: 'api_key=secret' };
+    const input = { tool_name: 'Bash', input: args.toolInput, context };
+    const expected = { ...input, context: { ...context, recent_step: '[REDACTED]' } };
+    expect(parseHostedHookInput(input, 'codex')).toEqual({ native: false, input: expected });
+    expect(parseHostedHookInput({ tool_name: 'Bash', tool_input: args.toolInput,
+      hook_event_name: 'PreToolUse', session_id: 'untrusted', context }, 'claude_code'))
+      .toEqual({ native: true, input: expected });
+    expect(parseHostedHookInput({ ...input, context: { session_id: 'x' } }, 'codex')).toBeNull();
+  });
+
   it('returns before dispatch and sends only minimal metadata even when delivery never settles', async () => {
     const { dispatch, session } = fixture();
     dispatch.mockReturnValue(new Promise(() => {}));
     const id = await session.createCliApprovalRequest({ ...args, ttlMs: 60_000 });
+    expect(session.getCliApproval(id)).not.toHaveProperty('context');
     expect(dispatch).not.toHaveBeenCalled();
     await nextTurn();
     checkAlert(dispatch, owner, id, sessionId);
@@ -59,10 +83,21 @@ describe('Companion approval creation notifications', () => {
       const id = await f.connect(bound.userId, 'claude_code', 'ask');
       const hooks = new HostedHookApprovals({ auditHmac: f.resolver, confirmationStore: f.confirmationStore,
         onApprovalCreated: notify });
-      const prepare = () => hooks.prepare(bound, id, { tool_name: args.toolName, input: args.toolInput }, []);
-      const first = await prepare();
+      const prepare = (reason: string) => hooks.prepare(bound, id, { tool_name: args.toolName, input: args.toolInput,
+        context: { reason, workspace: 'private-repo' } }, []);
+      const first = await prepare('Bearer private-token');
       expect(first).toEqual({ allowed: false, approvalId: expect.any(String) });
-      expect(await prepare()).toEqual(first);
+      expect(await prepare('changed display text')).toEqual(first);
+      const store = f.confirmationStore(bound.userId, id);
+      await store.initialize();
+      const record = store.getCliApproval(first.approvalId!)!;
+      const safe = { reason: '[REDACTED]', workspace: 'private-repo' };
+      expect(record.context).toEqual(safe);
+      expect(JSON.stringify(record)).not.toContain('private-token');
+      const dto = ApprovalService.toDto(id, toConsoleApprovalRecord(record));
+      expect(dto.context).toEqual(safe);
+      expect(projectSessionApproval(dto).context).toEqual(safe);
+      expect(projectSessionApproval({ ...dto, context: { extra: true } })).not.toHaveProperty('context');
       await nextTurn();
       checkAlert(dispatch, bound.userId, first.approvalId!, id);
       expect(JSON.stringify(warn.mock.calls)).not.toContain('private-error');

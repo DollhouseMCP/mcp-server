@@ -2,6 +2,7 @@ import { decideGatewayApproval, GATEWAY_PREFIX, mergedApprovals } from '../super
 import { gatewaySessionDecision } from '../supervision/GatewayContract.js';
 import type { GatewayLinks } from '../supervision/SupervisionGatewayClient.js';
 import { env } from '../../../config/env.js';
+import { projectContext } from '../../../security/contextEnvelope.js';
 import { effectiveCliApprovalScopes } from '../../../handlers/mcp-aql/CliApprovalScopes.js';
 import type { ConsoleHandlerResult, ConsoleRequest } from '../../platform/ConsolePlatformTypes.js';
 import { requireConsoleRequestContext } from '../../platform/ConsoleRequestContext.js';
@@ -130,6 +131,7 @@ export class ApprovalService {
     const allowedScopes = effectiveCliApprovalScopes(record);
     return {
       source: 'mcp_aql',
+      ...projectContext(record.context),
       approval_id: record.requestId,
       session_id: sessionId,
       status,

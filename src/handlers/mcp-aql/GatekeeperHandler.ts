@@ -5,6 +5,7 @@ import type { OperationRegistry } from './OperationRegistry.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { generateDisplayCode, showBlockResetDialog, showNativeApprovalDialog, type BlockResetDialogResult } from '@dollhousemcp/safety';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
+import { contextEnvelope, projectContext, type ApprovalContextEnvelope } from '../../security/contextEnvelope.js';
 import { logger } from '../../utils/logger.js';
 import type { BlockReleaseReason, DesktopApprovalResult, LocalBlockResetResult } from '../../security/DangerZoneEnforcer.js';
 import { formatToolInputForReview } from '../../security/toolRedaction.js';
@@ -732,6 +733,14 @@ export class GatekeeperHandler {
   }
 
   private async permissionPrompt(params: Record<string, unknown>): Promise<unknown> {
+    const context = contextEnvelope.optional().safeParse(params.context);
+    if (!context.success) {
+      SecurityMonitor.logSecurityEvent({
+        type: 'PERMISSION_PROMPT_DENIED', severity: 'LOW', source: 'GatekeeperHandler',
+        details: 'Invalid approval context',
+      });
+      return { behavior: 'deny', message: 'Invalid approval context' };
+    }
     const toolName = validateRequiredString(params, 'tool_name', 'the tool requesting permission (e.g., "Bash", "Edit", "Write")');
     const toolInput = this.validateToolInput(toolName, params.input);
     if (!toolInput.valid) {
@@ -773,7 +782,7 @@ export class GatekeeperHandler {
         },
       };
     }
-    return this.promptResponse(toolName, toolInput.input, outcome, agentIdentity);
+    return this.promptResponse(toolName, toolInput.input, outcome, agentIdentity, context.data);
   }
 
   private toolDecision(
@@ -788,6 +797,7 @@ export class GatekeeperHandler {
 
   private async promptResponse(
     toolName: string, input: Record<string, unknown>, outcome: PermissionOutcome, agentIdentity?: string,
+    context?: ApprovalContextEnvelope,
   ): Promise<Record<string, unknown>> {
     const { classification, ownership, elementDecision, elements } = outcome;
     if (ownership?.behavior === 'deny') {
@@ -810,6 +820,7 @@ export class GatekeeperHandler {
         };
       }
       return this.createApprovalRequest(toolName, input, classification, elements, {
+        context,
         reason, denyReason: outcome.denyReason ?? reason, policySource: outcome.policySource ?? 'unknown', policyContext,
       });
     }
@@ -953,6 +964,7 @@ export class GatekeeperHandler {
     classification: ReturnType<typeof classifyTool>,
     activeElements: ActiveElement[],
     request: {
+      context?: ApprovalContextEnvelope;
       reason: string;
       denyReason: string;
       policySource: string;
@@ -972,6 +984,7 @@ export class GatekeeperHandler {
     const approvalPolicy = resolveCliApprovalPolicy(activeElements);
     const ttlMs = approvalPolicy.ttlSeconds ? approvalPolicy.ttlSeconds * 1000 : undefined;
     const requestId = await this.deps.gatekeeper.createCliApprovalRequest({
+      ...(request.context && { context: request.context }),
       toolName,
       toolInput,
       riskLevel: classification.riskLevel,
@@ -993,6 +1006,7 @@ export class GatekeeperHandler {
         irreversible: risk.irreversible,
       },
       approvalRequest: {
+        ...(request.context && { context: request.context }),
         requestId,
         toolName,
         riskLevel: classification.riskLevel,
@@ -1266,8 +1280,8 @@ export class GatekeeperHandler {
   }
 
   private getPendingCliApprovals(): unknown {
-    const pending = this.deps.gatekeeper.getPendingCliApprovals().map(({ toolInputDetail: _detail, ...record }) => ({
-      ...record, allowedScopes: effectiveCliApprovalScopes(record),
+    const pending = this.deps.gatekeeper.getPendingCliApprovals().map(({ toolInputDetail: _detail, context, ...record }) => ({
+      ...record, ...projectContext(context), allowedScopes: effectiveCliApprovalScopes(record),
     }));
     return {
       pending,

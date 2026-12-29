@@ -22,6 +22,7 @@ import { env } from '../../config/env.js';
 import type { IConfirmationStore } from '../../state/IConfirmationStore.js';
 import { logger } from '../../utils/logger.js';
 import { canonicalJSON, redactToolInput, type AuditHmacResolver } from '../../security/toolRedaction.js';
+import { contextEnvelope } from '../../security/contextEnvelope.js';
 
 /**
  * Client information from MCP capabilities.
@@ -376,6 +377,9 @@ export class GatekeeperSession {
    * Returns a unique request ID (format: cli-<UUIDv4>).
    */
   async createCliApprovalRequest(args: CreateCliApprovalArgs, localReview = false): Promise<string> {
+    // Also guard non-HTTP producers before eviction, storage or notification.
+    const context = contextEnvelope.optional().safeParse(args.context);
+    if (!context.success) throw new Error('Invalid approval context');
     const {
       toolName,
       toolInput,
@@ -417,6 +421,7 @@ export class GatekeeperSession {
       ? undefined
       : Math.max(MIN_APPROVAL_TTL_MS, Math.min(MAX_APPROVAL_TTL_MS, ttlMs));
     const record: CliApprovalRecord = {
+      ...(context.data && { context: context.data }),
       ...(args.entry_point ? { entry_point: args.entry_point } : {}),
       requestId,
       toolName,

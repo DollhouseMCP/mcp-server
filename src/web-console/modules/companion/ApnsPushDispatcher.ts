@@ -11,6 +11,8 @@ type Settings = Partial<Pick<Env, 'DOLLHOUSE_APNS_TEAM_ID' | 'DOLLHOUSE_APNS_KEY
   | 'DOLLHOUSE_APNS_PRIVATE_KEY' | 'DOLLHOUSE_APNS_PRIVATE_KEY_FILE' | 'DOLLHOUSE_APNS_ENVIRONMENT'>>;
 type Targets = Pick<CompanionDeviceStore, 'deliveryTargets'>;
 type Target = Awaited<ReturnType<Targets['deliveryTargets']>>[number];
+type IntegrationPushInfo = Pick<IntegrationAlert, 'alert_id' | 'source' | 'created_at'> &
+  Partial<Omit<IntegrationAlert, 'context'>> & { url?: string };
 
 export interface ApnsAlert {
   title: string;
@@ -19,17 +21,19 @@ export interface ApnsAlert {
   timeSensitive?: boolean;
   category?: 'GATEKEEPER_APPROVAL' | 'INTEGRATION_ALERT' | 'AUTH_MFA_CHALLENGE';
   interruptionLevel?: 'time-sensitive';
-  userInfo?: (IntegrationAlert & { url?: string }) | { challenge_id: string; url: string } | {
+  userInfo?: (IntegrationPushInfo | { challenge_id: string; url: string } | {
     source?: 'supervision_gateway';
     approval_id: string; session_id: string; tool_name: string; risk_level: string; expires_at: string;
-  };
+  }) & { context?: never };
   collapseId?: string;
   /** Unix seconds, including zero for immediate delivery only. */
   expiration?: number;
 }
 
 export function apnsPayload(alert: ApnsAlert): string {
-  return JSON.stringify({ ...alert.userInfo, aps: {
+  // Last line of defense for callers outside TypeScript.
+  const { context: _context, ...routing } = alert.userInfo ?? {};
+  return JSON.stringify({ ...routing, aps: {
     alert: { title: alert.title, subtitle: alert.subtitle, body: alert.body },
     category: alert.category,
     'interruption-level': alert.interruptionLevel ?? (alert.timeSensitive ? 'time-sensitive' : undefined),
