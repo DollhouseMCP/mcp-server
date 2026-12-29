@@ -97,7 +97,14 @@ export class CompanionDeviceStore {
         eq(devices.userId, userId), eq(devices.id, deviceId), isNull(devices.revokedAt),
         registration === undefined ? undefined : eq(devices.deviceToken, registration),
       )).returning({ id: devices.id }));
-    if (rows.length) audit('Companion device revoked');
+    if (rows.length) audit('Companion device revoked', { user_id: userId, device_id: deviceId });
+    return rows.length > 0;
+  }
+
+  async hasSigningKey(userId: string): Promise<boolean> {
+    const rows = await withUserContext(this.db, userId, tx => tx.select({ id: devices.id }).from(devices)
+      .where(and(eq(devices.userId, userId), isNull(devices.revokedAt), isNotNull(devices.deviceSigningKeyId)))
+      .limit(1));
     return rows.length > 0;
   }
 

@@ -439,7 +439,7 @@ describe('SecurityMonitor', () => {
           source, type: 'OPERATION_COMPLETED', severity: 'HIGH', details: 'Companion challenge denied',
           metadata: { user_id: user, challenge_id: user + '-deny', report_unrecognized: true },
         });
-        for (const details of ['Companion signing key enrolled', 'Companion signing key rotated']) {
+        for (const details of ['Companion signing key enrolled', 'Companion signing key rotated', 'Companion device revoked']) {
           SecurityMonitor.logSecurityEvent({
             source: 'CompanionDeviceStore', type: 'OPERATION_COMPLETED', severity: 'LOW', details,
             metadata: { user_id: user, device_id: user + '-device' },
@@ -452,6 +452,7 @@ describe('SecurityMonitor', () => {
         ['Companion challenge denied', { user_id: user, challenge_id: user + '-deny', report_unrecognized: true }],
         ['Companion signing key enrolled', { user_id: user, device_id: user + '-device' }],
         ['Companion signing key rotated', { user_id: user, device_id: user + '-device' }],
+        ['Companion device revoked', { user_id: user, device_id: user + '-device' }],
       ]));
     });
 

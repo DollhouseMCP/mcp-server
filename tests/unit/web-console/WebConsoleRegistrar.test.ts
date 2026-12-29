@@ -914,7 +914,8 @@ describe('WebConsoleRegistrar', () => {
     const container = new TestContainer();
     const { env } = await import('../../../src/config/env.js');
     const flag = jest.replaceProperty(env, 'DOLLHOUSE_COMPANION_API_ENABLED', companionEnabled);
-    if (companionEnabled) container.seed('AuthProvider', { name: 'fixture', validate: jest.fn() });
+    const auth = { name: 'embedded-oauth', validate: jest.fn() };
+    if (companionEnabled) container.seed('AuthProvider', auth);
     const {
       WEB_CONSOLE_PRODUCTION_REQUIRED_TABLES,
       WebConsoleRegistrar,
@@ -964,6 +965,10 @@ describe('WebConsoleRegistrar', () => {
     expect(composition.routesMounted).toBe(false);
     expect(composition.apiV1Mount).not.toBeNull();
     expect(Boolean(composition.companionRouter)).toBe(companionEnabled);
+    if (companionEnabled) {
+      expect(auth).toHaveProperty('companionLogin.challenges', composition.companionChallenges);
+      expect(auth).toHaveProperty('companionLogin.identity', composition.identityResolver);
+    }
     const tokenRoutes = composition.registry.createRouteManifest().routes
       .filter(route => route.path.startsWith('/api/v1/me/companion/ingest-tokens'));
     expect(tokenRoutes.map(route => route.method).sort()).toEqual(companionEnabled ? ['DELETE', 'GET', 'POST'] : []);

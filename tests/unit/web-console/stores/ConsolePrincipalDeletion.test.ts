@@ -8,6 +8,8 @@ import {
   accountAllowlistEntries,
   auditHmacKeys,
   authKv,
+  companionAuthChallenges,
+  companionPushDevices,
   elements,
   portfolioSyncJobs,
   userIntegrations,
@@ -98,8 +100,8 @@ function txMock({ hardDelete = false, transactionError, executeRows }: {
 describe('deleteConsolePrincipalWithTx', () => {
   useAllowlistDenyKey();
 
-  it('anonymize-tombstones and erases the account content + non-FK identity, scoped to the user', async () => {
-    const { tx, deletes, inserts } = txMock();
+  it.each(['23503', '23001'])('anonymizes and purges only the target when a retained reference raises %s', async code => {
+    const { tx, deletes, inserts } = txMock({ transactionError: { cause: { code } } });
     const deletionTransactionStartedAt = Date.now();
 
     const outcome = await deleteConsolePrincipalWithTx(tx, {
@@ -113,6 +115,9 @@ describe('deleteConsolePrincipalWithTx', () => {
     // Cascade-closure content is purged (via purgeUserScopedData), scoped to this user...
     expect(tables).toContain(elements);
     expect(deletes.find(d => d.table === elements)?.predicate).toEqual(eq(elements.userId, USER_ID));
+    for (const table of [companionAuthChallenges, companionPushDevices]) {
+      expect(deletes.find(d => d.table === table)?.predicate).toEqual(eq(table.userId, USER_ID));
+    }
     expect(tables.indexOf(portfolioSyncJobs)).toBeLessThan(tables.indexOf(userIntegrations));
     // ...and the non-FK identity/credential tables are purged too (via purgeNonCascadeUserIdentity).
     expect(tables).toContain(authKv);

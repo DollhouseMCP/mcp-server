@@ -46,27 +46,36 @@ Apply migration 0076 and configure an HTTPS public base URL. To enroll or rotate
 
 ### Location and retention
 
-`approximate_location` defaults to `Unknown`. Enable `DOLLHOUSE_COMPANION_TRUST_CF_IPCOUNTRY=true` only when every trusted ingress strips client-supplied `CF-IPCountry` values and sets the header from a trusted source. Restrict `DOLLHOUSE_TRUSTED_PROXIES` to those peers. The QR route checks the immediate socket peer against Express proxy trust. Only a two-letter ASCII country code is stored, in uppercase. Missing, malformed and unknown codes (`XX`, `T1`) fall back to `Unknown`. Never forward an IP address or use location as an authentication factor.
+`approximate_location` defaults to `Unknown`. Enable `DOLLHOUSE_COMPANION_TRUST_CF_IPCOUNTRY=true` only when every trusted ingress strips client-supplied `CF-IPCountry` values and sets the header from a trusted source. Restrict `DOLLHOUSE_TRUSTED_PROXIES` to those peers. Both QR and push check the immediate socket peer against Express proxy trust. Only a two-letter ASCII country code is stored, in uppercase. Missing, malformed and unknown codes (`XX`, `T1`) fall back to `Unknown`. Never forward an IP address or use location as an authentication factor.
 
 The hosted console cleanup task runs hourly by default. It removes up to ten batches of 500 challenges per run, oldest first, once expiry is more than an hour in the past. This grace period supports retries and status checks. It never extends approval validity. Cleanup includes anonymous QR rows and all decision states, skips locked rows and resumes on the next run.
 
 Account deletion uses the system database through `PostgresConsoleAccountAdminStore` or `PostgresAccountAdminMutationTransactionRunner`. Both enter `withSystemContext`, which verifies `SUPERUSER` or `BYPASSRLS` before clearing the tenant setting. Hard deletion cascades to owned challenges and devices. When the user row is retained as a tombstone, `purgeUserScopedData` deletes both by user ID in that same transaction. Anonymous QR rows expire through scheduled cleanup.
 
-### QR login
+### Hosted console login
 
-1. The initiating browser or CLI calls `POST /api/v1/auth/qr-login/challenges`. Render only `qr_url`. Keep `poll_token` private to the initiating transaction and out of URLs, logs and QR images.
+Enable the Companion API on the HTTPS web console with the embedded authorization server. Replicas must share the console HMAC key, authorization storage, cookie signing keys and PostgreSQL rate limits.
+
+1. Open `/api/v1/auth/login` and choose **Scan with Companion**. Scan the displayed QR code and approve on the enrolled device.
+2. Select **Continue** in the original browser. The server derives the poll secret from the signed interaction's ID, challenge ID and origin. It checks the approving mobile subject against the active owner and consumes the approval once.
+3. If Push MFA is required, approve the separate number match on the enrolled device and select **Continue**.
+4. Review the account and approve client consent. The normal console callback verifies the login transaction, OAuth state and PKCE, then issues the secure session and CSRF cookies. Administrative step-up and reauthentication keep their existing proof requirements.
+
+The sign-in forms use single-use CSRF tokens. The browser never supplies an account ID or the expected number. If the challenge expires or is denied, restart sign-in.
+
+### Standalone QR clients
+
+1. Call `POST /api/v1/auth/qr-login/challenges`. Render only `qr_url`. Keep `poll_token` private to the initiating transaction and out of URLs, logs and QR images.
 2. Poll `GET /api/v1/auth/qr-login/challenges/:id/status` with `X-QR-Poll-Token`. Approval transitions to `consumed` once and returns the authorized `user_id` to that caller. Reuse returns 409. A denied or expired challenge cannot be exchanged.
-3. The endpoint does not issue a console cookie. A session issuer must perform the exchange itself and bind it to the initiating transaction. Never accept a user ID supplied by a client as proof of login.
+3. Standalone polls cannot issue console cookies. Start a hosted console login to establish a browser session.
 
 ### Push MFA
 
-The web console composition exposes `companionChallenges.createPushMfaChallenge(userId, summary, location)` for a login transaction that has already verified the first factor. Pass `trustedChallengeCountry(req)` from `AuthChallengeRouter` or omit location. Save the returned challenge ID in that transaction and display `expected_number` only there. A null result indicates throttling or unavailable delivery. Offer independent fallback factors. Complete the factor only when `consumePushMfaChallenge(userId, id)` succeeds for that transaction. Each approval can be consumed once.
+To require a number match for users with active signing keys, configure APNs and set `DOLLHOUSE_RATE_LIMIT_BACKEND=postgres` and `DOLLHOUSE_COMPANION_PUSH_MFA_ENABLED=true`. This option defaults to off. When enabled, the embedded authorization server requires Push MFA before client consent, including after hosted QR sign-in. Unsupported `acr_values` requests fail with `invalid_request`. Administrative step-up continues to require its own TOTP proof.
+
+Choose the number shown in the browser on the enrolled device, then select **Continue**. Each approval is bound to the original interaction and can be consumed once. Users with an enrolled authenticator can enter a TOTP or recovery code if push is unavailable. A reported denial ends that sign-in. Neither method grants administrative elevation.
 
 Each user can request three pushes per rolling minute and ten per rolling hour by default. Set `DOLLHOUSE_COMPANION_PUSH_MFA_PER_HOUR` to an integer from 1 to 60 to tune the hourly limit. Both limits share one reservation in the rate-limit store. Throttled requests create no row and send no push. Delivery failures still count.
-
-### Hosted login follow-up (#3560)
-
-The hosted sign-in UI and Embedded AS do not yet start these challenges. Bind QR and push to the initiating browser interaction before enabling them. The Embedded AS must resolve the authenticated subject, enforce consent and existing TOTP or recovery requirements, and record authentication time. Continue through `ConsoleBffAuthModule.completeLogin` for state and PKCE verification, enabled-principal checks, and session and CSRF cookie issuance. A consumed QR response alone cannot establish the OAuth subject or satisfy those checks.
 
 ### Mobile decision
 

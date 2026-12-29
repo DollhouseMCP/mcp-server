@@ -88,7 +88,7 @@ function fakeProvider(opts: FakeProviderOptions): OidcProviderForInteractions {
     addOIDCScope(scope: string) { this.scopes.push(scope); }
     addResourceScope(_resource: string, scope: string) { this.scopes.push(scope); }
     async save() { return 'grant-for-test'; }
-    static async find() { return; }
+    static async find() { return undefined; }
   }
 
   return {
@@ -972,7 +972,7 @@ describe('InteractionRouter — multi-method dispatch', () => {
       const method = fakeMethod({ id: TRIVIAL_CONSENT_ID, displayName: 'Test' });
       const h = await startHarness([method], localStorage, {
         uid: 'body-limit-test-uid',
-        prompt: { name: 'login' },
+        prompt: { name: 'login', details: {} },
         params: { client_id: 'c', scope: 'mcp' },
       });
       try {
@@ -1003,7 +1003,7 @@ describe('InteractionRouter — multi-method dispatch', () => {
       const localStorage = new InMemoryAuthStorageLayer();
       const localDetails: OidcInteractionDetails = {
         uid: 'multi-form-uid',
-        prompt: { name: 'login' },
+        prompt: { name: 'login', details: {} },
         params: { client_id: 'c', scope: 'mcp' },
       };
       // Method that renders two forms — the bug case.

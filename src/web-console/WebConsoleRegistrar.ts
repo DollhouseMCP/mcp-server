@@ -5,7 +5,8 @@ import { GatewayLinks } from './modules/supervision/SupervisionGatewayClient.js'
 import { startGatewayNotifications } from './modules/supervision/GatewayNotifications.js';
 import { createCompanionRouter } from './modules/companion/CompanionRouter.js';
 import { CompanionAuthChallengeStore, CompanionChallengeRetentionStore } from './modules/companion/CompanionAuthChallengeStore.js';
-import { AuthChallenges } from './modules/companion/AuthChallenges.js';
+import { AuthChallenges, type BrowserBinding } from './modules/companion/AuthChallenges.js';
+import type { CompanionLogin } from '../auth/embedded-as/CompanionLogin.js';
 import { qrLoginRouter } from './modules/companion/AuthChallengeRouter.js';
 import { CompanionDeviceStore } from './modules/companion/CompanionDeviceStore.js';
 import { CompanionIngestTokenStore } from './modules/companion/CompanionIngestTokenStore.js';
@@ -539,11 +540,11 @@ export class WebConsoleRegistrar {
   }
 
   private companionPushServices(appDb: DatabaseInstance | undefined, system: DatabaseInstance | undefined,
-    push: ApnsPushDispatcher | undefined, windows: IRateLimitStore) {
+    push: ApnsPushDispatcher | undefined, windows: IRateLimitStore, browser?: BrowserBinding) {
     if (!appDb || !system || !push) return {};
     const base = this.options.publicBaseUrl;
     const challenges = base && new URL(base).protocol === 'https:'
-      ? new AuthChallenges(new CompanionAuthChallengeStore(appDb, system), base, windows, push) : undefined;
+      ? new AuthChallenges(new CompanionAuthChallengeStore(appDb, system), base, windows, push, browser) : undefined;
     const ingest = {
       tokens: new CompanionIngestTokenStore(appDb, system), push, replies: new PostgresCompanionReplyStore(appDb),
       alerts: new RecentAlerts(env.DOLLHOUSE_COMPANION_ALERT_STORE_BODY),
@@ -551,8 +552,21 @@ export class WebConsoleRegistrar {
     return { challenges, ingest };
   }
 
+  private configureCompanionLogin(auth: IAuthProvider & { companionLogin?: CompanionLogin },
+    identity: IConsoleIdentityResolver, windows: IRateLimitStore, challenges?: AuthChallenges, devices?: CompanionDeviceStore) {
+    if (auth.name !== 'embedded-oauth' || !challenges || !devices) return;
+    if (env.DOLLHOUSE_COMPANION_PUSH_MFA_ENABLED && !(windows instanceof PostgresRateLimitStore)) {
+      throw new Error('Hosted Companion Push MFA requires DOLLHOUSE_RATE_LIMIT_BACKEND=postgres');
+    }
+    auth.companionLogin = {
+      challenges, windows, identity,
+      requiresPush: env.DOLLHOUSE_COMPANION_PUSH_MFA_ENABLED ? userId => devices.hasSigningKey(userId) : undefined,
+    };
+  }
+
   private companionMount(container: DiContainerFacade, identity: IConsoleIdentityResolver,
-    windows: IRateLimitStore | null, gatewayLinks: GatewayLinks, approvals?: PostgresCompanionApprovalStore) {
+    windows: IRateLimitStore | null, gatewayLinks: GatewayLinks, approvals?: PostgresCompanionApprovalStore,
+    browser?: BrowserBinding) {
     if (!env.DOLLHOUSE_COMPANION_API_ENABLED || !this.options.enableApiV1Mount) return {};
     if (!windows || !container.hasRegistration('AuthProvider')) {
       throw new Error('Companion API requires AuthProvider and RateLimitStore');
@@ -564,7 +578,8 @@ export class WebConsoleRegistrar {
     const devices = appDb ? new CompanionDeviceStore(appDb) : undefined;
     const system = resolveConsoleDatabase(container);
     const companionPush = devices ? new ApnsPushDispatcher(devices) : undefined;
-    const { challenges, ingest } = this.companionPushServices(appDb, system, companionPush, windows);
+    const { challenges, ingest } = this.companionPushServices(appDb, system, companionPush, windows, browser);
+    if (browser) this.configureCompanionLogin(auth, identity, windows, challenges, devices);
     if (companionPush) container.register('ApprovalNotifier', () => createApprovalNotifier(companionPush));
     if (companionPush && container.hasRegistration('LifecycleService')) {
       const stopNotifications = startGatewayNotifications(gatewayLinks, companionPush, windows);
@@ -945,7 +960,9 @@ export class WebConsoleRegistrar {
       ? new PostgresCompanionApprovalStore(container.resolve<DatabaseInstance>('DatabaseInstance'),
         database, resolveOptionalAuditHmacResolver(container)) : undefined;
     const { companionTokens, ...companion } = this.companionMount(container, stores.identityResolver,
-      protectedCorrelationRateLimitStore, gatewayLinks, accountApprovals);
+      protectedCorrelationRateLimitStore, gatewayLinks, accountApprovals,
+      authStorage && consoleOAuthClient && secretEncryption && integrationPublicBaseUrl
+        ? { storage: authStorage, opaqueValues } : undefined);
     const hostedHooks = this.registerHostedHooks(container, registry, database, stores, sessionActivationStateAdapter, sessionExecutionReader, opaqueValueHmacKey);
     const billing = await this.registerBilling(container, registry, database, stores);
     const telemetryQuery = resolveTelemetryQuery(container, database, this.options);
@@ -1357,7 +1374,9 @@ export class WebConsoleRegistrar {
         hookDecisionStore: retentionStore('hookDecisions'),
         sessionActivationStore: retentionStore('sessionActivationEvents'),
         dangerZoneBlockStore: retentionStore('dangerZoneBlocks'),
-        companionChallengeStore: database ? new CompanionChallengeRetentionStore(database) : undefined,
+        companionChallengeStore: database
+          ? markProductionAdapter(new CompanionChallengeRetentionStore(database), 'CompanionChallengeRetentionStore')
+          : undefined,
         companionReplyStore: database ? { sweepExpired: before => pruneExpiredReplies(database, before) } : undefined,
       },
       intervalMs: this.options.cleanupIntervalMs,

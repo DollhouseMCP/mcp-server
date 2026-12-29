@@ -54,13 +54,14 @@ export function isUniqueViolation(error: unknown): boolean {
 }
 
 /**
- * Postgres foreign-key violation (SQLSTATE 23503). Used by the account
+ * PostgreSQL can report a blocked delete as foreign_key_violation (23503)
+ * or restrict_violation (23001) for an explicit RESTRICT. Used by the account
  * deletion path to detect when a true `DELETE` is refused by a RESTRICT
  * reference (the tamper-evident audit chain, role-grant authorship, …) so it
  * can fall back to anonymize-tombstone instead.
  */
 export function isForeignKeyViolation(error: unknown): boolean {
-  return hasPostgresErrorCode(error, '23503');
+  return hasPostgresErrorCode(error, '23503') || hasPostgresErrorCode(error, '23001');
 }
 
 function hasPostgresErrorCode(error: unknown, code: string): boolean {
