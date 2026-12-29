@@ -5,6 +5,7 @@ import {
   type BillingPriceCatalog,
 } from './BillingConfig.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
+import type { ElementStorageUsage } from '../storage/ElementStorageUsageReporter.js';
 import {
   buildBillingSnapshotDto,
   parseCheckoutRequest,
@@ -447,18 +448,18 @@ export class BillingService {
   }
 
   private async buildSnapshotForUser(userId: string, now: Date): Promise<BillingSnapshotDto> {
+    const stripeConfigured = this.options.stripe !== null;
     const [snapshot, customer, usage, liveSubscription, waitlistPlans] = await Promise.all([
       this.resolveSnapshotForUser(userId, now),
-      this.options.store.getCustomerByUserId(userId),
+      stripeConfigured ? this.options.store.getCustomerByUserId(userId) : null,
       this.collectUsage(userId, now),
       // Display-only (past_due banner). Never let it fail the billing page.
       this.options.store.findLiveSubscriptionByUserId(userId).catch(() => null),
       // Display-only (Join Waitlist vs On Waitlist button state). Never fail the billing page.
       this.options.store.listWaitlistPlansByUser(userId).catch(() => []),
     ]);
-    const stripeConfigured = this.options.stripe !== null;
     const checkoutAvailable = stripeConfigured && this.options.priceCatalog.entries.length > 0;
-    const portalAvailable = stripeConfigured && customer !== null;
+    const portalAvailable = customer !== null;
     return buildBillingSnapshotDto({
       snapshot,
       usage,
@@ -478,20 +479,33 @@ export class BillingService {
   }
 
   private async collectUsage(userId: string, now: Date): Promise<BillingUsageSnapshot> {
-    const [elements, storageBytes, sessions, credits] = await Promise.all([
-      this.countElements(userId),
-      this.options.store.getUserPortfolioStorageBytes(userId),
+    const [portfolio, sessions, credits] = await Promise.all([
+      this.collectPortfolioUsage(userId),
       this.countActiveSessions(userId, now),
       this.options.store.getCurrentCreditUsage(userId, now),
     ]);
     return {
-      elements,
-      storageBytes,
+      elements: portfolio.elementCount,
+      storageBytes: portfolio.storageBytes,
       sessions,
       supervisionCreditsUsed: credits.creditsUsed,
       supervisionCreditsPeriodStart: credits.periodStart,
       supervisionCreditsPeriodEnd: credits.periodEnd,
     };
+  }
+
+  private async collectPortfolioUsage(userId: string): Promise<ElementStorageUsage> {
+    const { store } = this.options;
+    // Hosted storage already counts rows when measuring bytes. Avoid loading and
+    // validating every definition, and propagate measurement failures as a 503.
+    if (store.getUserPortfolioUsage) return store.getUserPortfolioUsage(userId);
+
+    // Compatibility for stores that expose only the byte total.
+    const [elementCount, storageBytes] = await Promise.all([
+      this.countElements(userId),
+      store.getUserPortfolioStorageBytes(userId),
+    ]);
+    return { elementCount, storageBytes };
   }
 
   private async countElements(userId: string): Promise<number> {

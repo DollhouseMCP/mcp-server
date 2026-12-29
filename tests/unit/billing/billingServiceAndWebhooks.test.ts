@@ -7,7 +7,7 @@ import {
   DEFAULT_BILLING_PLAN_CATALOG,
   parseStripePriceMapFromJson,
 } from '../../../src/billing/BillingConfig.js';
-import { BillingService } from '../../../src/billing/BillingService.js';
+import { BillingService, type BillingRuntimeSessionReader } from '../../../src/billing/BillingService.js';
 import {
   LIVE_CHECKOUT_BLOCKING_STATUSES,
   PostgresBillingConsoleStore,
@@ -444,20 +444,105 @@ describe('BillingService.getBilling & PostgresBilling.readFreshSnapshot (#3396 F
     }], [], now);
     const readFreshSnapshot = jest.fn<IBillingConsoleStore['readFreshSnapshot']>().mockResolvedValue(freshSnapshot);
     const reconcileUser = jest.fn<IBillingConsoleStore['reconcileUser']>();
-    const store = createStubStore({ readFreshSnapshot, reconcileUser });
+    const getUserPortfolioUsage = jest.fn<PostgresBillingConsoleStore['getUserPortfolioUsage']>()
+      .mockResolvedValue({ elementCount: 600, storageBytes: 614_400 });
+    const store = createStubStore({ readFreshSnapshot, reconcileUser, getUserPortfolioUsage });
+    const stripe = createMockStripe();
+    const portfolioStore = jest.fn(() => null);
+    const countActivePresenceByUser = jest.fn<BillingRuntimeSessionReader['countActivePresenceByUser']>().mockResolvedValue(2);
     const service = new BillingService({
       store,
-      stripe: createMockStripe(),
+      stripe,
+      portfolioStore,
+      runtimeStore: { countActivePresenceByUser },
       priceCatalog: createPriceCatalog(),
       publicBaseUrl: CONSOLE_ORIGIN,
       now: () => now,
     });
 
-    const response = await service.getBilling({ consoleAuthentication: { userId } });
+    const pending = service.getBilling({ consoleAuthentication: { userId } });
+    // Check before yielding to the first await so sequential reads cannot pass.
+    expect(readFreshSnapshot).toHaveBeenCalledWith(userId, now);
+    expect(store.getCustomerByUserId).toHaveBeenCalledWith(userId);
+    expect(store.findLiveSubscriptionByUserId).toHaveBeenCalledWith(userId);
+    expect(store.listWaitlistPlansByUser).toHaveBeenCalledWith(userId);
+    expect(store.getCurrentCreditUsage).toHaveBeenCalledWith(userId, now);
+    expect(countActivePresenceByUser).toHaveBeenCalledWith(userId, now);
+    expect(getUserPortfolioUsage).toHaveBeenCalledWith(userId);
+    const response = await pending;
     expect(response.status).toBe(200);
     expect((response.body as { effectiveTier?: string }).effectiveTier).toBe('pro');
-    expect(readFreshSnapshot).toHaveBeenCalledWith(userId, now);
+    expect(response.headers).toEqual({ 'Cache-Control': 'no-store' });
+    expect(response.body).toMatchObject({ usage: { elements: 600, storageBytes: 614_400, sessions: 2 } });
+    expect(getUserPortfolioUsage).toHaveBeenCalledTimes(1);
+    expect(store.getUserPortfolioStorageBytes).not.toHaveBeenCalled();
+    expect(portfolioStore).not.toHaveBeenCalled();
     expect(reconcileUser).not.toHaveBeenCalled();
+    for (const method of Object.values(stripe)) expect(method).not.toHaveBeenCalled();
+  });
+
+  it('binds the aggregate to each authenticated owner even with concurrent requests and a conflicting body', async () => {
+    const otherId = randomUUID();
+    const dialect = new PgDialect();
+    const where = jest.fn(async (condition: SQL) => {
+      const { params } = dialect.sqlToQuery(condition);
+      return params[0] === userId
+        ? [{ elementCount: '3', storageBytes: '4096' }]
+        : [{ elementCount: '0', storageBytes: '0' }];
+    });
+    const tx = {
+      execute: async () => [{ canBypassRls: true }],
+      select: () => ({ from: () => ({ where }) }),
+    };
+    const db = {
+      transaction: async (work: (t: unknown) => Promise<unknown>) => work(tx),
+    } as unknown as DatabaseInstance;
+    const pgStore = new PostgresBillingConsoleStore(db, DEFAULT_BILLING_PLAN_CATALOG, new PromoRateLimiter(new InMemoryRateLimitStore()));
+    const paid = deriveSnapshot(DEFAULT_BILLING_PLAN_CATALOG, [{
+      id: 'sub_item_1', tier: 'pro', modules: ['dollhouse'], source: 'subscription', activeUntil: future,
+    }], [], now);
+    const free = deriveSnapshot(DEFAULT_BILLING_PLAN_CATALOG, [], [], now);
+    const store = createStubStore({
+      getUserPortfolioUsage: id => pgStore.getUserPortfolioUsage(id),
+      readFreshSnapshot: async id => id === userId ? paid : free,
+      listWaitlistPlansByUser: async id => id === userId ? ['team'] : [],
+    });
+    const service = new BillingService({ store, stripe: null, priceCatalog: createPriceCatalog(), now: () => now });
+    const [first, second] = await Promise.all([
+      service.getBilling({ consoleAuthentication: { userId }, body: { userId: otherId } }),
+      service.getBilling({ consoleAuthentication: { userId: otherId }, body: { userId } }),
+    ]);
+    expect(first.body).toMatchObject({ effectiveTier: 'pro', waitlistPlans: ['team'], usage: { elements: 3, storageBytes: 4096 } });
+    expect(second.body).toMatchObject({ effectiveTier: 'free', waitlistPlans: [], usage: { elements: 0, storageBytes: 0 } });
+    expect(where).toHaveBeenCalledTimes(2);
+    const queries = where.mock.calls.map(([condition]) => dialect.sqlToQuery(condition));
+    expect(queries.map(q => q.params)).toEqual(expect.arrayContaining([[userId], [otherId]]));
+    for (const query of queries) expect(query.sql).toBe('"elements"."user_id" = $1');
+    expect(store.getCustomerByUserId).not.toHaveBeenCalled();
+  });
+
+  it('fails closed on aggregate errors and retries without falling back to a listing or caching the failure', async () => {
+    const getUserPortfolioUsage = jest.fn<PostgresBillingConsoleStore['getUserPortfolioUsage']>()
+      .mockRejectedValueOnce(new Error('private database error'))
+      .mockResolvedValueOnce({ elementCount: 1, storageBytes: 42 });
+    const store = createStubStore({
+      getUserPortfolioUsage,
+      findLiveSubscriptionByUserId: async () => { throw new Error('status unavailable'); },
+      listWaitlistPlansByUser: async () => { throw new Error('waitlist unavailable'); },
+    });
+    const portfolioStore = jest.fn(() => null);
+    const service = new BillingService({ store, portfolioStore, stripe: null, priceCatalog: createPriceCatalog() });
+    const req = { consoleAuthentication: { userId } };
+    const failed = await service.getBilling(req);
+    expect(failed).toMatchObject({ status: 503, headers: { 'Cache-Control': 'no-store' }, body: { code: 'billing_unavailable' } });
+    expect(JSON.stringify(failed)).not.toContain('private database error');
+    await expect(service.getBilling(req)).resolves.toMatchObject({
+      status: 200,
+      body: { portalAvailable: false, subscriptionStatus: null, waitlistPlans: [], usage: { elements: 1, storageBytes: 42 } },
+    });
+    expect(getUserPortfolioUsage).toHaveBeenCalledTimes(2);
+    expect(portfolioStore).not.toHaveBeenCalled();
+    expect(store.getUserPortfolioStorageBytes).not.toHaveBeenCalled();
   });
 
   it('calls reconcileUser when readFreshSnapshot returns null (missing, dirty, or expired snapshot)', async () => {
