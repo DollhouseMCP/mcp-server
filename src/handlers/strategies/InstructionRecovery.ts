@@ -14,6 +14,11 @@ export interface InstructionOptions {
   readonly blockedTypes?: ReadonlySet<string>;
 }
 
+export interface RecoveryManifest {
+  elements: Array<{ type: string; id: string; version: string }>;
+  truncated: boolean;
+}
+
 const MAX_VISITS = 64;
 const MAX_DEPTH = 3;
 const MAX_INSTRUCTIONS = 8192;
@@ -74,6 +79,8 @@ function formatInstructions(element: BaseElement): string {
 /** A single read owns the traversal budget, including failures and repeated references. */
 export class InstructionRecovery {
   private readonly seen = new Set<string>();
+  private manifest?: RecoveryManifest['elements'];
+  private readonly checks: Array<() => boolean> = [];
   private remaining = MAX_VISITS;
   private text = '';
   private truncated = false;
@@ -89,6 +96,24 @@ export class InstructionRecovery {
     return this.result();
   }
 
+  /** Use the same active-only traversal without rendering any authored text.
+   * Recheck membership after the last await, including prepared templates. */
+  async activeManifest(templates: () => readonly { name: string }[]): Promise<RecoveryManifest> {
+    this.manifest = [];
+    const initial = templates();
+    await this.active(undefined, initial);
+    const currentTemplates = new Set(templates());
+    if (!this.checks.every(current => current()) || initial.slice(0, MAX_VISITS).some(entry => !currentTemplates.has(entry))) {
+      throw new Error('Recovery membership changed');
+    }
+    return { elements: this.manifest, truncated: this.truncated };
+  }
+
+  private unavailable(message: string): void {
+    if (this.manifest) throw new Error('Active instructions unavailable');
+    this.append(message);
+  }
+
   async active(filter: ElementType | undefined, templates: readonly { name: string }[]): Promise<string> {
     await visitSequentially((filter ? [filter] : ACTIVE_TYPES).values(), async type => {
       if (this.truncated || this.blocked(type)) return;
@@ -102,7 +127,7 @@ export class InstructionRecovery {
           await this.activeDefinitions(type, false);
         }
       } catch {
-        this.append(`[${type}] Listing unavailable`);
+        this.unavailable(`[${type}] Listing unavailable`);
       }
     });
     return this.result() || 'No active elements found.';
@@ -117,9 +142,9 @@ export class InstructionRecovery {
 
   private async activeDefinitions(type: ElementType, templatesOnly: boolean): Promise<void> {
     const report = await this.lookup.managerFor(type).getActiveReferenceReport();
-    if (!report.complete) this.append(`[${type}] Listing incomplete: ${report.failures.length} unreadable.`);
+    if (!report.complete) this.unavailable(`[${type}] Listing incomplete: ${report.failures.length} unreadable.`);
     await this.visit<BaseElement>(report.items, async element => {
-      if (element.type !== type) return this.append(`[${type}] Type mismatch`);
+      if (element.type !== type) return this.unavailable(`[${type}] Type mismatch`);
       if (templatesOnly) {
         if (validElement(element)) await this.members(element as Ensemble, true, [], true);
       } else {
@@ -146,7 +171,7 @@ export class InstructionRecovery {
     const selected = templatesOnly ? members.filter(m => normalizeElementType(m.element_type) === ElementType.TEMPLATE) : members;
     await this.visit(selected, async (member: EnsembleElement) => {
       const type = normalizeElementType(member.element_type);
-      if (!type) return this.append('[Member unavailable: unknown type]');
+      if (!type) return this.unavailable('[Member unavailable: unknown type]');
       if (this.blocked(type)) return;
       if (type === ElementType.ENSEMBLE && path.length > MAX_DEPTH) {
         return this.append(`ensemble: ${member.element_name} [Nesting depth limit]`);
@@ -160,19 +185,24 @@ export class InstructionRecovery {
     try {
       const manager = this.lookup.managerFor(type);
       const element: BaseElement | undefined = await manager.resolveForEnsemble(name);
-      if (!element) return this.append(`${label} [Missing]`);
-      if (element.type !== type) return this.append(`${label} [Type mismatch]`);
-      if (activeParent) {
-        const active = type === ElementType.TEMPLATE
-          ? this.ensembles.hasPreparedTemplate(activeParent, manager.activationReferenceOf(element))
-          : manager.isActivationKeyActive(manager.activationKeyOf(element));
-        if (!active) return this.append(`${label} [Not active]`);
-      }
+      if (!element) return this.unavailable(`${label} [Missing]`);
+      if (element.type !== type) return this.unavailable(`${label} [Type mismatch]`);
+      if (activeParent && !this.activeMember(activeParent, element)) return this.append(`${label} [Not active]`);
       await this.render(element, !!activeParent, path);
     } catch {
       // Storage and validation errors may contain private paths or rejected text.
-      this.append(`${label} [Unavailable]`);
+      this.unavailable(`${label} [Unavailable]`);
     }
+  }
+
+  private activeMember(parent: Ensemble, element: BaseElement): boolean {
+    const manager = this.lookup.managerFor(element.type);
+    if (element.type !== ElementType.TEMPLATE) return manager.isActivationKeyActive(manager.activationKeyOf(element));
+    const reference = manager.activationReferenceOf(element);
+    const prepared = () => this.ensembles.hasPreparedTemplate(parent, reference);
+    if (!prepared()) return false;
+    if (this.manifest) this.checks.push(prepared);
+    return true;
   }
 
   private async render(element: BaseElement, activeOnly: boolean, path: string[]): Promise<void> {
@@ -181,18 +211,30 @@ export class InstructionRecovery {
       const key = JSON.stringify([element.type, this.lookup.managerFor(element.type).storageReferenceOf(element)]);
       if (path.includes(key)) return this.append(`${label} [Cycle skipped]`);
       if (this.seen.has(key)) return;
-      if (!validElement(element)) return this.append(`${label} [Validation failed]`);
-      this.append(label + formatInstructions(element));
+      if (!validElement(element)) return this.unavailable(`${label} [Validation failed]`);
+      if (this.manifest) this.recordIdentity(element);
+      else this.append(label + formatInstructions(element));
       this.seen.add(key);
       if (element.type === ElementType.ENSEMBLE && !this.truncated) {
         await this.members(element as Ensemble, activeOnly, [...path, key]);
       }
     } catch {
-      this.append(`${label} [Unavailable]`);
+      this.unavailable(`${label} [Unavailable]`);
+    }
+  }
+
+  private recordIdentity(element: BaseElement): void {
+    const { id, version, type } = element;
+    this.manifest?.push({ id, version, type: toSingularLabel(type) });
+    if (type !== ElementType.TEMPLATE) {
+      const manager = this.lookup.managerFor(type);
+      const key = manager.activationKeyOf(element);
+      this.checks.push(() => manager.isActivationKeyActive(key));
     }
   }
 
   private append(block: string): void {
+    if (this.manifest) return;
     const next = this.text ? `\n\n${block}` : block;
     if (this.text.length + next.length + TRUNCATED.length > MAX_OUTPUT) this.truncated = true;
     if (!this.truncated) this.text += next;

@@ -8,7 +8,7 @@ import { SecurityMonitor } from '../../../../src/security/securityMonitor.js';
 
 const member = (element_name: string, element_type = 'skill') => ({ element_name, element_type });
 const definition = (name: string, instructions: string, type = ElementType.SKILL) => ({
-  type, metadata: { name }, instructions, validate: () => ({ valid: true }),
+  type, id: name + '-id', version: '1.0.0', metadata: { name }, instructions, validate: () => ({ valid: true }),
 });
 const ensemble = (name: string, ...elements: ReturnType<typeof member>[]) => ({
   ...definition(name, '', ElementType.ENSEMBLE), metadata: { name, elements },
@@ -31,6 +31,32 @@ function fixture(elements: Record<string, unknown>, blockedTypes?: ReadonlySet<s
 
 describe('InstructionRecovery', () => {
   afterEach(() => { jest.restoreAllMocks(); });
+
+  it('collects only live permitted identities, without reading instructions or inactive ensemble members into context', async () => {
+    const instructions = jest.fn(() => 'private');
+    const shared = Object.defineProperty(definition('shared', ''), 'instructions', { get: instructions });
+    const team = ensemble('team', member('shared'), member('inactive'), member('hidden', 'persona'));
+    const { manager, recovery } = fixture({ shared, inactive: definition('inactive', '') }, new Set(['persona']));
+    const report = (items: unknown[]) => ({ items, failures: [], complete: true });
+    manager.getActiveReferenceReport.mockResolvedValue(report([]))
+      .mockResolvedValueOnce(report([team])).mockResolvedValueOnce(report([shared]));
+    expect(await recovery.activeManifest(() => [])).toEqual({ truncated: false, elements: [
+      { type: 'ensemble', id: 'team-id', version: '1.0.0' },
+      { type: 'skill', id: 'shared-id', version: '1.0.0' },
+    ] });
+    expect(manager.resolveForEnsemble).not.toHaveBeenCalledWith('hidden');
+    expect(instructions).not.toHaveBeenCalled();
+  });
+
+  it('refuses a partial manifest or membership that changed during the traversal', async () => {
+    await expect(fixture({}).recovery.activeManifest(() => [])).rejects.toThrow('unavailable');
+    const { manager, recovery } = fixture({ shared: definition('shared', '') });
+    manager.getActiveReferenceReport.mockResolvedValue({ items: [], failures: [], complete: true })
+      .mockResolvedValueOnce({ items: [ensemble('team', member('shared'))], failures: [], complete: true });
+    const active = jest.spyOn(manager, 'isActivationKeyActive');
+    active.mockReturnValueOnce(true).mockReturnValueOnce(true).mockReturnValue(false);
+    await expect(recovery.activeManifest(() => [])).rejects.toThrow('membership changed');
+  });
 
   it('logs policy and validation refusals without names, diagnostics or instruction text', async () => {
     const log = jest.spyOn(SecurityMonitor, 'logSecurityEvent');

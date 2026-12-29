@@ -13,6 +13,7 @@ import { hookScriptCommand } from '../utils/hookScriptCommand.js';
 import { HIGH_RISK_HOOK_PLATFORMS, HOOK_PLATFORM_LABELS, normalizeHookPlatform, type HookPlatform } from '../utils/hookPlatforms.js';
 import { getPermissionHookRunDir } from '../utils/permissionHookShared.js';
 import { installRemotePermissionHook } from '../utils/remotePermissionHooks.js';
+import { uninstallClaudeCodePermissionHook } from '../utils/permissionHookInstallers.js';
 import { visitSequentially } from '../utils/visitSequentially.js';
 import { runIntegrity } from './hookIntegrity.js';
 
@@ -21,6 +22,7 @@ const PLATFORM_COLUMN = 'AI coding tool'.padEnd(Math.max(...Object.values(HOOK_P
 const USAGE = `Usage
   dollhouse-hooks setup [--endpoint HTTPS_ORIGIN] [--platform HOSTS] [--high-risk-only] [--no-open] [--device-label LABEL]
   dollhouse-hooks status
+  dollhouse-hooks uninstall --platform claude-code
   dollhouse-hooks integrity (--check FILE | --recent [HOURS]) [--json]
   dollhouse-hooks install --platform HOST --endpoint HTTPS_URL --installation-id UUID [--high-risk-only]
   dollhouse-hooks --version (standalone @dollhousemcp/hooks package)
@@ -189,6 +191,11 @@ try {
   const args = process.argv.slice(2);
   if (args.includes('--help') || args.includes('-h')) stdout.write(USAGE + '\n');
   else if (args[0] === 'integrity') stdout.write(await runIntegrity(args.slice(1)));
+  else if (args[0] === 'uninstall') {
+    if (args.length !== 3 || args[1] !== '--platform' || normalizeHookPlatform(args[2]) !== 'claude_code') throw new HookCliError(USAGE);
+    const { removed } = await uninstallClaudeCodePermissionHook();
+    stdout.write(removed ? 'Removed Claude Code hook registrations.\n' : 'No managed Claude Code registrations found.\n');
+  }
   else {
     const { command, values, flags } = readOptions(args);
     if (command === 'setup') await setup(values, flags);

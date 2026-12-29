@@ -24,6 +24,31 @@ function consume(bytes, state, parse) {
   catch { /* Ignore a malformed record without logging any of its contents. */ }
 }
 
+// SessionStart supplies a transcript path, but no compaction sequence number.
+// Read a bounded tail independently of the integrity collector's cursor.
+export async function latestCompactBoundary(path, sessionId) {
+  return withTranscript(path, async (file, info) => {
+    if (info.uid !== process.getuid?.() || info.nlink !== 1 || (info.mode & 0o022)) return null;
+    const bytes = Buffer.alloc(Math.min(info.size, 16 * CHUNK));
+    const offset = info.size - bytes.length;
+    const { bytesRead } = await file.read(bytes, 0, bytes.length, offset);
+    if (bytesRead !== bytes.length || bytes.at(-1) !== 10) return null;
+    const { compactBoundary } = await adapter.load();
+    let end = bytes.length - 1;
+    while (end > 0) {
+      const start = bytes.lastIndexOf(10, end - 1) + 1;
+      if (!start && offset) break;
+      const line = bytes.subarray(start, end);
+      if (line.includes('compact_boundary')) {
+        const id = compactBoundary(line, sessionId);
+        if (id) return id;
+      }
+      end = start - 1;
+    }
+    return null;
+  });
+}
+
 async function completeLines(bytes, state, live, parse) {
   let until = performance.now() + 1.5;
   let start = 0, lines = 0;

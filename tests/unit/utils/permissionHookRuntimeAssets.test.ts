@@ -14,7 +14,7 @@ describe('hook modules in distroless runtime assets', () => {
     const source = await readFile(join(process.cwd(), 'docker', dockerfile), 'utf8');
     const assets = [...source.matchAll(/^COPY (scripts\/[^\n]+) \.\/scripts\/$/gmu)]
       .flatMap(match => match[1].split(' '));
-    const pending = ['scripts/permission-hook-profile.mjs'];
+    const pending = ['scripts/permission-hook-profile.mjs', 'scripts/permission-hook-peer.mjs'];
     const closure = new Set<string>();
     while (pending.length) {
       const file = pending.pop()!;
@@ -26,7 +26,7 @@ describe('hook modules in distroless runtime assets', () => {
     }
     root = await mkdtemp(join(tmpdir(), 'hook-runtime-assets-'));
     for (const file of closure) await copyFile(join(process.cwd(), file), join(root, basename(file)));
-    const url = pathToFileURL(join(root, 'permission-hook-profile.mjs')).href;
+    const url = pathToFileURL(join(root, 'permission-hook-peer.mjs')).href;
     expect(execFileSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(url)});`],
       { encoding: 'utf8', timeout: 5000 })).toBe('');
   });

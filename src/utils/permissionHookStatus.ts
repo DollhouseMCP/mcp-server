@@ -1,5 +1,5 @@
 import { homedir } from 'node:os';
-import { repairWindsurfHookRegistration } from './permissionHookInstallers.js';
+import { repairClaudeHookRegistration, repairWindsurfHookRegistration } from './permissionHookInstallers.js';
 import { hookReadinessWarnings, legacyHookLeaderWarning } from './permissionHookReadiness.js';
 import { logger } from './logger.js';
 import {
@@ -170,8 +170,8 @@ export async function reconcilePermissionHookStatus(
       fallbackStatus,
     );
 
-    const repairedRegistration = normalizedHost === 'windsurf' && autoRepair && Boolean(baseStatus.scriptPath)
-      ? await repairWindsurfHookRegistration(homeDir) : false;
+    const repair = registrationRepairs.get(normalizedHost);
+    const repairedRegistration = repair && autoRepair && baseStatus.scriptPath ? await repair(homeDir) : false;
     const autoRepaired = repairedAssets || repairedRegistration;
     return {
       ...(repairedRegistration ? readHostSpecificHookStatus(homeDir, normalizedHost) : fallbackStatus),
@@ -184,6 +184,11 @@ export async function reconcilePermissionHookStatus(
     return buildHookRepairFailureStatus(fallbackStatus, error);
   }
 }
+
+const registrationRepairs = new Map([
+  ['windsurf', repairWindsurfHookRegistration],
+  ['claude-code', repairClaudeHookRegistration],
+]);
 
 export async function getPermissionHookAuditSummary(homeDir = homedir()): Promise<PermissionHookAuditSummary> {
   const statuses = await Promise.all(

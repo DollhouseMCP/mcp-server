@@ -44,6 +44,8 @@ export {
 
 export {
   uninstallAntigravityPermissionHook,
+  uninstallClaudeCodePermissionHook,
+  ensureClaudeCompactHook,
   ensureClaudePreToolUseHook,
   ensureCodexPreToolUseHook,
   ensureCursorPreToolUseHook,
