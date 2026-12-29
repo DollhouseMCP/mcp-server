@@ -33,8 +33,8 @@ import { logger } from '../../utils/logger.js';
 import { renderAuthPage } from './authPage.js';
 import { sendAuthError } from './browserErrorPage.js';
 import {
-  advanceCompanionLogin, companionForm, consoleLogin, renderCompanionStep, sameCompanionOwner, startPush,
-  type CompanionLogin, type CompanionStep,
+  advanceCompanionLogin, companionForm, isQrLoginEligible, renderCompanionStep, sameCompanionOwner, startPush,
+  type CompanionLogin, type CompanionStep, type PushSubject,
 } from './CompanionLogin.js';
 import type {
   AuthenticatedIdentity,
@@ -357,7 +357,8 @@ async function handleGet(
   let method: IAuthMethod | undefined = signupResolution?.method;
 
   if (!method) {
-    if (!req.query.method && consoleLogin(details, deps.companionLogin?.())) {
+    const login = deps.companionLogin?.();
+    if (!req.query.method && login && isQrLoginEligible(details, login.challenges.origin)) {
       const button = companionForm(details.uid, '<button type="submit">Scan with Companion</button>');
       await sendCompanionForm(res, storage, details.uid, { kind: 'start' }, renderLoginChooser(methods, details.uid, button));
       return;
@@ -434,14 +435,14 @@ async function sendCompanionForm(res: Response, storage: IAuthStorageLayer, uid:
 
 async function handleCompanionPost(req: Request, res: Response, details: OidcInteractionDetails,
   deps: InteractionRouterDeps): Promise<void> {
-  const login = consoleLogin(details, deps.companionLogin?.());
-  if (!login || details.uid !== req.params.uid) {
+  const login = deps.companionLogin?.();
+  if (!login || details.uid !== req.params.uid || isAdminStepUpRequest(details)) {
     sendError(res, req, 400, 'invalid_interaction', 'Companion sign-in is unavailable');
     return;
   }
   const form = await verifyAndConsumeCsrf(req, res, deps.storage, details.uid, true);
   if (!form?.companion) return;
-  const outcome = await advanceCompanionLogin(req, details.uid, form.companion, login,
+  const outcome = await advanceCompanionLogin(req, details, form.companion, login,
     bodyValue(req, 'code'), deps.adminStepUp);
   if (!outcome) {
     sendError(res, req, 403, 'access_denied', 'Verification failed or expired. Restart sign-in.');
@@ -456,8 +457,19 @@ async function handleCompanionPost(req: Request, res: Response, details: OidcInt
     sendError(res, req, 403, 'access_denied', 'Account unavailable');
     return;
   }
+  if (form.companion.kind === 'qr' && await promptForPush(req, res, details.uid, outcome, login, deps)) return;
   await renderClientConsentForIdentity(res, deps.provider, details, accountId, deps.storage,
     deps.defaultResource, { sub: accountId, provider: 'Companion' }, userId);
+}
+
+// Only server-side enrollment determines whether a first factor needs Push.
+async function promptForPush(req: Request, res: Response, uid: string, subject: PushSubject, login: CompanionLogin,
+  deps: Pick<InteractionRouterDeps, 'storage' | 'adminStepUp'>): Promise<boolean> {
+  const step = await startPush(req, login, subject, deps.adminStepUp);
+  if (!step) return false;
+  if (step.challenge || step.fallback) await sendCompanionForm(res, deps.storage, uid, step);
+  else sendError(res, req, 503, 'temporarily_unavailable', 'Push verification is unavailable. Try again later.');
+  return true;
 }
 
 function isClientConsentAction(action: string | undefined): action is
@@ -622,15 +634,12 @@ export async function continueAuthenticatedInteraction(
     return;
   }
 
-  const login = consoleLogin(details, deps.companionLogin?.());
-  if (login) {
-    const step = await startPush(req, login, identity.sub, adminStepUp);
-    if (step) {
-      if (step.challenge || step.fallback) await sendCompanionForm(res, storage, details.uid, step);
-      else sendError(res, req, 503, 'temporarily_unavailable', 'Push verification is unavailable. Try again later.');
-      return;
-    }
+  const login = deps.companionLogin?.();
+  if (login && details.params.acr_values) {
+    sendError(res, req, 400, 'invalid_request', 'Unsupported acr_values for sign-in.');
+    return;
   }
+  if (login && await promptForPush(req, res, details.uid, { accountId: identity.sub }, login, deps)) return;
 
   await renderClientConsentForIdentity(
     res,
@@ -1856,7 +1865,7 @@ function logInteractionDetailsFailure(req: Request, phase: 'GET' | 'POST', err: 
   );
 }
 
-function interactionRequestDiagnostics(req: Request): Record<string, unknown> {
+function interactionRequestDiagnostics(req: Request) {
   const pathUid = typeof req.params?.uid === 'string' ? req.params.uid : undefined;
   const rawCookieHeader = Array.isArray(req.headers.cookie)
     ? req.headers.cookie.join('; ')
@@ -1909,11 +1918,9 @@ function parseCookieValue(header: string | undefined, name: string): string | un
   return undefined;
 }
 
-function diagnosticValue(value: unknown): string {
-  if (value === undefined || value === null || value === '') return 'none';
-  if (typeof value === 'boolean') return value ? 'true' : 'false';
-  const stringified = typeof value === 'object' ? JSON.stringify(value) : String(value);
-  return stringified.replaceAll(/\s+/g, '_');
+function diagnosticValue(value: string | number | boolean | undefined): string {
+  if (value === undefined || value === '') return 'none';
+  return String(value).replaceAll(/\s+/g, '_');
 }
 
 /**

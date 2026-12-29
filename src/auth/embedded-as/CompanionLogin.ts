@@ -35,23 +35,25 @@ export async function sameCompanionOwner(login: CompanionLogin | undefined, acco
   return principal?.userId === userId && principal.disabledAt === null;
 }
 
-export function consoleLogin(details: OidcInteractionDetails, login?: CompanionLogin): CompanionLogin | undefined {
+/** Only the optional QR sign-in method depends on the console authorization parameters. */
+export function isQrLoginEligible(details: OidcInteractionDetails, origin: string): boolean {
   const { params, prompt } = details;
-  if (login && prompt.name === 'login' && params.client_id === EMBEDDED_AS_CONSOLE_CLIENT_ID
-    && params.redirect_uri === login.challenges.origin + '/api/v1/auth/callback'
-    && params.code_challenge_method === 'S256' && params.code_challenge && params.state && !params.acr_values) {
-    return login;
-  }
-  return undefined;
+  return prompt.name === 'login' && params.client_id === EMBEDDED_AS_CONSOLE_CLIENT_ID
+    && params.redirect_uri === origin + '/api/v1/auth/callback'
+    && params.code_challenge_method === 'S256' && Boolean(params.code_challenge) && Boolean(params.state)
+    && !params.acr_values;
 }
 
-export async function startPush(req: Request, login: CompanionLogin, accountId: string,
+// A signed QR approval already has an owner verified by the interaction router.
+export type PushSubject = { accountId: string; userId?: string };
+
+export async function startPush(req: Request, login: CompanionLogin, subject: PushSubject,
   factors?: AdminStepUpInteractionDeps): Promise<PushStep | undefined> {
   if (!login.requiresPush) return;
-  const principal = await login.identity.resolveEnabledPrincipal(accountId);
+  const { accountId } = subject;
+  const userId = subject.userId ?? (await login.identity.resolveEnabledPrincipal(accountId))?.userId;
   // New accounts are linked by the BFF callback and have no enrolled devices.
-  if (!principal || !await login.requiresPush(principal.userId)) return;
-  const { userId } = principal;
+  if (!userId || !await login.requiresPush(userId)) return;
   const fallback = await factors?.totpService.hasActiveFactor(userId) ?? false;
   const { summary, location } = challengeRequester(req);
   // Delivery errors and exhausted rate-store retries must not complete login.
@@ -78,12 +80,14 @@ async function checkPush(step: PushStep, login: CompanionLogin, code: string | u
   return proof.ok ? { userId, accountId } : { next: step };
 }
 
-export async function advanceCompanionLogin(req: Request, uid: string, step: CompanionStep, login: CompanionLogin,
+export async function advanceCompanionLogin(req: Request, details: OidcInteractionDetails, step: CompanionStep, login: CompanionLogin,
   code: string | undefined, factors?: AdminStepUpInteractionDeps): Promise<Outcome> {
   const { challenges, windows } = login;
   const origin = req.get('Origin');
   if (!secureTransport(req) || (origin && origin !== challenges.origin)) return null;
   if (step.kind === 'push') return checkPush(step, login, code, factors);
+  if (!isQrLoginEligible(details, challenges.origin)) return null;
+  const { uid } = details;
   if (!await reserveQrRequest(req, windows, step.kind === 'start')) return null;
   if (step.kind === 'start') {
     const { summary, location } = challengeRequester(req);

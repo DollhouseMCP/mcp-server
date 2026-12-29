@@ -27,7 +27,8 @@ function formToken(html: string): string {
 }
 
 /** Real signed AS interaction and BFF exchange. Only the first factor and network transport are fixtures. */
-export async function browserLogin(login: CompanionLogin, { storage, opaqueValues }: ReturnType<typeof browserBinding>) {
+export async function browserLogin(login: CompanionLogin, { storage, opaqueValues }: ReturnType<typeof browserBinding>,
+  editAuthorization?: (params: URLSearchParams) => void) {
   const publicBaseUrl = login.challenges.origin;
   const account = { sub: 'mobile', emailVerified: true };
   const secretEncryption = new AeadSecretEncryptionService({ keyId: 'fixture', key: randomBytes(32) });
@@ -56,8 +57,10 @@ export async function browserLogin(login: CompanionLogin, { storage, opaqueValue
   const oauthClient = new EmbeddedAsConsoleOAuthClient({
     publicBaseUrl, jwks: createLocalJWKSet(keys.body),
     fetch: async (url, init) => {
-      const exchange = await request(auth).post(new URL(String(url)).pathname).set(headers)
-        .type('form').send(String(init?.body));
+      const target = typeof url === 'string' || url instanceof URL ? url : url.url;
+      const body = init?.body instanceof URLSearchParams ? init.body.toString() : init?.body;
+      if (typeof body !== 'string') throw new TypeError('Expected a form-encoded token request');
+      const exchange = await request(auth).post(new URL(target).pathname).set(headers).type('form').send(body);
       return new Response(exchange.text, { status: exchange.status });
     },
   });
@@ -88,7 +91,9 @@ export async function browserLogin(login: CompanionLogin, { storage, opaqueValue
     const route = new URL(url, publicBaseUrl);
     return request(auth).get(route.pathname + route.search).set(headers).set('Cookie', cookies()).then(remember);
   };
-  const redirect = await get(loginResponse.headers.location);
+  const authorization = new URL(loginResponse.headers.location);
+  editAuthorization?.(authorization.searchParams);
+  const redirect = await get(authorization.href);
   const path = new URL(redirect.headers.location, publicBaseUrl).pathname;
   const chooser = await get(path);
   const post = (html: string, action = 'companion', extra = {}) => request(auth).post(path)

@@ -4,8 +4,6 @@ import type { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import request from 'supertest';
 import { browserBinding, browserLogin } from '../../../helpers/web-console/companionLogin.js';
-import { consoleLogin } from '../../../../src/auth/embedded-as/CompanionLogin.js';
-import { EMBEDDED_AS_CONSOLE_CLIENT_ID } from '../../../../src/auth/embedded-as/ConsoleOAuthClientConstants.js';
 import { InMemoryConsoleIdentityResolver } from '../../../../src/web-console/identity/InMemoryConsoleIdentityResolver.js';
 import { InMemoryRateLimitStore } from '../../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
 import { env, envSchema } from '../../../../src/config/env.js';
@@ -100,7 +98,7 @@ function fixture(browser?: ReturnType<typeof browserBinding>) {
     switchUser: () => { principal = randomUUID(); } };
 }
 
-async function hosted(requiresPush = false) {
+async function hosted(requiresPush = false, editAuthorization?: (params: URLSearchParams) => void) {
   env.DOLLHOUSE_TRUSTED_PROXIES = ['127.0.0.1/32'];
   const binding = browserBinding();
   const f = fixture(binding);
@@ -108,7 +106,7 @@ async function hosted(requiresPush = false) {
   const identity = new InMemoryConsoleIdentityResolver([principal]);
   const browser = await browserLogin({
     identity, challenges: f.challenges, windows: f.windows, requiresPush: async () => requiresPush,
-  }, binding);
+  }, binding, editAuthorization);
   const firstFactor = async () => {
     const page = await browser.get(browser.path + '?method=local-password');
     return browser.post(page.text, 'password');
@@ -122,24 +120,6 @@ describe('Companion signed authentication challenges', () => {
     env.DOLLHOUSE_COMPANION_API_ENABLED = original;
     env.DOLLHOUSE_TRUSTED_PROXIES = originalProxies;
     jest.restoreAllMocks();
-  });
-
-  it('limits Companion login to the regular console interaction with state and S256 PKCE', () => {
-    const { challenges, windows } = fixture(browserBinding());
-    const login = { challenges, windows, identity: new InMemoryConsoleIdentityResolver([]) };
-    const params = {
-      client_id: EMBEDDED_AS_CONSOLE_CLIENT_ID, redirect_uri: origin + '/api/v1/auth/callback',
-      state: randomUUID(), code_challenge: randomBytes(32).toString('base64url'), code_challenge_method: 'S256',
-    };
-    const details = { uid: randomUUID(), params, prompt: { name: 'login', details: {} } };
-    expect(consoleLogin(details, login)).toBe(login);
-    expect(consoleLogin({ ...details, prompt: { name: 'consent', details: {} } }, login)).toBeUndefined();
-    for (const override of [
-      { client_id: 'another-client' }, { redirect_uri: 'https://other.example.test/api/v1/auth/callback' },
-      { acr_values: 'urn:dollhouse:acr:admin-stepup' }, { state: '' }, { code_challenge: '' }, { code_challenge_method: 'plain' },
-    ]) {
-      expect(consoleLogin({ ...details, params: { ...params, ...override } }, login)).toBeUndefined();
-    }
   });
 
   it('binds a signed QR approval to consent and the original console PKCE exchange', async () => {
@@ -186,11 +166,63 @@ describe('Companion signed authentication challenges', () => {
     expect((await f.storage.getAccount('mobile'))?.lastAuthAt).toBeUndefined();
   });
 
-  it('sends a single number match after the first factor and requires its approval before consent', async () => {
+  it('requires a separate Push approval after QR sign-in for an enrolled user', async () => {
     const f = await hosted(true);
+    const { chooser, post, finish } = f.browser;
+    const qrPage = await post(chooser.text);
+    const [id] = f.rows.keys();
+    await f.post(id).send(f.proof(id)).expect(200);
+    const page = await post(qrPage.text);
+    expect(page.text).not.toContain('authorize_oauth_client');
+    expect((await post(page.text, 'authorize_oauth_client')).status).toBe(403);
+    const [scan, push] = f.rows.values();
+    expect(scan.status).toBe('consumed');
+    expect(push).toMatchObject({ kind: 'push_mfa', userId: f.user, status: 'pending' });
+    await f.post(push.challengeId).send(f.proof(push.challengeId, 'approve', push.expectedNumber!)).expect(200);
+    const consent = await post(page.text);
+    expect(push.status).toBe('consumed');
+    expect(f.push.dispatch).toHaveBeenCalledTimes(1);
+    expect(consent.text).toContain('authorize_oauth_client');
+    const callback = await finish(consent.text);
+    expect(callback.headers['set-cookie']).toContainEqual(expect.stringMatching(/^dh_session=/u));
+  });
+
+  it.each(['urn:example:weak', '1'])('rejects unsupported acr_values=%s before an enrolled user can consent', async acr => {
+    const f = await hosted(true, params => params.set('acr_values', acr));
+    expect(f.browser.chooser.text).not.toContain('Scan with Companion');
+    const response = await f.firstFactor();
+    expect(response.status).toBe(400);
+    expect(response.body).toMatchObject({ error: 'invalid_request' });
+    expect(response.text).not.toContain('authorize_oauth_client');
+    expect(f.push.dispatch).not.toHaveBeenCalled();
+    expect((await f.storage.getAccount('mobile'))?.lastAuthAt).toBeUndefined();
+  });
+
+  it('allows a first factor to reach consent when enrollment does not require Push', async () => {
+    const f = await hosted(false);
+    expect((await f.firstFactor()).text).toContain('authorize_oauth_client');
+    expect(f.push.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('keeps administrative step-up on its dedicated TOTP path for Push users', async () => {
+    const f = await hosted(true, params => params.set('acr_values', 'urn:dollhouse:acr:admin-stepup'));
+    await f.browser.enroll(f.user);
+    const page = await f.firstFactor();
+    expect(page.text).toContain('Administrative verification');
+    expect(page.text).not.toContain('authorize_oauth_client');
+    expect(f.push.dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('requires one Push approval before consent with OAuth state present = %s', async withState => {
+    const f = await hosted(true, params => {
+      if (!withState) params.delete('state');
+    });
+    expect(f.browser.chooser.text.includes('Scan with Companion')).toBe(withState);
     expect(f.push.dispatch).not.toHaveBeenCalled();
     const page = await f.firstFactor();
+    expect(page.text).not.toContain('authorize_oauth_client');
     const [row] = f.rows.values();
+    expect(row.kind).toBe('push_mfa');
     expect(page.text).toContain('<h2>' + row.expectedNumber + '</h2>');
     const waiting = await f.browser.post(page.text, 'companion', { challenge_id: randomUUID() });
     expect(waiting.text).not.toContain('authorize_oauth_client');

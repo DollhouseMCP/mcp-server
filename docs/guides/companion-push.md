@@ -58,7 +58,8 @@ Enable the Companion API on the HTTPS web console with the embedded authorizatio
 
 1. Open `/api/v1/auth/login` and choose **Scan with Companion**. Scan the displayed QR code and approve on the enrolled device.
 2. Select **Continue** in the original browser. The server derives the poll secret from the signed interaction's ID, challenge ID and origin. It checks the approving mobile subject against the active owner and consumes the approval once.
-3. Review the account and approve client consent. The normal console callback verifies the login transaction, OAuth state and PKCE, then issues the secure session and CSRF cookies. Administrative step-up and reauthentication keep their existing proof requirements.
+3. If Push MFA is required, approve the separate number match on the enrolled device and select **Continue**.
+4. Review the account and approve client consent. The normal console callback verifies the login transaction, OAuth state and PKCE, then issues the secure session and CSRF cookies. Administrative step-up and reauthentication keep their existing proof requirements.
 
 The sign-in forms use single-use CSRF tokens. The browser never supplies an account ID or the expected number. If the challenge expires or is denied, restart sign-in.
 
@@ -70,7 +71,7 @@ The sign-in forms use single-use CSRF tokens. The browser never supplies an acco
 
 ### Push MFA
 
-To require a number match after a conventional first factor for console users with active signing keys, configure APNs and set `DOLLHOUSE_RATE_LIMIT_BACKEND=postgres` and `DOLLHOUSE_COMPANION_PUSH_MFA_ENABLED=true`. This option defaults to off. QR sign-in uses its own signed mobile approval.
+To require a number match for users with active signing keys, configure APNs and set `DOLLHOUSE_RATE_LIMIT_BACKEND=postgres` and `DOLLHOUSE_COMPANION_PUSH_MFA_ENABLED=true`. This option defaults to off. When enabled, the embedded authorization server requires Push MFA before client consent, including after hosted QR sign-in. Unsupported `acr_values` requests fail with `invalid_request`. Administrative step-up continues to require its own TOTP proof.
 
 Choose the number shown in the browser on the enrolled device, then select **Continue**. Each approval is bound to the original interaction and can be consumed once. Users with an enrolled authenticator can enter a TOTP or recovery code if push is unavailable. A reported denial ends that sign-in. Neither method grants administrative elevation.
 
