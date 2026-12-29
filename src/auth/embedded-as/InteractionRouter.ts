@@ -32,6 +32,10 @@ import express, { type Router, type Request, type Response } from 'express';
 import { logger } from '../../utils/logger.js';
 import { renderAuthPage } from './authPage.js';
 import { sendAuthError } from './browserErrorPage.js';
+import {
+  advanceCompanionLogin, companionForm, consoleLogin, renderCompanionStep, sameCompanionOwner, startPush,
+  type CompanionLogin, type CompanionStep,
+} from './CompanionLogin.js';
 import type {
   AuthenticatedIdentity,
   IAuthMethod,
@@ -117,6 +121,7 @@ export interface ClientConsentIdentitySummary {
 }
 
 interface PendingClientConsentIdentity {
+  companionUserId?: string;
   accountId?: string;
   createdAt?: number;
   clientId?: string;
@@ -137,6 +142,7 @@ export interface OidcProviderForInteractions {
 }
 
 export interface InteractionRouterDeps {
+  companionLogin?: () => CompanionLogin | undefined;
   provider: OidcProviderForInteractions;
   /**
    * Configured auth methods for this AS. Single-method deployments pass
@@ -183,7 +189,6 @@ export interface FinishInteractionOptions {
 }
 
 export function createInteractionRouter(deps: InteractionRouterDeps): Router {
-  const { provider, methods, storage, defaultResource, adminStepUp, selfSignupEnabled } = deps;
   const router = express.Router();
   // Cycle-13 fix (HIGH): cap urlencoded body at 4kb to match the
   // per-method routers (LocalAccountMethod, MagicLinkMethod). The
@@ -199,11 +204,11 @@ export function createInteractionRouter(deps: InteractionRouterDeps): Router {
   // rejections in handleGet/handlePost surface as a real 500 instead of
   // a hung request (the prior `void` discard swallowed the rejection).
   router.get('/:uid', (req, res, next) => {
-    handleGet(req, res, provider, methods, storage, isSelfSignupActive(selfSignupEnabled)).catch(next);
+    handleGet(req, res, deps).catch(next);
   });
 
   router.post('/:uid', (req, res, next) => {
-    handlePost(req, res, provider, methods, storage, defaultResource, adminStepUp).catch(next);
+    handlePost(req, res, deps).catch(next);
   });
 
   return router;
@@ -328,11 +333,9 @@ async function startInteractionStep(
 async function handleGet(
   req: Request,
   res: Response,
-  provider: OidcProviderForInteractions,
-  methods: readonly IAuthMethod[],
-  storage: IAuthStorageLayer,
-  selfSignupEnabled: boolean,
+  deps: InteractionRouterDeps,
 ): Promise<void> {
+  const { provider, methods, storage } = deps;
   let details;
   try {
     details = await provider.interactionDetails(req, res);
@@ -348,12 +351,17 @@ async function handleGet(
   // signup intent cookie, bind the OIDC interaction to the intent and route
   // directly into the chosen method without showing the LoginChooser or
   // asking for the magic-link email a second time.
-  const signupResolution = selfSignupEnabled
+  const signupResolution = isSelfSignupActive(deps.selfSignupEnabled)
     ? await resolveSignupIntentMethod(req, details.uid, methods, storage)
     : null;
   let method: IAuthMethod | undefined = signupResolution?.method;
 
   if (!method) {
+    if (!req.query.method && consoleLogin(details, deps.companionLogin?.())) {
+      const button = companionForm(details.uid, '<button type="submit">Scan with Companion</button>');
+      await sendCompanionForm(res, storage, details.uid, { kind: 'start' }, renderLoginChooser(methods, details.uid, button));
+      return;
+    }
     const resolution = await resolveMethodForRequest(req, details, methods, storage);
     if (resolution.kind === 'chooser') {
       res.type('html').send(renderLoginChooser(methods, details.uid));
@@ -391,12 +399,9 @@ async function handleGet(
 async function handlePost(
   req: Request,
   res: Response,
-  provider: OidcProviderForInteractions,
-  methods: readonly IAuthMethod[],
-  storage: IAuthStorageLayer,
-  defaultResource: string,
-  adminStepUp: AdminStepUpInteractionDeps | undefined,
+  deps: InteractionRouterDeps,
 ): Promise<void> {
+  const { provider } = deps;
   let details;
   try {
     details = await provider.interactionDetails(req, res);
@@ -407,12 +412,52 @@ async function handlePost(
   }
 
   const action = bodyValue(req, 'action');
+  if (action === 'companion') {
+    await handleCompanionPost(req, res, details, deps);
+    return;
+  }
   if (isClientConsentAction(action)) {
-    await handleClientConsentPost(req, res, provider, storage, defaultResource, details, action);
+    await handleClientConsentPost(req, res, deps, details, action);
     return;
   }
 
-  await handleAuthMethodPost(req, res, details, { provider, methods, storage, defaultResource, adminStepUp });
+  await handleAuthMethodPost(req, res, details, deps);
+}
+
+async function sendCompanionForm(res: Response, storage: IAuthStorageLayer, uid: string,
+  step: CompanionStep, html?: string): Promise<void> {
+  const token = randomBytes(32).toString('base64url');
+  const account = step.kind === 'push' ? { accountId: step.accountId } : {};
+  await storage.genericSet(CSRF_MODEL, uid, { token, companion: step, ...account }, CSRF_TTL_SECONDS);
+  res.type('html').send(ensureCsrfInForm(html ?? await renderCompanionStep(uid, step), token));
+}
+
+async function handleCompanionPost(req: Request, res: Response, details: OidcInteractionDetails,
+  deps: InteractionRouterDeps): Promise<void> {
+  const login = consoleLogin(details, deps.companionLogin?.());
+  if (!login || details.uid !== req.params.uid) {
+    sendError(res, req, 400, 'invalid_interaction', 'Companion sign-in is unavailable');
+    return;
+  }
+  const form = await verifyAndConsumeCsrf(req, res, deps.storage, details.uid, true);
+  if (!form?.companion) return;
+  const outcome = await advanceCompanionLogin(req, details.uid, form.companion, login,
+    bodyValue(req, 'code'), deps.adminStepUp);
+  if (!outcome) {
+    sendError(res, req, 403, 'access_denied', 'Verification failed or expired. Restart sign-in.');
+    return;
+  }
+  if ('next' in outcome) {
+    await sendCompanionForm(res, deps.storage, details.uid, outcome.next);
+    return;
+  }
+  const { accountId, userId } = outcome;
+  if (!await sameCompanionOwner(login, accountId, userId) || !await deps.storage.isAccountAllowed(accountId)) {
+    sendError(res, req, 403, 'access_denied', 'Account unavailable');
+    return;
+  }
+  await renderClientConsentForIdentity(res, deps.provider, details, accountId, deps.storage,
+    deps.defaultResource, { sub: accountId, provider: 'Companion' }, userId);
 }
 
 function isClientConsentAction(action: string | undefined): action is
@@ -424,12 +469,11 @@ function isClientConsentAction(action: string | undefined): action is
 async function handleClientConsentPost(
   req: Request,
   res: Response,
-  provider: OidcProviderForInteractions,
-  storage: IAuthStorageLayer,
-  defaultResource: string,
+  deps: InteractionRouterDeps,
   details: OidcInteractionDetails,
   action: typeof CLIENT_CONSENT_APPROVE_ACTION | typeof CLIENT_CONSENT_DENY_ACTION,
 ): Promise<void> {
+  const { provider, storage, defaultResource } = deps;
   const csrfOk = await verifyAndConsumeCsrf(req, res, storage, details.uid);
   if (!csrfOk) return;
 
@@ -456,6 +500,11 @@ async function handleClientConsentPost(
     return;
   }
 
+  if (pending.companionUserId && !await sameCompanionOwner(deps.companionLogin?.(), pending.accountId, pending.companionUserId)) {
+    sendError(res, req, 403, 'access_denied', 'Account unavailable');
+    return;
+  }
+
   await markClientConsentSeen(storage, pending.accountId, paramString(details.params.client_id));
   await recordClientConsentAuditEvent(storage, 'auth.client_consent.approved', {
     details,
@@ -476,13 +525,7 @@ async function handleAuthMethodPost(
   req: Request,
   res: Response,
   details: OidcInteractionDetails,
-  deps: {
-    readonly provider: OidcProviderForInteractions;
-    readonly methods: readonly IAuthMethod[];
-    readonly storage: IAuthStorageLayer;
-    readonly defaultResource: string;
-    readonly adminStepUp: AdminStepUpInteractionDeps | undefined;
-  },
+  deps: InteractionRouterDeps,
 ): Promise<void> {
   const { provider, methods, storage, defaultResource, adminStepUp } = deps;
   const resolution = await resolveMethodForRequest(req, details, methods, storage);
@@ -568,7 +611,7 @@ export async function continueAuthenticatedInteraction(
   details: OidcInteractionDetails,
   method: IAuthMethod,
   identity: AuthenticatedIdentity,
-  deps: Pick<InteractionRouterDeps, 'provider' | 'storage' | 'defaultResource' | 'adminStepUp'>,
+  deps: Pick<InteractionRouterDeps, 'provider' | 'storage' | 'defaultResource' | 'adminStepUp' | 'companionLogin'>,
 ): Promise<void> {
   const { provider, storage, defaultResource, adminStepUp } = deps;
   // Admin step-up re-auth: route to the TOTP proof instead of finishing, so the
@@ -577,6 +620,16 @@ export async function continueAuthenticatedInteraction(
   if (isAdminStepUpRequest(details)) {
     await beginAdminStepUpProof(req, res, storage, details, identity, adminStepUp);
     return;
+  }
+
+  const login = consoleLogin(details, deps.companionLogin?.());
+  if (login) {
+    const step = await startPush(req, login, identity.sub, adminStepUp);
+    if (step) {
+      if (step.challenge || step.fallback) await sendCompanionForm(res, storage, details.uid, step);
+      else sendError(res, req, 503, 'temporarily_unavailable', 'Push verification is unavailable. Try again later.');
+      return;
+    }
   }
 
   await renderClientConsentForIdentity(
@@ -845,6 +898,7 @@ export async function renderClientConsentForIdentity(
   storage: IAuthStorageLayer,
   defaultResource: string,
   identity?: ClientConsentIdentitySummary,
+  companionUserId?: string,
 ): Promise<void> {
   const clientId = paramString(details.params.client_id) || 'unknown-client';
   const firstSeen = !(await hasSeenClientConsent(storage, accountId, clientId));
@@ -856,6 +910,7 @@ export async function renderClientConsentForIdentity(
       clientId,
       firstSeen,
       identity,
+      ...(companionUserId ? { companionUserId } : {}),
       createdAt: Date.now(),
     },
     CSRF_TTL_SECONDS,
@@ -972,26 +1027,32 @@ function makeContext(
   };
 }
 
+interface InteractionForm {
+  token: string;
+  companion?: CompanionStep;
+}
+
 async function verifyAndConsumeCsrf(
   req: Request,
   res: Response,
   storage: IAuthStorageLayer,
   interactionId: string,
-): Promise<boolean> {
-  const persistedCsrf = await storage.genericGet(CSRF_MODEL, interactionId) as { token?: string } | null;
-  if (!persistedCsrf?.token) {
+  companion = false,
+): Promise<InteractionForm | null> {
+  const persistedCsrf = await storage.genericGet(CSRF_MODEL, interactionId) as InteractionForm | null;
+  if (!persistedCsrf?.token || Boolean(persistedCsrf.companion) !== companion) {
     sendError(res, req, 403, 'invalid_csrf', 'CSRF token missing or invalid');
-    return false;
+    return null;
   }
   const submitted = bodyValue(req, 'csrf_token');
-  if (!submitted || !constantTimeStringEq(submitted, persistedCsrf.token)) {
+  // Atomically retire the exact form, including its server-side challenge.
+  // A racing POST cannot consume a replacement token for the next step.
+  if (!submitted || !constantTimeStringEq(submitted, persistedCsrf.token)
+    || !await storage.genericCompareAndSet(CSRF_MODEL, interactionId, persistedCsrf, {}, 1)) {
     sendError(res, req, 403, 'invalid_csrf', 'CSRF token missing or invalid');
-    return false;
+    return null;
   }
-  // Single-use: destroy regardless of method outcome. A subsequent
-  // next-step render-html or client-consent page stamps a fresh record.
-  await storage.genericDestroy(CSRF_MODEL, interactionId);
-  return true;
+  return persistedCsrf;
 }
 
 async function renderOAuthClientConsentPage(
@@ -1865,7 +1926,7 @@ function diagnosticValue(value: unknown): string {
  * cross-method concern — it knows about the menu, not any particular
  * method's render behavior.
  */
-function renderLoginChooser(methods: readonly IAuthMethod[], interactionId: string): string {
+function renderLoginChooser(methods: readonly IAuthMethod[], interactionId: string, companion = ''): string {
   const safeUid = escapeHtmlAttr(interactionId);
   const items = methods.map((m) => {
     const safeId = escapeHtmlAttr(m.id);
@@ -1878,6 +1939,6 @@ function renderLoginChooser(methods: readonly IAuthMethod[], interactionId: stri
 <p class="subtitle">Choose how to sign in.</p>
 <ul class="auth-actions">
 ${items}
-</ul>`;
+</ul>${companion}`;
   return renderAuthPage('Sign in to DollhouseMCP', body);
 }

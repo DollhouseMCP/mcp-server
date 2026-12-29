@@ -4,14 +4,18 @@ import { eq, inArray, sql } from 'drizzle-orm';
 import express from 'express';
 import request from 'supertest';
 import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
+import { PostgresAuthStorageLayer } from '../../../src/auth/embedded-as/storage/PostgresAuthStorageLayer.js';
 import { PostgresRateLimitStore } from '../../../src/auth/embedded-as/storage/PostgresRateLimitStore.js';
 import { env } from '../../../src/config/env.js';
 import { withSystemContext } from '../../../src/database/admin.js';
 import { withUserContext } from '../../../src/database/rls.js';
 import { purgeUserScopedData } from '../../../src/database/userDataPurge.js';
 import { users } from '../../../src/database/schema/users.js';
+import { userAdminRoles } from '../../../src/database/schema/webConsole.js';
+import { PostgresConsoleAccountAdminStore } from '../../../src/web-console/stores/PostgresConsoleAccountAdminStore.js';
 import { companionAuthChallenges as challenges, companionPushDevices as devices } from '../../../src/database/schema/companion.js';
 import { SecurityMonitor } from '../../../src/security/securityMonitor.js';
+import { HmacConsoleOpaqueValueService } from '../../../src/web-console/security/ConsoleOpaqueValues.js';
 import { AuthChallenges } from '../../../src/web-console/modules/companion/AuthChallenges.js';
 import { CompanionAuthChallengeStore, CompanionChallengeRetentionStore } from '../../../src/web-console/modules/companion/CompanionAuthChallengeStore.js';
 import { signingPublicKey } from '../../../src/web-console/modules/companion/authChallengeCrypto.js';
@@ -139,7 +143,9 @@ describePg('Companion device registrations under PostgreSQL RLS', () => {
       generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey.export({ format: 'jwk' }),
     );
     const registration = { ...input, device_signing_key_id: randomUUID(), device_signing_public_key: publicKey() };
+    expect(await store.hasSigningKey(owner)).toBe(false);
     const device = await store.register(owner, registration);
+    expect(await store.hasSigningKey(owner)).toBe(true);
     await store.register(owner, input);
     await store.register(owner, registration);
     const replacement = publicKey();
@@ -155,6 +161,69 @@ describePg('Companion device registrations under PostgreSQL RLS', () => {
       for (const event of changes) expect(event.metadata).toEqual({ user_id: user, device_id: id });
     }
     expect(JSON.stringify(SecurityMonitor.getRecentEvents())).not.toContain(replacement.x);
+    await store.revoke(owner, device.device_id);
+    await store.revoke(other, second.device_id);
+    expect(await store.hasSigningKey(owner)).toBe(false);
+    const revoked = SecurityMonitor.getRecentEvents().filter(event => event.details === 'Companion device revoked');
+    expect(revoked.map(event => event.metadata)).toEqual([
+      { user_id: owner, device_id: device.device_id }, { user_id: other, device_id: second.device_id },
+    ]);
+  });
+
+  it('exchanges the winning QR subject across replicas and prevents a replay from changing it', async () => {
+    const db = getTestAdminDb();
+    const storage = new PostgresAuthStorageLayer({ db });
+    const opaqueValues = new HmacConsoleOpaqueValueService(randomBytes(32));
+    const replica = () => new AuthChallenges(new CompanionAuthChallengeStore(getTestDb(), db), 'https://example.test',
+      new InMemoryRateLimitStore(), { dispatch: async () => 1 }, { storage, opaqueValues });
+    const browser = replica();
+    const uid = randomUUID();
+    const pair = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const keyId = randomUUID();
+    const device = await store.register(owner, { ...input, device_signing_key_id: keyId,
+      device_signing_public_key: signingPublicKey.parse(pair.publicKey.export({ format: 'jwk' })) });
+    const { challenge_id: id, expires_at: expiry } = await browser.createQr('Browser', 'US', uid);
+    try {
+      const message = ['dollhouse-auth-v1', id, browser.origin, 'approve', expiry, ''].join('\n');
+      const decision = {
+        action: 'approve' as const, device_id: device.device_id, key_id: keyId, confirmation_method: 'biometric' as const,
+        idempotencyKey: randomUUID(),
+        signature: sign('sha256', Buffer.from(message), { key: pair.privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url'),
+      };
+      expect((await replica().decide(owner, id, decision, 'first')).status).toBe(200);
+      expect((await replica().decide(owner, id, decision, 'second')).status).toBe(200);
+      expect((await browser.inspect(other, id)).status).toBe(404);
+      expect(await browser.poll(id, { uid })).toMatchObject({ accountId: 'first', body: { user_id: owner, status: 'consumed' } });
+      expect((await replica().poll(id, { uid })).status).toBe(409);
+    } finally {
+      await storage.genericDestroy('CompanionQrApproval', id);
+      await db.delete(challenges).where(eq(challenges.challengeId, id));
+    }
+  });
+
+  it('purges both RLS tables through production tombstone deletion and preserves other owners', async () => {
+    const db = getTestAdminDb();
+    const [target, peer] = await db.insert(users).values([{ username: randomUUID() }, { username: randomUUID() }]).returning();
+    const service = new AuthChallenges(new CompanionAuthChallengeStore(getTestDb(), db),
+      'https://example.test', new InMemoryRateLimitStore(), { dispatch: async () => 1 });
+    const ids = [target.id, peer.id];
+    const deletion = { userId: target.id, deletedByUserId: owner, deletedAt: new Date() };
+    try {
+      // A retained grant forces the production savepoint down its anonymization path.
+      await db.insert(userAdminRoles).values({ userId: peer.id, role: 'auditor', grantedByUserId: target.id });
+      for (const userId of ids) {
+        await store.register(userId, input);
+        await service.createPushMfaChallenge(userId, 'Browser');
+      }
+      await expect(new PostgresConsoleAccountAdminStore(getTestDb()).deletePrincipal(deletion)).rejects.toThrow('BYPASSRLS');
+      const accounts = new PostgresConsoleAccountAdminStore(db);
+      expect(await accounts.deletePrincipal(deletion)).toMatchObject({ outcome: 'anonymized' });
+      expect(await db.select({ id: devices.userId }).from(devices).where(inArray(devices.userId, ids))).toEqual([{ id: peer.id }]);
+      expect(await db.select({ id: challenges.userId }).from(challenges).where(inArray(challenges.userId, ids))).toEqual([{ id: peer.id }]);
+    } finally {
+      await db.delete(userAdminRoles).where(eq(userAdminRoles.userId, peer.id));
+      await db.delete(users).where(inArray(users.id, ids));
+    }
   });
 
   it('commits a signed wrong choice even with a reused key and purges only the owner’s challenges', async () => {

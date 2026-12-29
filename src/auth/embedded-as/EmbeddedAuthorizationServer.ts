@@ -310,6 +310,8 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
 
   private readonly methods: readonly IAuthMethod[];
   readonly accountLinks: import('./accountLink.js').AccountLinkRegistry;
+  // The console is composed after the AS. Resolve its login services at request time.
+  companionLogin?: import('./CompanionLogin.js').CompanionLogin;
   private readonly storage: IAuthStorageLayer;
   private readonly mcpPath: string;
   private readonly keyFilePath: string;
@@ -572,6 +574,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
     // earlier instanceof-checks-per-method dispatch — the AS no longer
     // needs to know which concrete method classes are active.
     const contributeDeps = {
+      companionLogin: () => this.companionLogin,
       accountLinks: this.accountLinks,
       storage: this.storage,
       ensureInitialized: () => this.ensureInitialized().then((s) => ({
@@ -1171,6 +1174,7 @@ export class EmbeddedAuthorizationServer implements IAuthProvider {
     // keeps the createRouter() catch-all from constructing per-request and
     // avoids reaching into private members from a free function.
     const interactionMiddleware = createInteractionRouter({
+      companionLogin: () => this.companionLogin,
       provider,
       methods: this.methods,
       storage: this.storage,
