@@ -228,6 +228,8 @@ type PolicyDeps = Omit<EvaluatePermissionDeps, 'permissionPromptLimiter'>;
 
 export interface PermissionOutcome {
   decision: 'allow' | 'deny' | 'ask';
+  /** External denials are final. Only an ask can be satisfied with a grant. */
+  denialKind?: 'hard';
   classification: ToolClassificationResult;
   ownership?: OwnershipDecision;
   elements: ActiveElement[];
@@ -246,12 +248,12 @@ export async function decidePermission(
 ): Promise<PermissionOutcome> {
   const classification = deps.classifyTool(toolName, input);
   if (classification.behavior === 'deny') {
-    return { classification, elements: [], decision: 'deny', reason: classification.reason };
+    return { classification, elements: [], decision: 'deny', denialKind: 'hard', reason: classification.reason };
   }
 
   const ownership = await evaluateOwnershipStage(deps.ownershipPolicy, toolName, input, context);
   if (ownership?.behavior === 'deny') {
-    return { classification, ownership, elements: [], decision: 'deny', reason: ownership.reason };
+    return { classification, ownership, elements: [], decision: 'deny', denialKind: 'hard', reason: ownership.reason };
   }
   if (classification.gatekeeperEssential && ownership?.behavior !== 'confirm') {
     return { classification, elements: [], decision: 'allow' };
@@ -261,7 +263,7 @@ export async function decidePermission(
   const elementDecision = deps.evaluateCliToolPolicy(toolName, input, elements);
   const result = { classification, ownership, elements, elementDecision };
   if (elementDecision.behavior === 'deny') {
-    return { ...result, decision: 'deny', reason: elementDecision.message };
+    return { ...result, decision: 'deny', denialKind: 'hard', reason: elementDecision.message };
   }
   if (ownership?.behavior === 'confirm') {
     return { ...result, decision: 'ask', reason: ownership.reason, policySource: ownership.policySource };

@@ -124,6 +124,32 @@ describe('hosted verified hook authority and durable approvals', () => {
     await scan(f.stateDir);
     expect(JSON.stringify(f.store.audits)).not.toContain('PRIVATE_BODY_SENTINEL');
   });
+  it.each(['grant', 'peer', 'unavailable'] as const)('leaves the grant unused when the %s policy changes at redemption', async change => {
+    const { bound } = await f.issue(undefined, 'codex');
+    const { userId } = bound;
+    const sid = await f.connect(userId, 'codex', 'ask');
+    const peer = await f.connect(userId, 'codex', 'allow');
+    const approvals = new ConfirmationSessionApprovalStore(binding => f.confirmationStore(binding.userId, binding.sessionId));
+    const service = new ApprovalService({ runtimeStore: f.runtime, approvalStore: approvals });
+    await f.service.evaluate(bound, input, false);
+    const [pending] = await approvals.list(userId, sid);
+    const req = { consoleAuthentication: { userId }, consoleContext: { correlationId: randomUUID() }, body: { scope: 'once' } } as ConsoleRequest;
+    expect((await service.decide(req, sid, pending.requestId, 'approved')).status).toBe(200);
+
+    const claim = f.store.claimApprovals.bind(f.store);
+    const redemption = jest.spyOn(f.store, 'claimApprovals').mockImplementationOnce((...args) => {
+      const key = userId + ':' + (change === 'peer' ? peer : sid);
+      if (change === 'unavailable') f.policy.delete(key);
+      else f.policy.set(key, hookPolicy('deny'));
+      return claim(...args);
+    });
+    expect((await f.service.evaluate(bound, input, false)).status).toBe(503);
+    expect(redemption).toHaveBeenCalledTimes(1);
+    expect(f.store.claims.size).toBe(0);
+    expect(f.store.audits.some(audit => audit.decision === 'allow')).toBe(false);
+    expect(await approvals.find(userId, sid, pending.requestId)).toMatchObject({ consumed: false });
+  });
+
   it('consumes an approval at most once across concurrent retries and rejects changed input or credential binding', async () => {
     const a = await f.issue(undefined, 'codex'), sid = await f.connect(a.bound.userId, 'codex', 'ask');
     const requested = await f.approvals.prepare(a.bound, sid, input, hookPolicy('ask'));
@@ -134,7 +160,8 @@ describe('hosted verified hook authority and durable approvals', () => {
     expect((await f.approvals.prepare(a.bound, sid, { ...input, input: { command: 'DIFFERENT' } }, hookPolicy('ask'))).allowed).toBe(false);
     expect((await f.approvals.prepare({ ...a.bound, version: 2 }, sid, input, hookPolicy('ask'))).allowed).toBe(false);
     const prepared = await f.approvals.prepare(a.bound, sid, input, hookPolicy('ask'));
-    const retried = await Promise.all(Array.from({ length: 4 }, () => f.store.claimApprovals(a.bound, [prepared.grant!])));
+    const check = { snapshots: new Map([[sid, hookPolicy('ask')]]), reader: f.service.options.policy };
+    const retried = await Promise.all(Array.from({ length: 4 }, () => f.store.claimApprovals(a.bound, [prepared.grant!], check)));
     expect(retried.filter(Boolean)).toHaveLength(1);
   });
   it.each(['Write', 'Edit', 'NotebookEdit'])('%s approvals persist only HMAC metadata even for native raw file bodies', async tool_name => {

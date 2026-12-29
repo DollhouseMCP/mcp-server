@@ -564,6 +564,20 @@ verify_challenge: CREATE AUTO_APPROVE override"
         expect(decision.policySource).toBe('element_policy');
       });
 
+      it('distinguishes a reviewable local read denial from independent hard restrictions', () => {
+        const operation = 'list_elements';
+        const denied = { type: 'persona', name: 'review', metadata: { name: 'review', gatekeeper: { deny: [operation] } } };
+        const scope = { type: 'skill', name: 'scope', metadata: { name: 'scope',
+          gatekeeper: { scopeRestrictions: { blockedTypes: ['skill'] } } } };
+        const evaluate = (activeElements: ActiveElement[]) => gatekeeper.enforce({
+          operation, endpoint: 'READ', elementType: 'skill', activeElements,
+        }, BASE_OPERATION_REGISTRY);
+        expect(evaluate([denied])).toMatchObject({ allowed: false, denialKind: 'discretionary_local_read' });
+        for (const elements of [[scope], [denied, scope], [scope, denied], [{ ...denied, type: 'agent' }]]) {
+          expect(evaluate(elements)).toMatchObject({ allowed: false, denialKind: 'hard' });
+        }
+      });
+
       it('should auto-approve operations allowed by active element', () => {
         const activeElements: ActiveElement[] = [
           {

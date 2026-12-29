@@ -732,6 +732,52 @@ describe('ToolClassification', () => {
     });
   });
 
+  describe('external policy precedence (#3595)', () => {
+    function element(name: string, rules: { allowPatterns?: string[]; confirmPatterns?: string[]; denyPatterns?: string[] }): ActiveElement {
+      return { type: 'skill', name, metadata: { name, gatekeeper: { externalRestrictions: { description: name, ...rules } } } };
+    }
+    const review = element('review', { confirmPatterns: ['Read'] });
+    const miss = element('limited', { allowPatterns: ['Grep'] });
+    const mixed = element('mixed', { confirmPatterns: ['Read'], allowPatterns: ['Glob'] });
+    const hit = element('matching', { confirmPatterns: ['Read'], allowPatterns: ['Read'] });
+    const deny = element('block', { denyPatterns: ['Read'] });
+    const neutral = element('neutral', {});
+
+    it.each([
+      { rules: [review, miss, neutral], behavior: 'deny', reason: 'allowlists' },
+      { rules: [mixed, review, neutral], behavior: 'deny', reason: 'allowlists' },
+      { rules: [mixed, miss, review], behavior: 'deny', reason: 'allowlists' },
+      { rules: [review, miss, hit], behavior: 'confirm', reason: 'matching' },
+      { rules: [review, deny, hit], behavior: 'deny', reason: 'block' },
+    ])('resolves every ordering of $rules to $behavior', ({ rules: [a, b, c], behavior, reason }) => {
+      const orders = [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]];
+      const decisions = orders.map(order => {
+        const result = evaluateCliToolPolicy('Read', {}, order);
+        expect(policyCtx(result).evaluatedElements).toHaveLength(order.length);
+        expect(result.behavior).toBe(behavior);
+        expect(result.message).toContain(reason);
+        if (behavior === 'deny') expect(result.confirmSource).toBeUndefined();
+        return [result.behavior, result.message, result.confirmSource];
+      });
+      expect(decisions).toEqual(orders.map(() => decisions[0]));
+    });
+
+    it('checks an isolated confirming element’s own required allowlist', () => {
+      expect(evaluateCliToolPolicy('Read', {}, [mixed])).toMatchObject({ behavior: 'deny' });
+    });
+
+    it('enforces AQL scope even when an external allow and confirmation both match', () => {
+      const tool = 'mcp__dollhousemcp__mcp_aql_read';
+      const ask = element('ask', { confirmPatterns: [tool], allowPatterns: [tool] });
+      const scope = { type: 'skill', name: 'scope', metadata: { name: 'scope',
+        gatekeeper: { scopeRestrictions: { allowedTypes: ['persona'] } } } };
+      for (const order of [[ask, scope], [scope, ask]]) {
+        const result = evaluateCliToolPolicy(tool, { operation: 'list_elements', params: { element_type: 'skills' } }, order);
+        expect(result).toMatchObject({ behavior: 'deny', message: expect.stringContaining('scope restrictions') });
+      }
+    });
+  });
+
   describe('evaluateCliToolPolicy — confirmPatterns (Issue #1660)', () => {
     it('should return confirm when command matches confirmPattern', () => {
       const elements: ActiveElement[] = [{

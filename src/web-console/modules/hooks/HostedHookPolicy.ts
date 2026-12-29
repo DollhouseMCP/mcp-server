@@ -53,7 +53,9 @@ export class CanonicalHostedHookPolicyReader implements HostedHookPolicyReader {
       seen.add(key);
       const element = await store.findByName(userId, type, name);
       if (!element || element.validationStatus === 'invalid') throw new Error('An active policy element is unavailable');
-      result.push({ type: singular, name: element.name, metadata: { ...element.metadata, name: element.name } });
+      result.push({ type: singular, name: element.name, metadata: {
+        ...element.metadata, name: element.name, policyRevision: element.contentHash ?? element.version,
+      } });
       pending.push(...ensembleReferences(singular, element.metadata.elements, ref.depth));
     });
     return result;

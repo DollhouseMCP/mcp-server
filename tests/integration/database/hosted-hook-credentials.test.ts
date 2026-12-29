@@ -9,7 +9,9 @@ import { ConfirmationSessionApprovalStore } from '../../../src/web-console/modul
 import { randomUUID } from 'node:crypto';
 import { getTestDb, getTestAdminDb, ensureTestUser, ensureTestUserB, isDatabaseAvailable, closeTestDb } from './test-db-helpers.js';
 import { withUserContext } from '../../../src/database/rls.js';
-import { hookCredentials, hookDecisions } from '../../../src/database/schema/hookCredentials.js';
+import { hookApprovalConsumptions, hookCredentials, hookDecisions } from '../../../src/database/schema/hookCredentials.js';
+import { hookPolicyRevision, type HookApprovalGrant, type HookPolicyCheck } from '../../../src/web-console/modules/hooks/HookApprovalGrant.js';
+import { hookPolicy } from '../../helpers/hostedHookFixture.js';
 import { PostgresHookStore } from '../../../src/web-console/modules/hooks/PostgresHookStore.js';
 import { parseListQuery } from '../../../src/web-console/modules/audit/AuditBrowse.js';
 import { PostgresApprovalAuditQuery } from '../../../src/web-console/modules/audit/PostgresProductionAuditQueries.js';
@@ -22,10 +24,17 @@ describe('PostgreSQL hosted hook credentials, RLS, quotas and audit', () => {
   let available = false, a: string, b: string, store: PostgresHookStore;
   const owned: string[] = [], ownedSessions: string[] = [];
   const resolver = new StaticAuditHmacKeyResolver('77'.repeat(32));
+  function grantFor(state: DatabaseConfirmationStore, record: CliApprovalRecord): HookApprovalGrant {
+    return { sessionId: state.getSessionId(), approvalId: record.requestId,
+      inputHash: record.toolInputHash, policyRevision: hookPolicyRevision([]) };
+  }
+  function unchanged(...grants: HookApprovalGrant[]): HookPolicyCheck {
+    return { snapshots: new Map(grants.map(grant => [grant.sessionId, []])), reader: { load: async () => [] } };
+  }
   function approval(): CliApprovalRecord { return { requestId: 'cli-' + randomUUID(), toolName: 'Bash', toolInputDigest: { input_hash: 'fixture:hash' }, toolInputHash: 'fixture:hash',
     riskLevel: 'high', riskScore: 100, irreversible: false, requestedAt: new Date().toISOString(), approvedAt: new Date().toISOString(), consumed: false,
     scope: 'single', allowedScopes: ['single'], denyReason: 'Fixture only', policySource: 'hosted_hook', ttlMs: 300000 }; }
-  async function confirmation(sid = randomUUID(), user = a) {
+  async function confirmation(sid: string = randomUUID(), user = a) {
     const value = new DatabaseConfirmationStore(getTestAdminDb(), user, sid, resolver); await value.initialize(); ownedSessions.push(sid); return value;
   }
   beforeAll(async () => {
@@ -145,8 +154,8 @@ describe('PostgreSQL hosted hook credentials, RLS, quotas and audit', () => {
     expect(await store.verify('Bearer ' + issued.token)).toBeNull();
     expect(await store.verify('Bearer ' + rotated!.token)).not.toBeNull();
     const state = await confirmation(), record = approval(); state.saveCliApproval(record.requestId, record); await state.persist();
-    const c = (await store.verify('Bearer ' + rotated!.token))!, grant = { sessionId: state.getSessionId(), approvalId: record.requestId, inputHash: record.toolInputHash };
-    expect((await Promise.all(Array.from({ length: 8 }, () => store.claimApprovals(c, [grant])))).filter(Boolean)).toHaveLength(1);
+    const c = (await store.verify('Bearer ' + rotated!.token))!, grant = grantFor(state, record);
+    expect((await Promise.all(Array.from({ length: 8 }, () => store.claimApprovals(c, [grant], unchanged(grant))))).filter(Boolean)).toHaveLength(1);
     await store.revoke(a, issued.credential.id); expect(await store.verify('Bearer ' + rotated!.token)).toBeNull();
     const exp = await store.issue(a, input); owned.push(exp.credential.id);
     await getTestAdminDb().execute(sql`UPDATE hook_credentials SET created_at = NOW() - interval '2 days', expires_at = NOW() - interval '1 day' WHERE id = ${exp.credential.id}`);
@@ -189,18 +198,45 @@ describe('PostgreSQL hosted hook credentials, RLS, quotas and audit', () => {
     const c = (await store.verify('Bearer ' + issued.token))!;
     const left = await confirmation(), right = await confirmation(), one = approval(), two = approval();
     left.saveCliApproval(one.requestId, one); right.saveCliApproval(two.requestId, two); await Promise.all([left.persist(), right.persist()]);
-    const l = { sessionId: left.getSessionId(), approvalId: one.requestId, inputHash: one.toolInputHash };
-    const r = { sessionId: right.getSessionId(), approvalId: two.requestId, inputHash: two.toolInputHash };
-    expect(await store.claimApprovals(c, [l])).toBe(true);
+    const l = grantFor(left, one), r = grantFor(right, two);
+    expect(await store.claimApprovals(c, [l], unchanged(l))).toBe(true);
     // Simulate a stale external snapshot replay: the permanent consumption
     // receipt must still prevent reuse and roll back the OTHER union claim.
     await getTestAdminDb().update(sessions).set({ cliApprovals: [[one.requestId, one]] }).where(and(eq(sessions.userId, a), eq(sessions.sessionId, left.getSessionId())));
-    expect(await store.claimApprovals(c, [l, r])).toBe(false);
-    expect(await store.claimApprovals(c, [r])).toBe(true);
+    expect(await store.claimApprovals(c, [l, r], unchanged(l, r))).toBe(false);
+    expect(await store.claimApprovals(c, [r], unchanged(r))).toBe(true);
     const third = await confirmation(), extra = approval(); third.saveCliApproval(extra.requestId, extra); await third.persist();
-    const g = { sessionId: third.getSessionId(), approvalId: extra.requestId, inputHash: extra.toolInputHash };
-    await expect(store.claimApprovals(c, [g], { id: randomUUID(), userId: a, credentialId: c.id, installationId: c.installationId, toolName: '', inputHash: 'fixture', decision: 'allow', reasonCode: 'policy', sessionIds: [g.sessionId], createdAt: new Date() })).rejects.toThrow();
-    expect(await store.claimApprovals(c, [g])).toBe(true);
+    const g = grantFor(third, extra);
+    await expect(store.claimApprovals(c, [g], unchanged(g), { id: randomUUID(), userId: a, credentialId: c.id, installationId: c.installationId, toolName: '', inputHash: 'fixture', decision: 'allow', reasonCode: 'policy', sessionIds: [g.sessionId], createdAt: new Date() })).rejects.toThrow();
+    expect(await store.claimApprovals(c, [g], unchanged(g))).toBe(true);
+  });
+  it('rejects a prepared grant under a changed policy without a receipt, consumption or allow audit', async () => {
+    if (!available) return;
+    const issued = await store.issue(a, parseHookCredentialInput({ hostPlatform: 'codex' }));
+    owned.push(issued.credential.id);
+    const credential = (await store.verify('Bearer ' + issued.token))!;
+    const state = await confirmation(), sid = state.getSessionId();
+    const approvals = new HostedHookApprovals({ auditHmac: resolver,
+      confirmationStore: (user, session) => new DatabaseConfirmationStore(getTestAdminDb(), user, session, resolver) });
+    const input = { tool_name: 'Bash', input: { command: 'make deploy' } };
+    const policy = hookPolicy('ask');
+    const pending = await approvals.prepare(credential, sid, input, policy);
+    const consoleStore = new ConfirmationSessionApprovalStore(({ userId, sessionId }) =>
+      new DatabaseConfirmationStore(getTestAdminDb(), userId, sessionId, resolver));
+    const record = (await consoleStore.find(a, sid, pending.approvalId!))!;
+    await consoleStore.save(a, sid, record.requestId, { ...record, approvedAt: new Date().toISOString() });
+    const { grant } = await approvals.prepare(credential, sid, input, policy);
+    expect(grant).toBeDefined();
+    const audit = { id: randomUUID(), userId: a, credentialId: credential.id, installationId: credential.installationId,
+      toolName: input.tool_name, inputHash: 'fixture', decision: 'allow' as const, reasonCode: 'policy' as const, sessionIds: [sid], createdAt: new Date() };
+    const load = jest.fn<HookPolicyCheck['reader']['load']>().mockResolvedValue(hookPolicy('deny'));
+    const check = { snapshots: new Map([[sid, policy]]), reader: { load } };
+    expect(await store.claimApprovals(credential, [grant!], check, audit)).toBe(false);
+    expect(load).toHaveBeenCalledWith(a, sid);
+    expect((await consoleStore.find(a, sid, record.requestId))?.consumed).toBe(false);
+    expect(await getTestAdminDb().select().from(hookApprovalConsumptions)
+      .where(eq(hookApprovalConsumptions.approvalId, record.requestId))).toHaveLength(0);
+    expect(await getTestAdminDb().select().from(hookDecisions).where(eq(hookDecisions.id, audit.id))).toHaveLength(0);
   });
   it('loads the exact user/session pair even through a system-role store when session names coincide', async () => {
     if (!available) return;

@@ -74,6 +74,8 @@ export enum GatekeeperErrorCode {
  * Indicates whether an operation is allowed and what actions are needed.
  */
 export interface GatekeeperDecision {
+  /** Policy eligibility only. A discretionary denial still requires local operator review. */
+  denialKind?: 'hard' | 'discretionary_local_read';
   /** Whether the operation is allowed to proceed */
   allowed: boolean;
   /** Permission level determined for this operation */
@@ -135,8 +137,7 @@ export interface ElementGatekeeperPolicy {
     /** Patterns to deny for external tool operations */
     denyPatterns?: string[];
     /** Patterns requiring human approval before execution (Issue #1660).
-     *  Evaluated after denyPatterns, before allowPatterns.
-     *  Deny always takes precedence over confirm. */
+     *  Explicit denies and required allowlist misses always take precedence. */
     confirmPatterns?: string[];
     /** When defined, only tools matching at least one pattern are permitted (allowlist mode).
      *  Deny always takes precedence over allow. Across elements, allows are unioned. */
@@ -233,7 +234,7 @@ export interface CliApprovalRecord {
   denyReason: string;
   /** Which policy source triggered the approval requirement */
   policySource?: string;
-  /** Per-record TTL in milliseconds (overrides default 300s) */
+  /** Use-time TTL in milliseconds from requestedAt, including time spent pending. */
   ttlMs?: number;
 }
 

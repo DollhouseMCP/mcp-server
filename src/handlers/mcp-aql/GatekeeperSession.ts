@@ -414,7 +414,7 @@ export class GatekeeperSession {
     }
     // Clamp ttlMs to valid bounds (1s-24h) if provided
     const clampedTtl = ttlMs == null
-      ? undefined
+      ? DEFAULT_APPROVAL_TTL_MS
       : Math.max(MIN_APPROVAL_TTL_MS, Math.min(MAX_APPROVAL_TTL_MS, ttlMs));
     const record: CliApprovalRecord = {
       ...(args.entry_point ? { entry_point: args.entry_point } : {}),
@@ -622,7 +622,8 @@ export class GatekeeperSession {
     if (!match || match.scope !== 'single' || options.consume === false) {
       return match;
     }
-    return this.commitCliDecision(match, { ...match, consumed: true });
+    const consumed = await this.commitCliDecision(match, { ...match, consumed: true });
+    return consumed && withinApprovalTtl(consumed, Date.now()) ? consumed : undefined;
   }
 
   private async refreshPendingDecisions(toolName: string, store: IConfirmationStore): Promise<void> {
@@ -694,8 +695,9 @@ export class GatekeeperSession {
   }
 
   private markExpiredIfStale(record: CliApprovalRecord, now: number): boolean {
-    if (!isPendingCliApproval(record) || approvalAge(record, now) <= approvalTtl(record)) return false;
-    const expiredAt = new Date(recordedExpiryTime(record)).toISOString();
+    if (!isPendingCliApproval(record) || withinApprovalTtl(record, now)) return false;
+    const deadline = Date.parse(record.requestedAt) + approvalTtl(record);
+    const expiredAt = new Date(Number.isFinite(deadline) && deadline <= now ? deadline : now).toISOString();
     this.localCliInputs.delete(record);
     // A synchronous sweep cannot know whether another replica already approved
     // the request. Keep expiry local until the next durable decision refresh.
@@ -729,7 +731,7 @@ export class GatekeeperSession {
   private evictConsumedIfStale(key: string, record: CliApprovalRecord, now: number): void {
     // Evict consumed single-use approvals (#1782), but preserve terminal
     // states so decision retries return stable results.
-    if (record.consumed && approvalAge(record, now) > approvalTtl(record)) {
+    if (record.consumed && !withinApprovalTtl(record, now)) {
       this.state.cliApprovals.delete(key);
       if (this.confirmationStore) {
         this.confirmationStore.deleteCliApproval(record.requestId);
@@ -807,7 +809,7 @@ function isPendingCliApproval(record: CliApprovalRecord): boolean {
 function isUsableCliApproval(record: CliApprovalRecord): boolean {
   const scopes = effectiveCliApprovalScopes(record) ?? ['single', 'tool_session'];
   return scopes.includes(record.scope) && Boolean(record.approvedAt) && !record.consumed &&
-    !record.deniedAt && !record.expiredAt && !record.cancelledAt;
+    !record.deniedAt && !record.expiredAt && !record.cancelledAt && withinApprovalTtl(record, Date.now());
 }
 
 function matchesPolicy(record: CliApprovalRecord, options: CliMatchOptions): boolean {
@@ -818,17 +820,17 @@ function isPurgeableTerminalCliApproval(record: CliApprovalRecord): boolean {
   return Boolean(record.deniedAt || record.expiredAt || record.cancelledAt);
 }
 
-function recordedExpiryTime(record: CliApprovalRecord): number {
-  return new Date(record.requestedAt).getTime() + approvalTtl(record);
+/** Approval never restarts the request clock. Check on every use, even between sweeps. */
+function withinApprovalTtl(record: CliApprovalRecord, now: number): boolean {
+  const requested = Date.parse(record.requestedAt);
+  const ttl = approvalTtl(record);
+  return Number.isFinite(requested) && requested <= now && Number.isFinite(ttl) &&
+    ttl > 0 && ttl <= MAX_APPROVAL_TTL_MS && now < requested + ttl;
 }
 
 function terminalTime(record: CliApprovalRecord): number {
   const timestamp = record.deniedAt ?? record.expiredAt ?? record.cancelledAt ?? record.requestedAt;
   return new Date(timestamp).getTime();
-}
-
-function approvalAge(record: CliApprovalRecord, now: number): number {
-  return now - new Date(record.requestedAt).getTime();
 }
 
 function approvalTtl(record: CliApprovalRecord): number {

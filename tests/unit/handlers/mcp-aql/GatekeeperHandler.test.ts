@@ -127,6 +127,7 @@ describe('Effective tool policy across entry points', () => {
   const read = { tool_name: 'Read', input: { file_path: 'notes.txt' } };
   it.each([
     { rules: { denyPatterns: ['Read'] }, effective: 'deny', stage: 'element_policy', hook: 'deny' },
+    { rules: { confirmPatterns: ['Read'], allowPatterns: ['Glob'] }, effective: 'deny', stage: 'element_policy', hook: 'deny' },
     { rules: { confirmPatterns: ['Read'] }, effective: 'confirm', stage: 'approval_required', hook: 'ask' },
     { rules: {}, effective: 'allow', stage: 'static_classification', hook: 'allow' },
   ])('applies $effective to a static read', async ({ rules, effective, stage, hook }) => {
@@ -136,7 +137,8 @@ describe('Effective tool policy across entry points', () => {
       gatekeeper: { externalRestrictions: { description: 'read guard', ...rules } } } }];
     f.collect.mockResolvedValue(elements);
     await expect(f.handler.dispatch('getEffectiveCliPolicies', { tool_name: read.tool_name, tool_input: read.input }))
-      .resolves.toMatchObject({ evaluation: { staticClassification: { behavior: 'allow' }, finalBehavior: effective } });
+      .resolves.toMatchObject({ evaluation: { staticClassification: { behavior: 'allow' }, finalBehavior: effective,
+        denialKind: effective === 'deny' ? 'hard' : undefined } });
     await expect(evaluateHostedHookPolicy(read, elements)).resolves.toMatchObject({ decision: hook });
     await expect(f.handler.dispatch('evaluatePermission', { ...read, platform: 'antigravity' }))
       .resolves.toMatchObject({ decision: hook });
