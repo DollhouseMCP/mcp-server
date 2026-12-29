@@ -88,5 +88,13 @@ export async function compactResponse(event, requestPeer) {
 }
 
 if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
-  process.stdout.write(await compactResponse(input()));
+  let response;
+  try {
+    const event = await input();
+    response = await compactResponse(event);
+  } catch {
+    // Malformed or oversized stdin must not expose the event in a diagnostic.
+    response = output(STALE);
+  }
+  process.stdout.write(response);
 }

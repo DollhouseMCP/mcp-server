@@ -315,6 +315,18 @@ describe('permissionHooks', () => {
       expect(getPermissionHookStatus(tempHome, 'claude-code').installed).toBe(false);
     });
 
+    it('uninstalls Claude hooks and preserves a corrupt legacy marker', async () => {
+      const options = { homeDir: tempHome };
+      const { settingsPath, markerPath } = await installPermissionHook('claude-code', options);
+      const legacy = getPermissionHookMarkerPath(tempHome);
+      await writeFile(legacy, '{"host":');
+
+      await expect(uninstallClaudeCodePermissionHook(options)).resolves.toEqual({ removed: true, settingsPath });
+      expect(JSON.parse(await readFile(settingsPath!, 'utf8')).hooks).toEqual({});
+      await expect(stat(markerPath!)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await readFile(legacy, 'utf8')).toBe('{"host":');
+    });
+
     it('leaves unsupported Claude hook structures untouched', async () => {
       const settings = join(tempHome, '.claude', 'settings.json');
       const original = JSON.stringify({ hooks: { SessionStart: { command: 'custom' } } });

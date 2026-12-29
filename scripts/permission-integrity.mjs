@@ -28,7 +28,8 @@ function consume(bytes, state, parse) {
 // Read a bounded tail independently of the integrity collector's cursor.
 export async function latestCompactBoundary(path, sessionId) {
   return withTranscript(path, async (file, info) => {
-    if (info.uid !== process.getuid?.() || info.nlink !== 1 || (info.mode & 0o022)) return null;
+    if (info.nlink !== 1) return null;
+    if (typeof process.getuid === 'function' && (info.uid !== process.getuid() || (info.mode & 0o022) !== 0)) return null;
     const bytes = Buffer.alloc(Math.min(info.size, 16 * CHUNK));
     const offset = info.size - bytes.length;
     const { bytesRead } = await file.read(bytes, 0, bytes.length, offset);

@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from '@jest/globals';
-import { appendFileSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync,
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, chmodSync, linkSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync,
   statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { auditTranscript, collectIntegrity } from '../../../scripts/permission-integrity.mjs';
+import { auditTranscript, collectIntegrity, latestCompactBoundary } from '../../../scripts/permission-integrity.mjs';
 import { signatureHeader } from '../../../scripts/permission-integrity-claude.mjs';
 import { warningKeys } from '../../../scripts/permission-integrity-signals.mjs';
 import { anomalyKeys, integrityWarning, parseModelIntegrity } from '../../../src/utils/modelIntegrity.js';
@@ -54,6 +55,29 @@ describe('model integrity metadata projection and incremental checkpoints', () =
   const append = (...events: unknown[]) => appendFileSync(file, events.map(e => JSON.stringify(e) + '\n').join(''));
   const collect = (path = file, host = 'claude_code') => collectIntegrity(host, { session_id: secret, transcript_path: path }, state);
   const disk = () => readFileSync(join(state, readdirSync(state)[0]), 'utf8');
+
+  it('reads a compact boundary without getuid but still rejects hard-linked transcripts', async () => {
+    const sessionId = randomUUID();
+    const uuid = randomUUID();
+    append({ type: 'system', subtype: 'compact_boundary', sessionId, uuid });
+    chmodSync(file, 0o666); // Writable Windows files do not have POSIX permission bits.
+    const getuid = process.getuid;
+    try {
+      delete process.getuid;
+      expect(await latestCompactBoundary(file, sessionId)).toBe(uuid);
+      linkSync(file, join(dir, 'alias.jsonl'));
+      expect(await latestCompactBoundary(file, sessionId)).toBeNull();
+    } finally {
+      if (getuid) process.getuid = getuid;
+    }
+  });
+
+  itPosix('rejects a group-writable compact transcript', async () => {
+    const sessionId = randomUUID();
+    append({ type: 'system', subtype: 'compact_boundary', sessionId, uuid: randomUUID() });
+    chmodSync(file, 0o620);
+    expect(await latestCompactBoundary(file, sessionId)).toBeNull();
+  });
 
   itPosix('rewinds partial records, counts current or delayed usage once, and projects only bounded metadata', async () => {
     append({ type: 'atis-latch', atis: rawArm }, { type: 'user', message: { content: secret } }, request(1));

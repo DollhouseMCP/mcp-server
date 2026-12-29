@@ -175,10 +175,12 @@ describePosix('Claude SessionStart compact recovery', () => {
   });
 
   it('runs the installed command without authority and contains all diagnostics', async () => {
-    const run = () => execFileSync('sh', ['-c', command], { input: JSON.stringify(payload()), env: process.env, encoding: 'utf8' });
+    const run = (input = JSON.stringify(payload())) => execFileSync('sh', ['-c', command], { input, env: process.env, encoding: 'utf8' });
     const result = run();
     expect(parse(result).additionalContext).toContain('stale context');
     expect(result).not.toContain(secret);
+    expect(run(secret)).toBe(result);
+    expect(run(' '.repeat(64 * 1024) + '{}')).toBe(result);
     await save();
     await writeFile(join(hookPresenceRoot(runDir), name), secret);
     expect(run()).toBe(result);

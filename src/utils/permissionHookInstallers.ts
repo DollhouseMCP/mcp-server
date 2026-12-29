@@ -135,7 +135,7 @@ function isEntry(value: unknown): value is HookEntry {
 }
 
 function claudeEntries(root: Record<string, unknown[]>, event: string): HookEntry[] {
-  const entries = root[event] === undefined ? [] : root[event];
+  const entries = root[event] ?? [];
   if (!Array.isArray(entries) || !entries.every(isEntry)) throw new Error(`Invalid Claude ${event} hook settings`);
   return entries;
 }
@@ -217,8 +217,15 @@ export async function uninstallClaudeCodePermissionHook(options: InstallPermissi
   const { changed } = await mergeClaudeSettings(home, 'uninstall');
   await rm(getPermissionHookMarkerPath(home, 'claude-code'), { force: true });
   const legacy = getPermissionHookMarkerPath(home);
-  const marker = JSON.parse(await readOptionalUtf8(legacy, '{}'));
-  if (marker?.host === 'claude-code' && marker.settingsPath === settingsPath) await rm(legacy, { force: true });
+  const raw = await readOptionalUtf8(legacy, '{}');
+  let marker: unknown;
+  try {
+    marker = JSON.parse(raw);
+  } catch {
+    // Keep a corrupt marker since we cannot verify which installation owns it.
+    return { removed: changed, settingsPath };
+  }
+  if (isEntry(marker) && marker.host === 'claude-code' && marker.settingsPath === settingsPath) await rm(legacy, { force: true });
   return { removed: changed, settingsPath };
 }
 
