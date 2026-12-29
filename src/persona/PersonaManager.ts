@@ -1489,20 +1489,12 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
     // Filename is derived from name - use inherited getElementFilename() for consistent normalization
     const filename = this.getElementFilename(metadata.name);
 
-    // Fix #912: Prefer explicit format_version marker, fall back to instructions-presence check
+    // An explicit empty field still separates reference material from directives.
     delete (metadata as any).format_version;  // Strip marker from runtime metadata
     const metadataInstructions = metadata.instructions;
-    let instructions: string;
-    let content: string;
-    if (metadataInstructions) {
-      // v2 format: instructions from metadata, bodyText is content (reference material)
-      instructions = metadataInstructions;
-      content = bodyText;
-    } else {
-      // v1 format or direct creation: bodyText maps to instructions
-      instructions = bodyText;
-      content = '';
-    }
+    const hasInstructions = typeof metadataInstructions === 'string' || metadataInstructions === null;
+    const instructions = hasInstructions ? metadataInstructions ?? '' : bodyText;
+    const content = hasInstructions ? bodyText : '';
 
     // Strip instructions from metadata to prevent duplicate YAML keys during serialization
     const { instructions: _stripInstr, ...cleanMetadata } = metadata as any;
@@ -1536,9 +1528,7 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       metadata.unique_id = element.id;
 
       // v2.0 dual-field format: instructions in YAML frontmatter
-      if (element.instructions) {
-        metadata.instructions = element.instructions;
-      }
+      metadata.instructions = element.instructions;
 
       // Build body: content (reference material) below '---', with name heading.
       // The prepend is idempotent: an element round-trips through serialize more

@@ -1,4 +1,5 @@
 import { sequentialActivationOrder } from '../../elements/ensembles/ensembleConfiguration.js';
+import type { BaseElement } from '../../elements/BaseElement.js';
 import type { EnsembleElement, EnsembleMetadata } from '../../elements/ensembles/types.js';
 import { ElementType } from '../../portfolio/types.js';
 import { escapeRegex } from '../../security/dosProtection.js';
@@ -64,6 +65,14 @@ function wiringWarnings(metadata: EnsembleMetadata, members: EnsembleElement[]):
   return warnings;
 }
 
+function missingInstructions(type: ElementType, element: BaseElement): boolean {
+  if (type === ElementType.MEMORY || type === ElementType.ENSEMBLE) return false;
+  // PersonaManager already maps legacy bodies to instructions. A separate
+  // reference body must not hide an explicitly empty instructions field.
+  const instructions = type === ElementType.PERSONA ? element.instructions : instructionsFor(element);
+  return !instructions?.trim();
+}
+
 /** Inspect each direct reference once, without activation, recursive expansion or disclosing failure details. */
 export async function inspectEnsemble(
   metadata: EnsembleMetadata, context: ElementCrudContext, strict: boolean, blockedTypes?: ReadonlySet<string>
@@ -91,7 +100,7 @@ export async function inspectEnsemble(
       }
       const element = await manager.findByName(member.element_name);
       if (!element) errors.push('Missing member ' + label);
-      else if (type !== ElementType.MEMORY && type !== ElementType.ENSEMBLE && !instructionsFor(element)?.trim()) {
+      else if (missingInstructions(type, element)) {
         warnings.push('Empty instructions for ' + label);
       }
     } catch {

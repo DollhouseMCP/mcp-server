@@ -140,7 +140,9 @@ describe('validateElement helper', () => {
       setMembers([member('unknown', 'skill', 'primary', 10), member('absent', 'skill', 'support', 10),
         member('empty', 'persona', 'primary', 10), member('observer', 'persona', 'monitor', 10, 'conditional')]);
       mockContext.skillManager.findByName = jest.fn().mockRejectedValueOnce(new Error('confidential')).mockResolvedValue(undefined);
-      mockContext.personaManager.findByName = jest.fn().mockResolvedValueOnce({ instructions: '  ' }).mockResolvedValue({ instructions: 'Read.' });
+      mockContext.personaManager.findByName = jest.fn()
+        .mockResolvedValueOnce({ type: ElementType.PERSONA, instructions: '  ', content: 'Reference material.' })
+        .mockResolvedValue({ instructions: 'Read.' });
       const report = await review();
       expect(report).toContain('Status: Invalid');
       expect(report).toContain("Could not resolve member skill 'unknown'");
