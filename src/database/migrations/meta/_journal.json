@@ -575,6 +575,13 @@
       "when": 1798329600000,
       "tag": "0081_hook_decisions_created",
       "breakpoints": true
+    },
+    {
+      "idx": 82,
+      "version": "7",
+      "when": 1798416000000,
+      "tag": "0082_companion_dollhouse_source",
+      "breakpoints": true
     }
   ]
 }

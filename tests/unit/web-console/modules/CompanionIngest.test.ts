@@ -167,7 +167,7 @@ describe('Companion integration alerts', () => {
     const post = () => f.post().send(message).expect(200);
     const replies = await Promise.all([post(), post()]);
     const alert_id = replies[0].body.alert_id;
-    expect(replies.map(row => row.body.deduplicated).sort()).toEqual([false, true]);
+    expect(replies.map(row => row.body.deduplicated)).toEqual(expect.arrayContaining([false, true]));
     await f.post().send(event).expect(200, { accepted: true, deduplicated: true, alert_id });
     expect(f.dispatch).not.toHaveBeenCalled();
     const encrypted = { alert_id, source: event.source, created_at: expect.any(String), encrypted: true as const, encrypted_payloads };
@@ -210,7 +210,8 @@ describe('Companion integration alerts', () => {
     const mint = () => f.client.post(tokensPath).set(mobile);
     for (const invalid of [{ label: '' }, { label: 'x'.repeat(129) }, { label: '\u202Ex' }, { label: 'a\n' },
       { label: 'a\u2028b' }, { label: 'a\u2029b' }, { label: 'bridge ' + token },
-      { source_scope: 'other' }, { expires_in_days: 0 }, { expires_in_days: 366 }, { expires_in_days: 1.1 }, { user_id: 'x' }]) {
+      { source_scope: 'other' }, { source_scope: 'system' }, { expires_in_days: 0 }, { expires_in_days: 366 },
+      { expires_in_days: 1.1 }, { user_id: 'x' }]) {
       await mint().send({ label: 'Test', source_scope: 'agent', ...invalid }).expect(400);
     }
     await mint().send({ label: 'x'.repeat(1024) }).expect(413);
@@ -236,14 +237,32 @@ describe('Companion integration alerts', () => {
     expect(JSON.stringify(f.audit.mock.calls)).not.toMatch(/dhc_ing_|Bearer|private content/u);
   });
 
-  it('enforces source scope and accepts every allowed source with generic credentials', async () => {
-    await f.post().send({ ...event, source: 'generic' }).expect(403);
-    expect(f.dispatch).not.toHaveBeenCalled();
-    f.principal.sourceScope = 'generic';
-    for (const source of ['agent', 'webhook', 'zulip', 'generic']) {
-      await f.post().send({ ...event, source, event_id: source }).expect(200);
+  const sources = ['zulip', 'agent', 'webhook', 'dollhouse', 'generic'] as const;
+  it.each(sources)('mints %s credentials and enforces the scope before key lookup or delivery', async scope => {
+    const input = { label: 'Bridge', source_scope: scope };
+    await f.client.post(tokensPath).set(mobile).send(input).expect(201);
+    expect(f.tokens.mint).toHaveBeenCalledWith(f.owner, { ...input, expires_in_days: 30 });
+    f.principal.sourceScope = scope;
+    const { item } = await f.enroll();
+    for (const source of sources) {
+      const plain = { ...event, source };
+      const encrypted = { source, event_id: 'test', encrypted_payloads: [item] };
+      if (scope !== 'generic' && source !== scope) {
+        for (const body of [plain, encrypted]) {
+          await f.post().send(body).expect(403, { code: 'source_scope_mismatch' });
+        }
+        continue;
+      }
+      await f.post().send(plain).expect(200);
+      await f.post().send(encrypted).expect(200);
+      expect(f.dispatch).toHaveBeenCalledWith(f.owner, expect.objectContaining({ userInfo: expect.objectContaining({ source }) }));
+      expect(f.dispatchEncrypted).toHaveBeenCalledWith(f.owner, expect.objectContaining({ source, encrypted_payloads: [item] }));
     }
-    expect(f.dispatch).toHaveBeenCalledTimes(4);
+    const accepted = scope === 'generic' ? sources : [scope];
+    expect(f.devices.list).toHaveBeenCalledTimes(accepted.length);
+    expect(f.dispatch).toHaveBeenCalledTimes(accepted.length);
+    expect(f.dispatchEncrypted).toHaveBeenCalledTimes(accepted.length);
+    expect(f.alerts.list(f.owner).map(alert => alert.source)).toEqual(accepted.flatMap(name => [name, name]).reverse());
   });
 
   it('rejects unsupported encodings, malformed, oversized and non-strict JSON', async () => {
@@ -277,7 +296,7 @@ describe('Companion integration alerts', () => {
     const send = () => f.post().send({ ...event, ...extra, title: ' Update ' }).expect(200);
     const results = await Promise.all([send(), send()]);
     const id = results[0].body.alert_id;
-    expect(results.map(r => r.body.deduplicated).sort()).toEqual([false, true]);
+    expect(results.map(r => r.body.deduplicated)).toEqual(expect.arrayContaining([false, true]));
     for (const r of results) expect(r.body).toMatchObject({ accepted: true, alert_id: id });
     const metadata = { alert_id: id, source: event.source, title: event.title, ...extra, created_at: expect.any(String) };
     expect(f.dispatch).toHaveBeenCalledTimes(1);

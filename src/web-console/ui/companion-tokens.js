@@ -1,9 +1,10 @@
 import { del, get, post } from './api.js';
 import { button, ConsoleDataList, element } from './console-data-list.js';
+import { mountTestPush } from './companion-test-push.js';
 import { confirmDialog } from './ui-utils.js';
 
 const PATH = '/me/companion/ingest-tokens';
-const SCOPES = ['zulip', 'agent', 'webhook', 'generic'];
+const SCOPES = ['zulip', 'agent', 'webhook', 'dollhouse', 'generic'];
 const date = key => item => item[key] ? new Date(item[key]).toLocaleString() : 'Never';
 const columns = [
   { key: 'label', label: 'Label' }, { key: 'source_scope', label: 'Scope' },
@@ -104,7 +105,7 @@ function reveal(container, token, notify, dismiss) {
   title.focus();
 }
 
-export function mountCompanionTokens(host, notify) {
+export function mountCompanionTokens(host, notify, hasRoute) {
   const controller = new AbortController();
   const { signal } = controller;
   const { form, label, scope, days, submit } = mintForm();
@@ -115,7 +116,9 @@ export function mountCompanionTokens(host, notify) {
   card.append(element('h2', 'int-title', 'Companion Ingest Tokens'),
     element('p', '', 'Let a bridge send alerts to your Companion devices. Choose generic only if it needs every source.'),
     form, error);
-  host.replaceChildren(card, secret);
+  host.replaceChildren();
+  mountTestPush(host, hasRoute, signal);
+  host.append(card, secret);
 
   let revealedId;
   function dismiss() {

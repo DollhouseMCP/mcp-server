@@ -591,7 +591,12 @@ export class WebConsoleRegistrar {
     }
     return {
       companionRouter: createCompanionRouter({ auth, identity, windows, devices, approvals, ingest, challenges, gatewayLinks }),
-      companionTokens: ingest && { store: ingest.tokens, windows },
+      companionTokens: ingest && {
+        store: ingest.tokens, windows,
+        testPush: devices && companionPush?.enabled && env.DOLLHOUSE_APNS_ENVIRONMENT
+          ? { devices, environment: env.DOLLHOUSE_APNS_ENVIRONMENT, push: companionPush, alerts: ingest.alerts }
+          : undefined,
+      },
       qrLoginRouter: qrLoginRouter(challenges, windows), companionChallenges: challenges, companionPush,
     };
   }

@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';
+import { COMPANION_SOURCES } from '../../src/constants/companionSources.js';
 import { DEFAULT_HOOK_ORIGIN, HookCliError } from '../../src/utils/hookCliDevice.js';
 
-export const usage = `  dollhouse-hooks companion token mint --label LABEL --source zulip|agent|webhook|generic
+export const usage = `  dollhouse-hooks companion token mint --label LABEL --source ${COMPANION_SOURCES.join('|')}
     [--expires-days 1..365] [--quiet | --keychain [--keychain-service SERVICE]]
   dollhouse-hooks companion token list [--json]
   dollhouse-hooks companion token revoke TOKEN_ID
@@ -12,7 +13,7 @@ export const usage = `  dollhouse-hooks companion token mint --label LABEL --sou
 
 const path = '/api/v1/me/companion/ingest-tokens';
 const uuid = /^[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu;
-const sources = new Set(['zulip', 'agent', 'webhook', 'generic']);
+const sources = new Set<string>(COMPANION_SOURCES);
 const invalid = 'Invalid Companion response. Check your tokens in the Console.';
 const string = { type: 'string' } as const;
 const flag = { type: 'boolean' } as const;
@@ -98,7 +99,7 @@ function mintInput(values: Values) {
   if (!validLabel(label) || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(values.label ?? '')) {
     throw new HookCliError('Use --label with 1–128 visible characters.');
   }
-  if (!source || !sources.has(source)) throw new HookCliError('Choose --source zulip, agent, webhook or generic.');
+  if (!source || !sources.has(source)) throw new HookCliError(`Choose --source from ${COMPANION_SOURCES.join(', ')}.`);
   if (!/^[1-9]\d{0,2}$/u.test(days) || Number(days) > 365) throw new HookCliError('Use --expires-days from 1 to 365.');
   return { label, source_scope: source, expires_in_days: Number(days) };
 }

@@ -123,10 +123,12 @@ function producerAuth(options: IngestOptions, windows: CompanionAuthOptions['win
 
 type Devices = Pick<CompanionDeviceStore, 'list'>;
 
-async function activeKeys(devices: Devices, userId: string) {
+export async function activePushKeys(devices: Devices, userId: string, environment?: 'sandbox' | 'production') {
   const rows = await devices.list(userId);
-  return rows.flatMap(({ device_id, push_encryption_key: key }) => key
-    ? [{ device_id, key_id: key.key_id, alg: key.alg, public_key: key.public_key }] : []);
+  return rows.flatMap(({ device_id, apns_environment, push_encryption_key: key }) => {
+    if (!key || (environment && apns_environment !== environment)) return [];
+    return [{ device_id, key_id: key.key_id, alg: key.alg, public_key: key.public_key }];
+  });
 }
 
 const eventJson = json({
@@ -141,7 +143,7 @@ async function acceptEvent(options: IngestOptions, devices: Devices | undefined,
   }
   const encrypted = 'encrypted_payloads' in event;
   if (encrypted && !devices) return rejectRequest(res, 503, 'companion_unavailable');
-  const keys = encrypted && devices ? await activeKeys(devices, userId) : [];
+  const keys = encrypted && devices ? await activePushKeys(devices, userId) : [];
   const result = options.alerts.accept(userId, event, keys);
   if (!result) return encrypted ? rejectRequest(res, 400, 'invalid_event') : rejectRequest(res, 413, 'alert_too_large');
   if (result.push && 'encrypted' in result.push) await options.push.dispatchEncrypted(userId, result.push);
@@ -202,7 +204,7 @@ export function producerRouter(options: IngestOptions | undefined, windows: Comp
   if (options.replies) producerReplyRoutes(router, authenticate, options.replies);
   if (devices) {
     router.get('/push-keys', authenticate, async (_req, res) => {
-      res.json({ push_keys: await activeKeys(devices, res.locals.producer.userId) });
+      res.json({ push_keys: await activePushKeys(devices, res.locals.producer.userId) });
     });
   } else router.get('/push-keys', unavailable);
   registerIngestRoute(router, authenticate, options, devices);

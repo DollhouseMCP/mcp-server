@@ -75,7 +75,7 @@ function onTabActivated(event) {
 }
 
 function showCompanion() {
-  companionPanel ??= mountCompanionTokens(host.querySelector('#int-companion'), notify);
+  companionPanel ??= mountCompanionTokens(host.querySelector('#int-companion'), notify, hasRoute);
 }
 
 function closeCompanion() {
