@@ -126,7 +126,7 @@ export class ElementStorageLayer extends FileStorageLayerBase<DirScanState> {
       description: fm.description,
       version: fm.version,
       author: fm.author,
-      ...(typeof fm.category === 'string' ? { category: fm.category } : {}),
+      ...(fm.category ? { category: fm.category } : {}),
       tags: fm.tags,
       mtimeMs: meta?.mtimeMs ?? 0,
       sizeBytes: meta?.sizeBytes ?? 0,

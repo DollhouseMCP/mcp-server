@@ -419,7 +419,7 @@ function card(el) {
     <footer class="card-footer">
       <div class="card-meta">
         ${el.author ? `<span class="meta-author">${escapeHtml(el.author)}</span>` : ''}
-        ${versionMeta(el.element_version ?? el.version)}
+        ${versionMeta(str(el.element_version) ?? el.version)}
         ${el.category ? `<span class="meta-category">${escapeHtml(el.category)}</span>` : ''}
         ${el.updated_at ? `<span class="meta-date">${formatDate(el.updated_at)}</span>` : ''}
       </div>
@@ -680,7 +680,7 @@ function setHeader(el) {
   dlg.querySelector('#pf-modal-title').textContent = title(el);
   dlg.querySelector('#pf-modal-type').textContent = label;
   dlg.querySelector('#pf-modal-author').textContent = el.author || el.metadata?.author ? `by ${el.author || el.metadata.author}` : '';
-  dlg.querySelector('#pf-modal-version').textContent = versionText(el.metadata?.version ?? el.element_version ?? el.version);
+  dlg.querySelector('#pf-modal-version').textContent = versionText(str(el.metadata?.version) ?? str(el.element_version) ?? el.version);
   dlg.querySelector('#pf-modal-date').textContent = el.updated_at ? formatDate(el.updated_at) : '';
 
   // The Install action shows only for collection elements, and reflects whether
@@ -716,7 +716,7 @@ function renderModalBody() {
 // security-scan warning). The list/detail DTO carries `validation_status`.
 function validationBanner(el) {
   const status = el?.validation_status ?? el?.validationStatus;
-  if (!status || status === 'valid') return '';
+  if (!status || status === 'valid' || status === 'unknown') return '';
   const reason = el?.validation_reason ?? el?.metadata?.validation_reason;
   const reasonSuffix = reason ? ` — ${escapeHtml(reason)}` : '';
   const text = status === 'warn'

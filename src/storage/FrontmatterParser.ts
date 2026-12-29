@@ -16,6 +16,7 @@ import { elementDescription } from './elementDescription.js';
 export interface FrontmatterData {
   name: string;
   description: string;
+  category?: string;
   version: string;
   author: string;
   tags: string[];
@@ -37,7 +38,7 @@ export class FrontmatterParser {
       contentContext: elementContentContext(elementType),
     });
 
-    const data = parsed.data;
+    const { category, ...data } = parsed.data;
 
     // The index holds the stored name (canonical, or the type's one default), the same one the hydrated element carries.
     // A nameless definition is named by its filename stem, as the loader names it.
@@ -51,6 +52,7 @@ export class FrontmatterParser {
     const normalizedAuthor = typeof data.author === 'string'
       ? FrontmatterParser.normalizeText(data.author)
       : '';
+    const normalizedCategory = typeof category === 'string' ? FrontmatterParser.normalizeText(category) : '';
     const normalizedTags = Array.isArray(data.tags) && data.tags.every((t: unknown) => typeof t === 'string')
       ? (data.tags as string[])
         .map(tag => FrontmatterParser.normalizeText(tag))
@@ -61,6 +63,7 @@ export class FrontmatterParser {
       ...data,
       name: normalizedName,
       description: UnicodeValidator.normalizeProse(elementDescription(data)),
+      ...(normalizedCategory.trim() ? { category: normalizedCategory } : {}),
       version: normalizedVersion.length > 0
         ? normalizedVersion
         : '1.0.0',

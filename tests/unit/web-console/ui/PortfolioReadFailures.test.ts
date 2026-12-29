@@ -13,13 +13,14 @@ jest.unstable_mockModule('../../../../src/web-console/ui/portfolio-authoring', (
 }));
 
 let dom: JSDOM;
-let portfolio: typeof import('../../../../src/web-console/ui/portfolio');
+let portfolio: typeof import('../../../../src/web-console/ui/portfolio.js');
 const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
 
 beforeAll(async () => {
   dom = new JSDOM('<!doctype html><body><main></main></body>');
+  dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   Object.defineProperty(globalThis, 'document', { configurable: true, value: dom.window.document });
-  portfolio = await import('../../../../src/web-console/ui/portfolio');
+  portfolio = await import('../../../../src/web-console/ui/portfolio.js');
 });
 
 afterAll(() => {
@@ -57,8 +58,7 @@ describe('portfolio read failure display', () => {
     expect(get.mock.calls).toEqual([['/me/portfolio/elements'], ['/me/portfolio/elements']]);
     expect(panel.querySelector('.card-description')!.textContent).toBe('Refreshed');
     expect(panel.querySelector('#pf-summary')!.textContent).toBe('1 portfolio element');
-    get.mockResolvedValue({ status: 200, body: { metadata: { description: 'Detailed <img>' }, content: 'Body' } });
-    dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    get.mockResolvedValue({ status: 200, body: { metadata: { description: 'Detailed <img>', version: '  ' }, content: 'Body' } });
     panel.querySelector<HTMLElement>('.element-card')!.click();
     await new Promise(resolve => setImmediate(resolve));
     expect(get).toHaveBeenCalledTimes(3);
@@ -66,6 +66,23 @@ describe('portfolio read failure display', () => {
     const body = document.querySelector('#pf-modal-body')!;
     expect(body.textContent).toContain('Detailed <img>');
     expect(body.querySelector('img')).toBeNull();
+    expect(document.querySelector('#pf-modal-body .detail-validation-warn')).toBeNull();
+    expect(document.querySelector('#pf-modal-version')!.textContent).toBe('v2.3.0');
+  });
+
+  it.each(['', '  '])('uses the portfolio version for blank versions (%j) and omits warnings without a status', async blank => {
+    const panel = document.querySelector('main')!;
+    const elements = [{ name: 'Demo', type: 'skills', version: 7, element_version: blank }];
+    get.mockResolvedValue({ status: 200, body: { elements } });
+    await portfolio.init(panel, { hasRoute: () => false });
+    expect(panel.querySelector('.meta-version')?.textContent).toBe('v7');
+
+    get.mockResolvedValue({ status: 200, body: { metadata: { version: blank, description: 'Demo details' } } });
+    panel.querySelector<HTMLElement>('.element-card')!.click();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(document.querySelector('#pf-modal-body')!.textContent).toContain('Demo details');
+    expect(document.querySelector('#pf-modal-body .detail-validation-warn')).toBeNull();
+    expect(document.querySelector('#pf-modal-version')!.textContent).toBe('v7');
   });
 
   it('shows escaped failure evidence alongside survivors and clears it after a healthy refresh', async () => {
@@ -88,7 +105,6 @@ describe('portfolio read failure display', () => {
 
     const detail = '<img src=x>.md: tools.allowed[0] contains a direction mark in an identifier';
     get.mockResolvedValue({ status: 503, body: { detail, failures: [{ reason: detail }] } });
-    dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
     panel.querySelector<HTMLElement>('.element-card')!.click();
     await new Promise(resolve => setImmediate(resolve));
     expect(get).toHaveBeenLastCalledWith('/me/portfolio/elements/skills/Healthy');
