@@ -820,12 +820,13 @@ function isPurgeableTerminalCliApproval(record: CliApprovalRecord): boolean {
   return Boolean(record.deniedAt || record.expiredAt || record.cancelledAt);
 }
 
-/** Approval never restarts the request clock. Check on every use, even between sweeps. */
+/** Only a timely decision starts a separate, bounded grant window. Check on every use. */
 function withinApprovalTtl(record: CliApprovalRecord, now: number): boolean {
   const requested = Date.parse(record.requestedAt);
   const ttl = approvalTtl(record);
-  return Number.isFinite(requested) && requested <= now && Number.isFinite(ttl) &&
-    ttl > 0 && ttl <= MAX_APPROVAL_TTL_MS && now < requested + ttl;
+  if (!Number.isFinite(ttl) || ttl <= 0 || ttl > MAX_APPROVAL_TTL_MS) return false;
+  const start = record.approvedAt === undefined ? requested : Date.parse(record.approvedAt);
+  return requested <= start && start < requested + ttl && start <= now && now < start + ttl;
 }
 
 function terminalTime(record: CliApprovalRecord): number {

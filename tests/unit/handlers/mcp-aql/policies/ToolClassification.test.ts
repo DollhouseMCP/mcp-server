@@ -745,7 +745,7 @@ describe('ToolClassification', () => {
 
     it.each([
       { rules: [review, miss, neutral], behavior: 'deny', reason: 'allowlists' },
-      { rules: [mixed, review, neutral], behavior: 'deny', reason: 'allowlists' },
+      { rules: [mixed, review, neutral], behavior: 'confirm', reason: 'mixed' },
       { rules: [mixed, miss, review], behavior: 'deny', reason: 'allowlists' },
       { rules: [review, miss, hit], behavior: 'confirm', reason: 'matching' },
       { rules: [review, deny, hit], behavior: 'deny', reason: 'block' },
@@ -762,8 +762,22 @@ describe('ToolClassification', () => {
       expect(decisions).toEqual(orders.map(() => decisions[0]));
     });
 
-    it('checks an isolated confirming element’s own required allowlist', () => {
-      expect(evaluateCliToolPolicy('Read', {}, [mixed])).toMatchObject({ behavior: 'deny' });
+    it('permits review within an element while denying unlisted tools', () => {
+      expect(evaluateCliToolPolicy('Read', {}, [mixed])).toMatchObject({ behavior: 'confirm', confirmSource: 'skill:mixed' });
+      expect(evaluateCliToolPolicy('Grep', {}, [mixed])).toMatchObject({ behavior: 'deny' });
+    });
+
+    it('denies a confirmed command outside another element’s allowlist in either order', () => {
+      const deploy = element('deploy', { allowPatterns: ['Bash:npm test'], confirmPatterns: ['Bash:gh pr merge*'] });
+      const limited = element('limited', { allowPatterns: ['Bash:git status'], confirmPatterns: ['Bash:npm install*'] });
+      const input = { command: 'gh pr merge 42' };
+      expect(evaluateCliToolPolicy('Bash', input, [deploy]).behavior).toBe('confirm');
+      for (const order of [[deploy, limited], [limited, deploy]]) {
+        const result = evaluateCliToolPolicy('Bash', input, order);
+        expect(result).toMatchObject({ behavior: 'deny', message: expect.stringContaining('limited') });
+        expect(result.message).not.toContain('deploy');
+        expect(result.confirmSource).toBeUndefined();
+      }
     });
 
     it('enforces AQL scope even when an external allow and confirmation both match', () => {

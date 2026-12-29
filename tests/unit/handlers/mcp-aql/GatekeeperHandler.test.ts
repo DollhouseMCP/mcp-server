@@ -127,7 +127,8 @@ describe('Effective tool policy across entry points', () => {
   const read = { tool_name: 'Read', input: { file_path: 'notes.txt' } };
   it.each([
     { rules: { denyPatterns: ['Read'] }, effective: 'deny', stage: 'element_policy', hook: 'deny' },
-    { rules: { confirmPatterns: ['Read'], allowPatterns: ['Glob'] }, effective: 'deny', stage: 'element_policy', hook: 'deny' },
+    { rules: { confirmPatterns: ['Grep'], allowPatterns: ['Glob'] }, effective: 'deny', stage: 'element_policy', hook: 'deny' },
+    { rules: { confirmPatterns: ['Read'], allowPatterns: ['Glob'] }, effective: 'confirm', stage: 'approval_required', hook: 'ask' },
     { rules: { confirmPatterns: ['Read'] }, effective: 'confirm', stage: 'approval_required', hook: 'ask' },
     { rules: {}, effective: 'allow', stage: 'static_classification', hook: 'allow' },
   ])('applies $effective to a static read', async ({ rules, effective, stage, hook }) => {

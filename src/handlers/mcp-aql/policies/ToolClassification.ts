@@ -596,13 +596,13 @@ export function getStaticPolicyData() {
  * Collect every element's restrictions before resolving explicit denials,
  * scope and required allowlists, then confirmation and default classification.
  *
- * Union semantics: tool must match at least ONE element's allowPatterns (not all).
- * Elements without allowPatterns don't restrict.
+ * An allow match satisfies the union of allowlists. A confirmation match
+ * satisfies only the allowlist on the element that requested confirmation.
  *
  * @example
  * // Tool matches allowPatterns in element A but not B → ALLOWED (union semantics)
  * // Tool matches denyPatterns in any element → DENIED (deny always wins)
- * // Tool matches no allowPatterns but some exist → DENIED ("not in any allowlist")
+ * // No allow match and an allowlisting element does not confirm → DENIED
  * // No allowPatterns defined anywhere → Phase 1 behavior (fall through to default)
  *
  * @returns 'deny' if blocked, 'confirm' if approval is required, or 'evaluate'
@@ -646,11 +646,11 @@ export function evaluateCliToolPolicy(
   const denial = resolveExplicitDenial(restrictions, targetType, policyContext, startTime);
   if (denial) return denial;
 
-  const elementsWithAllowPatterns = restrictions.filter(rule => rule.hasAllowPatterns).map(rule => rule.label);
+  const requiredAllowlists = restrictions.filter(rule => rule.hasAllowPatterns && !rule.confirm);
   const allowed = restrictions.some(rule => rule.allow);
-  if (elementsWithAllowPatterns.length && !allowed) {
+  if (requiredAllowlists.length && !allowed) {
     if (!isAllowlistRecovery(toolName, toolInput, activeElements)) {
-      return resolveAllowlistMiss(toolName, elementsWithAllowPatterns, policyContext, startTime);
+      return resolveAllowlistMiss(toolName, requiredAllowlists.map(rule => rule.label), policyContext, startTime);
     }
     decisionChain.push('Single-operation recovery — continue to approval and server checks');
   }
@@ -669,7 +669,7 @@ export function evaluateCliToolPolicy(
   if (allowed) {
     decisionChain.push('Tool matched allowlist — fall through to default');
     logger.debug(`[CliPolicy] ${toolName}: matched allowlist, fall through to default (${elapsed(startTime)})`);
-  } else if (!elementsWithAllowPatterns.length) {
+  } else if (!requiredAllowlists.length) {
     decisionChain.push('No allowPatterns defined — fall through to default (Phase 1 behavior)');
     logger.debug(`[CliPolicy] ${toolName}: no allowPatterns defined, fall through to default (${elapsed(startTime)})`);
   }
