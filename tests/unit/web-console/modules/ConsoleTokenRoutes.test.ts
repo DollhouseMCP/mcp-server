@@ -103,8 +103,10 @@ describe('Console encrypted test notification', () => {
 
   it('omits both routes when push delivery is unavailable', async () => {
     const { client } = await fixture();
-    await client.get(keysPath).set(headers()).expect(404);
-    await client.post(sendPath).set(headers()).send({}).expect(404);
+    const keys = await client.get(keysPath).set(headers());
+    expect(keys.status).toBe(404);
+    const send = await client.post(sendPath).set(headers()).send({});
+    expect(send.status).toBe(404);
   });
 
   it('requires a session, same-origin CSRF and an idempotency key before device lookup', async () => {

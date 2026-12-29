@@ -10,13 +10,13 @@ const message = utf8.encode(JSON.stringify({
 }));
 
 function encode(bytes) {
-  return btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+  return btoa(String.fromCodePoint(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
 }
 
 // Companion push v1 binds both the key derivation and the GCM tag to the routing context.
 async function seal({ device_id, key_id, alg, public_key }) {
   if (alg !== ALGORITHM || !/^[A-Za-z0-9_-]{43}$/u.test(public_key)) throw new Error('Invalid push key');
-  const recipient = Uint8Array.from(atob(public_key.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
+  const recipient = Uint8Array.from(atob(public_key.replaceAll('-', '+').replaceAll('_', '/')), c => c.codePointAt(0));
   const { subtle } = crypto;
   const peer = await subtle.importKey('raw', recipient, 'X25519', false, []);
   const pair = await subtle.generateKey('X25519', false, ['deriveKey']);
