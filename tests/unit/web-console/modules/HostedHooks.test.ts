@@ -49,6 +49,22 @@ describe('hosted verified hook authority and durable approvals', () => {
     }
     expect(parseHostedHookInput({ ...input, tool_name: 'x\u202ey' }, 'custom')).toBeNull();
   });
+  it('resolves a generic MCP client only for its own custom installation and ignores wrapper metadata', async () => {
+    const { bound } = await f.issue(undefined, 'custom');
+    await f.connect(randomUUID(), 'generic', 'allow');
+    await f.connect(bound.userId, 'generic-agent', 'allow');
+    expect(await f.service.presence(bound)).toEqual([]);
+
+    const sessionId = await f.connect(bound.userId, ' Generic ', 'deny');
+    const parsed = parseHostedHookInput({
+      ...input, platform: 'custom', cwd: '/example', model: 'example', turn_id: 'turn',
+      tool_use_id: 'tool', transcript_path: '/example/transcript',
+    }, 'custom');
+    expect(parsed).toEqual({ native: false, input });
+    const result = await f.service.evaluate(bound, input, false);
+    expect(result.body.hookSpecificOutput).toMatchObject({ permissionDecision: 'deny' });
+    expect(f.store.audits).toMatchObject([{ sessionIds: [sessionId] }]);
+  });
   it.each(['claude_code', 'codex', 'cursor', 'vscode', 'gemini', 'windsurf', 'antigravity', 'custom'])('%s evaluates its verified host session', async host => {
     const a = await f.issue(undefined, host); await f.connect(a.bound.userId, host);
     const r = await f.service.evaluate(a.bound, input, false); expect(r.status).toBe(200);

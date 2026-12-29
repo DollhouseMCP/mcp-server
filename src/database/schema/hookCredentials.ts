@@ -35,6 +35,7 @@ export const hookDecisions = pgTable('hook_decisions', {
   model_integrity: jsonb('model_integrity').$type<ModelIntegrity>(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, t => [index('hook_decisions_user_created_idx').on(t.userId, t.createdAt),
+  index('hook_decisions_created_idx').on(t.createdAt),
   foreignKey({ columns: [t.credentialId, t.userId], foreignColumns: [hookCredentials.id, hookCredentials.userId] }).onDelete('cascade')]);
 
 // A unique receipt prevents a single approval from being replayed, including

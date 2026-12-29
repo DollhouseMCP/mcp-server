@@ -25,7 +25,7 @@ describe('PostgreSQL hosted hook credentials, RLS, quotas and audit', () => {
   function approval(): CliApprovalRecord { return { requestId: 'cli-' + randomUUID(), toolName: 'Bash', toolInputDigest: { input_hash: 'fixture:hash' }, toolInputHash: 'fixture:hash',
     riskLevel: 'high', riskScore: 100, irreversible: false, requestedAt: new Date().toISOString(), approvedAt: new Date().toISOString(), consumed: false,
     scope: 'single', allowedScopes: ['single'], denyReason: 'Fixture only', policySource: 'hosted_hook', ttlMs: 300000 }; }
-  async function confirmation(sid = randomUUID(), user = a) {
+  async function confirmation(sid: string = randomUUID(), user = a) {
     const value = new DatabaseConfirmationStore(getTestAdminDb(), user, sid, resolver); await value.initialize(); ownedSessions.push(sid); return value;
   }
   beforeAll(async () => {
@@ -115,9 +115,11 @@ describe('PostgreSQL hosted hook credentials, RLS, quotas and audit', () => {
     const custom = await seedDecision(a, 'custom', { unexpected: 'private-value' });
     const codex = await seedDecision(b, 'codex', ['one', 'two']);
     const tenant = new PostgresHookStore(getTestDb());
-    for (const [owner, id] of [[a, custom], [b, codex]]) {
-      const history = await tenant.decisions(owner);
-      expect(history.filter(row => row.toolName === toolName).map(row => row.id)).toEqual([id]);
+    // The production store can also use the system pool, where RLS alone cannot isolate owners.
+    for (const reader of [tenant, store]) {
+      const history = async (owner: string) => (await reader.decisions(owner)).filter(row => row.toolName === toolName);
+      expect(await history(a)).toMatchObject([{ id: custom, sessionIds: [] }]);
+      expect(await history(b)).toMatchObject([{ id: codex, sessionIds: ['one', 'two'] }]);
     }
 
     const filter = parseListQuery({ query: { tool_name: toolName, sortBy: 'decision_source', sortDir: 'asc' } } as never, 'approvals');
@@ -132,6 +134,8 @@ describe('PostgreSQL hosted hook credentials, RLS, quotas and audit', () => {
       { id: 'hook-' + custom, decision_source: 'hook:custom', session_id: 'no session' },
     ]);
     expect(JSON.stringify(items)).not.toMatch(/private-hash|private-value/u);
+    const customOnly = parseListQuery({ query: { tool_name: toolName, decision_source: 'hook:custom' } } as never, 'approvals');
+    expect((await admin.listApprovalAudit(customOnly)).items).toEqual([items[1]]);
     for (const item of items) expect(await admin.getApprovalAudit(item.id)).toEqual(item);
     expect(await admin.getApprovalAudit('hook-invalid')).toBeNull();
   });

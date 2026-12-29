@@ -32,6 +32,11 @@ export class PostgresConsoleAuditRetentionStore {
   async sweepExpired(before: Date): Promise<number> {
     const { table, timestamp } = targets[this.target];
     const cutoff = before.toISOString();
+    // The plan cutoff depends on a join. The one-day floor also gives the
+    // global hook time index a fixed upper bound for each oldest-first batch.
+    const hookWindow = this.target === 'hookDecisions'
+      ? sql`AND ${timestamp} < ${cutoff}::timestamptz - INTERVAL '24 hours' ORDER BY ${timestamp}`
+      : sql.empty();
     let removed = 0;
     // Each batch commits independently. CTIDs are only valid within this
     // statement and work for both single and composite primary keys.
@@ -44,6 +49,7 @@ export class PostgresConsoleAuditRetentionStore {
           WHERE ${timestamp} < ${cutoff}::timestamptz - INTERVAL '24 hours'
             * LEAST(${MAX_AUDIT_RETENTION_DAYS}::int,
                     GREATEST(1, COALESCE(plan.retention_days, ${MAX_AUDIT_RETENTION_DAYS}::int)))
+          ${hookWindow}
           LIMIT ${BATCH_SIZE}
           FOR UPDATE OF event SKIP LOCKED
         )
