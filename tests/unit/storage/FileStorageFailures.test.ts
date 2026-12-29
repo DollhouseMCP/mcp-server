@@ -157,7 +157,26 @@ describe('file scan failure recovery', () => {
     expect(snapshot.entries).toEqual([]);
     expect(snapshot.unindexed.get('a.yaml')).toMatchObject({ name: 'MemoryMetadataExtractionError' });
     expect((await layer.readIndexedPath(['unnamed'])).authoritative).toBe(true);
-    expect((await persisted()).version).toBe(2);
+    expect((await persisted()).version).toBe(3);
+  });
+
+  it.each([
+    ['flat', 'name: Notes\ncategory: work'],
+    ['nested', 'metadata:\n  name: Notes\n  category: work'],
+  ])('rebuilds a v2 index from unchanged %s YAML on first read', async (_shape, metadata) => {
+    const file = path.join(dir, 'notes.yaml');
+    await fs.writeFile(file, `${metadata}\ndescription: Meeting notes\nentries: []\n`);
+    const { mtimeMs, size } = await fs.stat(file);
+    const stale = { filePath: 'notes.yaml', name: 'Notes', description: '', author: '', tags: [],
+      version: '1.0.0', mtimeMs, sizeBytes: size };
+    await fs.writeFile(path.join(dir, '_index.json'), JSON.stringify({
+      version: 2, generatedAt: new Date().toISOString(), entryCount: 1, entries: { 'notes.yaml': stale },
+    }));
+
+    const expected = { ...stale, category: 'work', description: 'Meeting notes' };
+    expect(await memory().listSummaries()).toMatchObject([expected]);
+    expect(await persisted()).toMatchObject({ version: 3, entryCount: 1, entries: { 'notes.yaml': expected } });
+    expect(await fs.stat(file)).toMatchObject({ mtimeMs, size });
   });
 
   it.each([false, true])('preserves live cold metadata over same-mtime hydration (absent notification: %s)', async absent => {
@@ -170,7 +189,7 @@ describe('file scan failure recovery', () => {
     const first = memory();
     await first.scan();
     await first.dispose();
-    expect((await persisted()).version).toBe(2);
+    expect((await persisted()).version).toBe(3);
     await fs.writeFile(file, 'name: New');
     await fs.utimes(file, timestamp, timestamp);
     const cold = memory();

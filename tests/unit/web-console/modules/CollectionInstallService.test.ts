@@ -85,8 +85,10 @@ describe('CollectionInstallService', () => {
     expect(result.status).toBe(201);
     expect(result.headers?.ETag).toBeDefined();
     // The element is now in the user's portfolio (end-to-end through the store).
-    const listed = await store.listByUser(USER_ID, { type: 'skills' });
-    expect(listed.items).toHaveLength(1);
+    const listed = await store.summarizeByUser(USER_ID, { type: 'skills' });
+    expect(listed.items).toMatchObject([{ description: 'Reviews PRs', tags: ['review'] }]);
+    expect(listed.items[0]).not.toHaveProperty('content');
+    expect(listed.items[0]).not.toHaveProperty('metadata');
   });
 
   it('passes the validated element straight to the store create input', async () => {

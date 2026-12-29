@@ -84,7 +84,7 @@ describe('MemoryIndexFile', () => {
   });
 
   it('skips malformed blocked entries and accepts a missing blocked field', async () => {
-    const data = { version: 2, entryCount: 0, entries: {}, blocked: {
+    const data = { version: 3, entryCount: 0, entries: {}, blocked: {
       'good.yaml': { nameKey: 'shared', mtimeMs: 2 },
       '': { nameKey: 'shared', mtimeMs: 2 },
       'empty.yaml': { nameKey: ' ', mtimeMs: 2 },
@@ -94,7 +94,7 @@ describe('MemoryIndexFile', () => {
     } };
     jest.mocked(fileOps.readFile).mockResolvedValue(JSON.stringify(data));
     expect((await indexFile.read())?.blocked).toEqual({ 'good.yaml': { nameKey: 'shared', mtimeMs: 2 } });
-    jest.mocked(fileOps.readFile).mockResolvedValue(JSON.stringify({ version: 2, entryCount: 0, entries: {} }));
+    jest.mocked(fileOps.readFile).mockResolvedValue(JSON.stringify({ version: 3, entryCount: 0, entries: {} }));
     expect((await indexFile.read())?.blocked).toEqual({});
   });
 
@@ -105,7 +105,7 @@ describe('MemoryIndexFile', () => {
       'infinite.yaml': { ...makeEntry('infinite.yaml', 'Bad'), mtimeMs: Infinity },
       'missing.yaml': { ...makeEntry('missing.yaml', 'Bad'), mtimeMs: undefined },
     };
-    jest.mocked(fileOps.readFile).mockResolvedValue(JSON.stringify({ version: 2, entryCount: 4, entries }));
+    jest.mocked(fileOps.readFile).mockResolvedValue(JSON.stringify({ version: 3, entryCount: 4, entries }));
     const result = await indexFile.read();
     expect(Object.keys(result!.entries)).toEqual(['good.yaml']);
     expect(result!.entryCount).toBe(1);
@@ -118,7 +118,7 @@ describe('MemoryIndexFile', () => {
         '2025-01-01/notes.yaml': makeEntry('2025-01-01/notes.yaml', 'Notes'),
       };
       const data: MemoryIndexData = {
-        version: 2,
+        version: 3,
         generatedAt: '2025-06-01T00:00:00.000Z',
         entryCount: 2,
         entries,
@@ -128,7 +128,7 @@ describe('MemoryIndexFile', () => {
 
       const result = await indexFile.read();
       expect(result).not.toBeNull();
-      expect(result!.version).toBe(2);
+      expect(result!.version).toBe(3);
       expect(result!.entryCount).toBe(2);
       expect(Object.keys(result!.entries)).toHaveLength(2);
     });
@@ -151,7 +151,7 @@ describe('MemoryIndexFile', () => {
 
     it('should return null when entryCount does not match actual entries', async () => {
       const data: MemoryIndexData = {
-        version: 2,
+        version: 3,
         generatedAt: '2025-06-01T00:00:00.000Z',
         entryCount: 99, // mismatch
         entries: {
@@ -164,9 +164,9 @@ describe('MemoryIndexFile', () => {
       expect(result).toBeNull();
     });
 
-    it('should return null for wrong version number', async () => {
+    it.each([2, 4])('should return null for unsupported version %i', async version => {
       const data = {
-        version: 3,
+        version,
         generatedAt: '2025-06-01T00:00:00.000Z',
         entryCount: 0,
         entries: {},
@@ -202,7 +202,7 @@ describe('MemoryIndexFile', () => {
       expect(writtenPath).toBe(INDEX_PATH);
 
       const parsed = JSON.parse(writtenContent as string) as MemoryIndexData;
-      expect(parsed.version).toBe(2);
+      expect(parsed.version).toBe(3);
       expect(parsed.entryCount).toBe(2);
       expect(parsed.entries['system/core.yaml'].name).toBe('Core');
       expect(parsed.entries['2025-01-01/notes.yaml'].name).toBe('Notes');

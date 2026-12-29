@@ -101,12 +101,18 @@ export interface CollectionChangeObservation {
 /** How a storage layer's cached instances are known to be current (IStorageLayer.cachedInstanceCurrency). */
 export type CachedInstanceCurrency = 'currency-check' | 'unverifiable';
 
+export interface StorageCollectionOptions {
+  includePublic?: boolean;
+  /** Check stored sources for display. Inventory and sync need every locator for subsequent loads. */
+  verifySources?: boolean;
+}
+
 export interface IStorageLayer {
   /** Publish pending index changes before a separate filesystem reader starts. */
   flushIndex?(): Promise<void>;
 
   /** Capture collection contents and completeness from one storage scan. */
-  readCollection(options?: { includePublic?: boolean }): Promise<StorageCollectionSnapshot>;
+  readCollection(options?: StorageCollectionOptions): Promise<StorageCollectionSnapshot>;
   /**
    * Scan the filesystem for changes relative to the last snapshot.
    * Implementations should enforce cooldown and deduplicate concurrent calls.
@@ -276,6 +282,8 @@ export interface FreshCollectionSnapshot {
 
 export interface StorageCollectionSnapshot {
   readonly entries: ElementIndexEntry[];
+  /** Current database source digests for matching loader refusals, never projected onto cards. */
+  readonly sourceHashes?: ReadonlyMap<string, string>;
   readonly unindexed: ReadonlyMap<string, UnindexedEntry>;
   readonly complete: boolean;
   /** Collection discovery succeeded independently of individual record failures. */

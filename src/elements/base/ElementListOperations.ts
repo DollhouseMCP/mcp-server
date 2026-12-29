@@ -11,11 +11,13 @@ import { evictingNameEvidence, type NameEvidenceSource } from './ElementNameEvid
 import * as path from 'node:path';
 import { IElement } from '../../types/elements/IElement.js';
 import { ElementType } from '../../portfolio/types.js';
-import { ElementIndeterminateError, type ElementReadError, elementReadFailure, GuardedReadConflict, indexedReadFailure } from './ElementReadError.js';
+import { ElementIndeterminateError, type ElementReadError, elementReadFailure, ElementUnreadableError, GuardedReadConflict, indexedReadFailure } from './ElementReadError.js';
+import type { InvalidElementRecord } from './BaseElementManager.js';
 import { collectionSurvivors, requireCompleteCollection, type CollectionReport, type CollectionFailure } from './CollectionReport.js';
 import {
   type IStorageLayer,
   type StorageScanOptions,
+  type StorageCollectionOptions,
   type StorageCollectionSnapshot,
 } from '../../storage/IStorageLayer.js';
 import type { ElementIndexEntry } from '../../storage/types.js';
@@ -166,17 +168,38 @@ export class ElementListOperations<T extends IElement> {
   }
 
   /** Index entries and failed records without hydrating a definition: the count and status surface. */
-  async summaryReport(options?: { includePublic?: boolean }): Promise<CollectionReport<ElementIndexEntry>> {
+  async summaryReport(options?: StorageCollectionOptions, invalid: InvalidElementRecord[] = []): Promise<CollectionReport<ElementIndexEntry>> {
     try {
       const snapshot = await this.storageLayer.readCollection(options);
       this.evictChanged(snapshot.diff);
       const failures = this.snapshotFailures(snapshot);
-      const report = { items: snapshot.entries, failures, complete: snapshot.complete && failures.length === 0,
+      const items = this.excludeRejected(snapshot, invalid, failures);
+      const report = { items, failures, complete: snapshot.complete && failures.length === 0,
         authoritative: snapshot.authoritative };
       return { ...report, items: collectionSurvivors(report, entry => entry.name) };
     } catch (cause) {
       return { items: [], failures: [{ error: this.readFailure(cause) }], complete: false };
     }
+  }
+
+  /** A loader may enforce more than the index. Reuse its refusal only for the same source. */
+  private excludeRejected(snapshot: StorageCollectionSnapshot, invalid: InvalidElementRecord[], failures: CollectionFailure[]) {
+    if (!invalid.length) return snapshot.entries;
+    const rejected = new Map(invalid.filter(record => record.contentRejected).map(record => [record.filePath, record]));
+    return snapshot.entries.filter(entry => {
+      const reference = entry.filePath;
+      const record = rejected.get(reference);
+      const version = record?.sourceVersion;
+      if (!record || !version) return true;
+      const current = typeof version === 'string' ? snapshot.sourceHashes?.get(reference) === version
+        : entry.mtimeMs === version.mtimeMs && entry.sizeBytes === version.sizeBytes;
+      if (!current) return true;
+      const error = new ElementUnreadableError('Element read failed', {
+        failures: [{ reference, reason: record.clientSafeReason, loadIssue: record.loadIssue, contentRejected: true }],
+      });
+      failures.push({ reference, candidateNames: [entry.name], error });
+      return false;
+    });
   }
 
   private evictChanged(diff: { modified: string[]; removed: string[] }): void {

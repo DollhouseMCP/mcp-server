@@ -4,6 +4,9 @@
  */
 
 import { resolveNamedCandidate } from '../../../src/storage/ElementNameKeys.js';
+import { eq } from 'drizzle-orm';
+import { elements } from '../../../src/database/schema/elements.js';
+import { withUserContext } from '../../../src/database/rls.js';
 import { DatabaseStorageLayer } from '../../../src/storage/DatabaseStorageLayer.js';
 import type { DrizzleTx } from '../../../src/database/db-utils.js';
 import type { DatabaseStorageIdentity } from '../../../src/storage/IStorageLayer.js';
@@ -307,6 +310,29 @@ describe('DatabaseStorageLayer', () => {
   });
 
   // ── listSummaries ─────────────────────────────────────────────────
+
+  it('recovers only text descriptions from legacy JSONB when the indexed column is blank', async () => {
+    if (!dbAvailable) return;
+    const userId = await ensureTestUser();
+    const db = getTestDb();
+    const layer = new DatabaseStorageLayer(db, fixedUserId(userId), 'skills');
+    const cases = [
+      { name: 'column', description: 'Current', metadata: { description: 'Old' }, expected: 'Current' },
+      { name: 'imported', description: ' \t ', metadata: { description: 'Imported' }, expected: 'Imported' },
+      { name: 'wrapped', description: null, metadata: { metadata: { description: 'Wrapped' } }, expected: 'Wrapped' },
+      { name: 'malformed', description: '', metadata: { description: { private: 'detail' } }, expected: '' },
+    ];
+    await Promise.all(cases.map(async ({ name, description, metadata }) => {
+      const id = await layer.writeContent('skills', name, buildSkillContent(name),
+        { author: 'Reviewer', version: '1.0.0', description: 'Original', tags: [] });
+      await withUserContext(db, userId, tx => tx.update(elements)
+        .set({ description, metadata: { ...metadata, category: 'Code' } }).where(eq(elements.id, id)));
+    }));
+    const summaries = await layer.listSummaries();
+    for (const { name, expected } of cases) {
+      expect(summaries.find(item => item.name === name)).toMatchObject({ description: expected, category: 'Code' });
+    }
+  });
 
   it('should list summaries with correct metadata and tags', async () => {
     if (!dbAvailable) return;

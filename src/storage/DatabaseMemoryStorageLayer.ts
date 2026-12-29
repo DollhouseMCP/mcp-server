@@ -26,7 +26,7 @@ import { MemoryMetadataExtractor, MemoryMetadataExtractionError } from './Memory
 import { SecureYamlParser } from '../security/secureYamlParser.js';
 import { DEFAULT_MEMORY_NAME, MEMORY_CONSTANTS } from '../elements/memories/constants.js';
 import { validateMemoryControlFields } from '../elements/memories/memoryYamlValidation.js';
-import { AbstractDatabaseStorageLayer } from './AbstractDatabaseStorageLayer.js';
+import { AbstractDatabaseStorageLayer, type DatabaseSummaryRow } from './AbstractDatabaseStorageLayer.js';
 import { logger } from '../utils/logger.js';
 import type { ElementIndexEntry } from './types.js';
 import { importDateColumns } from './importDates.js';
@@ -123,22 +123,13 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     await this.guardedReadCheck(content, locator, name);
   }
 
-  /**
-   * Override to add totalEntries count from memory_entries table.
-   */
+  protected override validateSummarySource(content: string, reference: string): void {
+    MemoryMetadataExtractor.extractMetadata(content, reference, DEFAULT_MEMORY_NAME, true);
+  }
+
+  /** Override to add totalEntries count from memory_entries table. */
   protected override async mapRowsToSummaries(
-    rows: Array<{
-      id: string;
-      name: string;
-      description: string | null;
-      version: string | null;
-      author: string | null;
-      updatedAt: Date;
-      byteSize: number;
-      autoLoad: boolean | null;
-      priority: number | null;
-      memoryType: string | null;
-    }>,
+    rows: DatabaseSummaryRow[],
     tagsByElementId: Map<string, string[]>,
     tx: DrizzleTx,
   ): Promise<ElementIndexEntry[]> {
@@ -160,20 +151,9 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
       countByMemoryId.set(c.memoryId, c.count);
     }
 
-    return rows.map((row): ElementIndexEntry => ({
-      filePath: row.id,
-      name: row.name,
-      description: row.description ?? '',
-      version: row.version ?? '1.0.0',
-      author: row.author ?? '',
-      tags: tagsByElementId.get(row.id) ?? [],
-      mtimeMs: row.updatedAt.getTime(),
-      sizeBytes: row.byteSize,
-      autoLoad: row.autoLoad ?? undefined,
-      priority: row.priority ?? undefined,
-      memoryType: row.memoryType ?? undefined,
-      totalEntries: countByMemoryId.get(row.id) ?? 0,
-    }));
+    const summaries = await super.mapRowsToSummaries(rows, tagsByElementId, tx);
+    for (const summary of summaries) summary.totalEntries = countByMemoryId.get(summary.filePath) ?? 0;
+    return summaries;
   }
 
   // ── IWritableStorageLayer ─────────────────────────────────────────
@@ -343,6 +323,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     const admission = await this.runPreWriteCheck(options, () => this.writeAdmission().prepare(userId));
     const prepared = this.prepareMemoryContent(userId, name, content, metadata, options, expectedHead, admission);
     const saved = await this.withLegacyMutation(userId, prepared.write);
+    this.checkSummarySource(userId, saved.id, content, prepared.contentHash);
     this.publishMemoryContent(userId, prepared.elementName, saved, expectedHead);
     return saved;
   }
@@ -431,7 +412,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
       }
       return { id: row.id, revision };
     };
-    return { elementName, write };
+    return { elementName, contentHash, write };
   }
 
   private publishMemoryContent(userId: string, elementName: string,

@@ -3,6 +3,7 @@ import {
   canonicalizePortfolioElementName,
   clonePortfolioElementDetailRecord,
   clonePortfolioElementSummaryRecord,
+  portfolioCardFields,
   PortfolioElementAlreadyExistsError,
   PortfolioElementVersionConflictError,
   type ConsolePortfolioElementCreateInput,
@@ -26,13 +27,11 @@ export class InMemoryPortfolioElementStore implements IPortfolioElementStore {
     }
   }
 
-  async summarizeByUser(userId: string): Promise<CollectionReport<ConsolePortfolioElementSummaryRecord>> {
-    await Promise.resolve();
-    assertUuid(userId, 'userId');
-    const items = this.sortedRecords()
-      .filter(record => record.userId === userId)
-      .map(clonePortfolioElementSummaryRecord);
-    return { items, failures: [], complete: true };
+  summarizeByUser(
+    userId: string,
+    filters?: ConsolePortfolioListFilters,
+  ): Promise<CollectionReport<ConsolePortfolioElementSummaryRecord>> {
+    return this.listByUser(userId, filters);
   }
 
   async listByUser(
@@ -46,7 +45,8 @@ export class InMemoryPortfolioElementStore implements IPortfolioElementStore {
       .filter(record => record.userId === userId)
       .filter(record => !filters.type || record.type === filters.type)
       .filter(record => !tag || record.tags.some(candidate => candidate.toLowerCase() === tag))
-      .map(clonePortfolioElementSummaryRecord);
+      .map(({ metadata, content: _content, ...summary }) =>
+        clonePortfolioElementSummaryRecord({ ...summary, ...portfolioCardFields(metadata, summary.type) }));
     return { items, failures: [], complete: true };
   }
 

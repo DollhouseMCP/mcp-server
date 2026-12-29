@@ -12,8 +12,11 @@ import type { FileOperationsService } from '../services/FileOperationsService.js
 import type { BlockedFile } from './FileStateTable.js';
 import type { ElementIndexEntry } from './types.js';
 
+// Rebuild v2 entries even for unchanged files to pick up categories and root-level descriptions.
+const MEMORY_INDEX_VERSION = 3;
+
 export interface MemoryIndexData {
-  version: 2;
+  version: typeof MEMORY_INDEX_VERSION;
   generatedAt: string;
   entryCount: number;
   entries: Record<string, ElementIndexEntry>;
@@ -39,7 +42,7 @@ export class MemoryIndexFile {
         return this.handleCorruptIndex('top-level value is not an object');
       }
 
-      if (parsed.version !== 2) {
+      if (parsed.version !== MEMORY_INDEX_VERSION) {
         logger.warn(`MemoryIndexFile: unsupported version ${(parsed as any).version}, ignoring`);
         return null;
       }
@@ -151,7 +154,7 @@ export class MemoryIndexFile {
     }
 
     const data: MemoryIndexData = {
-      version: 2,
+      version: MEMORY_INDEX_VERSION,
       generatedAt: new Date().toISOString(),
       entryCount: entries.length,
       entries: entriesRecord,

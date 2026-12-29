@@ -16,6 +16,15 @@ describe('MemoryMetadataExtractor', () => {
   const manager = createRealMemoryManager(path.resolve('tmp', 'memory-metadata-parity'));
   afterAll(() => manager.dispose());
   describe('extractMetadata', () => {
+    it.each([
+      ['Nested description', 'Nested description'],
+      ['"  "', 'Root description'],
+      ['null', 'Root description'],
+    ])('uses a nonblank nested memory description before the root fallback (%s)', (nested, expected) => {
+      const raw = `description: Root description\nmetadata:\n  name: Notes\n  description: ${nested}\nentries: []`;
+      expect(MemoryMetadataExtractor.extractMetadata(raw, 'notes.yaml')).toMatchObject({ description: expected });
+    });
+
     it('keeps the memory constructor default aligned with the shared name', () => {
       const memory = new Memory({}, createTestMetadataService());
       expect(memory.metadata.name).toBe(DEFAULT_MEMORY_NAME);

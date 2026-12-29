@@ -28,7 +28,7 @@ import {toSingularLabel} from '../../utils/elementTypeNormalization.js';
 import { assertActivationRecovery } from '../../handlers/mcp-aql/policies/ActivationRecovery.js';
 import { verifyImportReadability } from '../../security/reviewedImportRules.js';
 import { constants as osConstants } from 'node:os';
-import { contentRejectionIssue, contentRejectionSource, markContentRejection } from '../../security/contentRejection.js';
+import { contentRejectionIssue, contentRejectionSource, type LoadIssue, markContentRejection } from '../../security/contentRejection.js';
 import { authoredDefinitionFields } from '../../services/validation/definitionRequestFields.js';
 import { ElementRequestValidationError, withIssuePaths, refusedElementContent } from '../../services/validation/ElementRequestValidationError.js';
 import { requestRepresentations } from '../../services/validation/requestTypeFields.js';
@@ -72,6 +72,7 @@ import {
   type ElementSaveOptions,
   type ElementPublication,
   type StorageCacheVersion,
+  type StorageCollectionOptions,
   type StorageCollectionSnapshot,
   type StorageScanOptions,
   isWritableStorageLayer,
@@ -214,6 +215,9 @@ export interface InvalidElementRecord {
   failedAt: string;
   /** True only when this definition’s own content was read and rejected. */
   contentRejected: boolean;
+  /** Identify the rejected bytes so an external repair supersedes this diagnostic. */
+  sourceVersion?: StorageCacheVersion | string;
+  loadIssue?: LoadIssue;
 }
 
 type ActivationReleaseOutcome = 'released' | 'absent' | 'superseded';
@@ -1248,12 +1252,12 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   protected afterActiveReferenceLookup(_element: T): Promise<void> { return Promise.resolve(); }
 
   async listSummaries(options?: { includePublic?: boolean }): Promise<ElementIndexEntry[]> {
-    return requireCompleteCollection(await this.summaryReport(options));
+    return requireCompleteCollection(await this.summaryReport({ ...options, verifySources: true }));
   }
 
   /** Fresh metadata survivors and failures without loading definitions or presentation hooks. */
-  summaryReport(options?: { includePublic?: boolean }): Promise<CollectionReport<ElementIndexEntry>> {
-    return this._listOps.summaryReport(options);
+  summaryReport(options?: StorageCollectionOptions): Promise<CollectionReport<ElementIndexEntry>> {
+    return this._listOps.summaryReport(options, options?.verifySources ? this.getInvalidElements() : []);
   }
 
 

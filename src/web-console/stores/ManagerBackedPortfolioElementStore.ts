@@ -31,6 +31,7 @@ import {
   clonePortfolioElementSummaryRecord,
   CONSOLE_PORTFOLIO_ELEMENT_TYPES,
   PORTFOLIO_ELEMENT_CONTENT_MAX_BYTES,
+  portfolioCardFields,
   PortfolioElementAlreadyExistsError,
   PortfolioElementRequestValidationError,
   PortfolioElementVersionConflictError,
@@ -64,6 +65,7 @@ type PortfolioElementManager = Pick<BaseElementManager<IElement>,
   | 'importElement'
   | 'list'
   | 'listReport'
+  | 'summaryReport'
   | 'save'
   | 'delete'
   | 'deleteResolved'
@@ -146,8 +148,37 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     this.operationCheck?.();
   }
 
-  async summarizeByUser(userId: string): Promise<CollectionReport<ConsolePortfolioElementSummaryRecord>> {
-    return this.listByUser(userId);
+  async summarizeByUser(
+    userId: string,
+    filters: ConsolePortfolioListFilters = {},
+  ): Promise<CollectionReport<ConsolePortfolioElementSummaryRecord>> {
+    this.assertAmbientUser(userId);
+    const types = filters.type ? [filters.type] : CONSOLE_PORTFOLIO_ELEMENT_TYPES;
+    const tag = filters.tag?.toLowerCase();
+    // One owner-scoped snapshot per type, including stored refusals, without hydrating elements.
+    const reports = await Promise.all(types.map(async type => {
+      const report = await this.manager(type).summaryReport({ verifySources: true });
+      this.assertAmbientUser(userId);
+      const items: ConsolePortfolioElementSummaryRecord[] = [];
+      for (const entry of report.items) {
+        if (entry.userId !== undefined && entry.userId !== userId) {
+          throw new Error('Portfolio index owner does not match authenticated console user');
+        }
+        const tags = Array.isArray(entry.tags) ? entry.tags.filter(value => typeof value === 'string') : [];
+        if (tag && !tags.some(value => value.toLowerCase() === tag)) continue;
+        items.push({
+          userId, type, name: entry.name, canonicalName: canonicalizePortfolioElementName(entry.name),
+          displayName: entry.displayName ?? entry.name, version: 1, updatedAt: new Date(entry.mtimeMs),
+          validationStatus: 'unknown', tags, ...portfolioCardFields(entry, type),
+        });
+      }
+      return { ...report, items };
+    }));
+    this.assertAmbientUser(userId);
+    const items = reports.flatMap(report => report.items);
+    items.sort((left, right) => left.type.localeCompare(right.type) || left.name.localeCompare(right.name));
+    const failures = reports.flatMap(report => report.failures);
+    return { items, failures, complete: failures.length === 0 && reports.every(report => report.complete) };
   }
 
   async listByUser(
@@ -677,6 +708,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     return {
       userId, type, name: metadata.name, canonicalName: canonicalizePortfolioElementName(metadata.name),
       displayName: metadata.name, version: 1, updatedAt: parseUpdatedAt(metadata.modified),
+      ...portfolioCardFields(metadata, type),
       validationStatus: this.manager(type).validate(element).valid ? 'valid' : 'invalid',
       tags: Array.isArray(metadata.tags) ? metadata.tags.filter((tag): tag is string => typeof tag === 'string') : [],
     };

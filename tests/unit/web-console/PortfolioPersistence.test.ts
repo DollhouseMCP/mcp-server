@@ -31,6 +31,28 @@ describe.each(CONSOLE_PORTFOLIO_ELEMENT_TYPES)('portfolio persistence: %s', type
     metadata: { description: 'Persistence example', goal: 'Assist carefully', elements: [], instructions: 'Apply careful review.' },
     tags: ['original'], content: 'Original reference body', now: NOW };
 
+  it('shows the authored description and updated tags from the index after a write and an edit', async () => {
+    const { store, managers } = fixture();
+    const created = await store.create(input);
+    const manager = managers[type];
+    manager.clearCache();
+    const fullList = jest.spyOn(manager, 'listReport');
+    const summary = await store.summarizeByUser(USER_ID, { type, tag: 'ORIGINAL' });
+    expect(summary).toMatchObject({ complete: true, failures: [], items: [{
+      type, name: input.name, description: input.metadata.description, tags: input.tags,
+      validationStatus: 'unknown', updatedAt: expect.any(Date),
+    }] });
+    expect(fullList).not.toHaveBeenCalled();
+    expect(summary.items[0]).not.toHaveProperty('metadata');
+    expect(summary.items[0]).not.toHaveProperty('content');
+    const updated = await store.update({ userId: USER_ID, type, canonicalName: created.canonicalName,
+      expectedVersion: created.version, expectedContentHash: created.contentHash, now: NOW,
+      metadata: { ...created.metadata, description: 'Fresh description' }, tags: ['edited'] });
+    expect(updated).not.toBeNull();
+    expect((await store.summarizeByUser(USER_ID, { type, tag: 'edited' })).items)
+      .toMatchObject([{ description: 'Fresh description', tags: ['edited'] }]);
+  });
+
   it.each(['Renamed Element', null])('refuses rename to %s atomically while ordinary edits still work', async displayName => {
     const { store, managers } = fixture();
     const created = await store.create({ ...input, name: 'original-name', displayName: 'Original Name' });
@@ -66,6 +88,79 @@ describe.each(CONSOLE_PORTFOLIO_ELEMENT_TYPES)('portfolio persistence: %s', type
     expect((await store.findByName(USER_ID, type, input.name))?.tags).toEqual(['winner']);
   });
 
+});
+
+it('lists the logical memory name without changing the stored spelling or loading a definition', async () => {
+  const { directory, managers, store } = fixture();
+  const dir = path.join(directory, 'memories');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'legacy.yaml'), 'metadata: {name: "R&D", description: Research notes}\nentries: []\n');
+  const load = jest.spyOn(managers.memories, 'load');
+  const report = await store.summarizeByUser(USER_ID, { type: 'memories' });
+  expect(report).toMatchObject({ complete: true, failures: [], items: [{
+    name: 'RD', canonicalName: 'rd', displayName: 'R&D', description: 'Research notes',
+  }] });
+  expect((await managers.memories.summaryReport()).items).toMatchObject([{ name: 'R&D' }]);
+  expect(load).not.toHaveBeenCalled();
+});
+
+it('reports an invalid memory name without exposing its card or dropping a readable neighbor', async () => {
+  const { directory, store } = fixture();
+  const dir = path.join(directory, 'memories');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'bad.yaml'), 'metadata: {name: "!!!", description: Private notes}\nentries: []\n');
+  fs.writeFileSync(path.join(dir, 'good.yaml'), 'metadata: {name: Good}\nentries: []\n');
+  const report = await store.summarizeByUser(USER_ID, { type: 'memories' });
+  expect(report).toMatchObject({ complete: false, items: [{ name: 'Good' }], failures: [{ reference: 'bad.yaml' }] });
+  expect(report.failures[0].error.failures[0].reason).toBe('name has an invalid field value');
+  expect(JSON.stringify(report)).not.toContain('Private notes');
+});
+
+it('refuses an indexed row belonging to a different user', async () => {
+  const { managers, store } = fixture();
+  jest.spyOn(managers.memories, 'summaryReport').mockResolvedValue({ complete: true, failures: [], items: [{
+    filePath: 'foreign.yaml', name: 'Foreign', description: 'Other owner', version: '1.0.0',
+    userId: '00000000-0000-4000-8000-000000000002', tags: [], author: '', mtimeMs: 1, sizeBytes: 1,
+  }] });
+  await expect(store.summarizeByUser(USER_ID, { type: 'memories' })).rejects.toThrow('index owner');
+});
+
+it('excludes a file rejected by the loader even when the lightweight index accepted it', async () => {
+  const { directory, managers, store } = fixture();
+  const file = path.join(directory, 'skills', 'bad.md');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '---\nname: Example\ndescription: [secret]\n---\nBody');
+  const manager = managers.skills;
+  expect((await manager.listReport()).complete).toBe(false);
+  expect(manager.getInvalidElements()).toContainEqual(expect.objectContaining({
+    filePath: 'bad.md', clientSafeReason: 'description has an invalid field value',
+  }));
+  const report = await store.summarizeByUser(USER_ID, { type: 'skills' });
+  expect(report).toMatchObject({ complete: false, items: [], failures: [{ reference: 'bad.md' }] });
+  expect(report.failures[0].error.failures[0].reason).toBe('description has an invalid field value');
+  expect(JSON.stringify(report)).not.toContain('secret');
+  fs.writeFileSync(file, '---\nname: Example\ndescription: Repaired file\n---\nBody');
+  manager['storageLayer'].invalidate();
+  expect(await store.summarizeByUser(USER_ID, { type: 'skills' })).toMatchObject({
+    complete: true, failures: [], items: [{ description: 'Repaired file' }],
+  });
+});
+
+it('preserves indexed survivors and failure evidence in filtered browsing without exposing bodies', async () => {
+  const { directory, store } = fixture();
+  const dir = path.join(directory, 'skills');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'wrapped.md'), [
+    '---', 'name: Wrapped', 'description: "  "', 'metadata:', '  description: |',
+    '    Imported café', '    notes', 'author: Reviewer', 'category: Code', 'version: 2.1.0',
+    'tags: [review]', '---', 'Private instructions',
+  ].join('\n'));
+  fs.writeFileSync(path.join(dir, 'broken.md'), '---\nname: [broken\n---\nPrivate content');
+  const report = await store.summarizeByUser(USER_ID, { type: 'skills', tag: 'REVIEW' });
+  expect(report).toMatchObject({ complete: false, failures: [{ reference: 'broken.md' }], items: [{
+    name: 'Wrapped', description: 'Imported café notes', author: 'Reviewer', category: 'Code', elementVersion: '2.1.0',
+  }] });
+  expect(JSON.stringify(report.items)).not.toContain('Private');
 });
 
 it('preserves a skill reference body through console import and save', async () => {
