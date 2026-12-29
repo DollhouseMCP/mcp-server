@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { SUPPORTED_PLATFORMS } from '../../../handlers/mcp-aql/evaluatePermission.js';
-import type { HookApprovalGrant } from './HookApprovalGrant.js';
+import type { HookApprovalGrant, HookPolicyCheck } from './HookApprovalGrant.js';
 import type { ModelIntegrity } from '../../../utils/modelIntegrity.js';
 import { assertUuid } from '../../stores/ConsoleStoreValidation.js';
 
@@ -32,7 +32,7 @@ export interface HookStore {
   revokeAllForUser?(userId: string, revokedAt?: Date): Promise<number>;
   audit(input: HookDecisionAudit): Promise<void>;
   decisions(userId: string): Promise<HookDecisionAudit[]>;
-  claimApprovals(credential: HookCredential, grants: HookApprovalGrant[], audit?: HookDecisionAudit): Promise<boolean>;
+  claimApprovals(credential: HookCredential, grants: HookApprovalGrant[], policy: HookPolicyCheck, audit?: HookDecisionAudit): Promise<boolean>;
 }
 export interface HookCredentialPolicyInput { pinnedSessionId: string | null; bindingMode: HookBindingMode;
   zeroSessionPolicy: 'unavailable' | 'baseline'; baselineElements: HookBaselineElement[];

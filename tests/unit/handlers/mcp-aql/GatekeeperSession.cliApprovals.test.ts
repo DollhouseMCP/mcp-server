@@ -2,7 +2,7 @@
  * Unit tests for GatekeeperSession CLI approval store (Issue #625 Phase 3)
  */
 
-import { describe, it, expect, beforeEach, jest } from '@jest/globals';
+import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -70,12 +70,15 @@ describe('GatekeeperSession CLI approval store', () => {
       approvalPolicy: { requireApproval: reason === 'risk' ? ['moderate'] : [] },
       denyPatterns: [] as string[],
     };
+    const allowPatterns: string[] = [];
     const handler = new GatekeeperHandler({
       gatekeeper,
       resolvePermissionPromptLimiter: () => RateLimiterFactory.createPermissionPromptLimiter(),
       resolveCliApprovalLimiter: () => RateLimiterFactory.createCliApprovalLimiter(),
       getActiveElements: async () => [{ name: 'review', type: 'skill', metadata: {
         name: 'review', gatekeeper: { externalRestrictions: restrictions },
+      } }, { name: 'limit', type: 'skill', metadata: {
+        name: 'limit', gatekeeper: { externalRestrictions: { description: 'limit tools', allowPatterns } },
       } }],
       ownershipPolicy: { evaluate: async () => reason === 'ownership'
         ? { behavior: 'confirm', reason: 'review ownership', policySource: 'ownership_policy' } : undefined },
@@ -83,11 +86,11 @@ describe('GatekeeperSession CLI approval store', () => {
     const prompt = (file: string) => handler.dispatch('permissionPrompt', {
       tool_name: 'Edit', input: { file_path: file, new_string: 'value' },
     });
-    return { prompt, restrictions };
+    return { prompt, restrictions, allowPatterns };
   }
 
   it.each(['ownership', 'risk', 'element'] as const)('checks the exact retry once for %s confirmation', async reason => {
-    const { prompt, restrictions } = promptFixture(reason);
+    const { prompt, restrictions, allowPatterns } = promptFixture(reason);
     await expect(prompt('one.ts')).resolves.toMatchObject({ classification: { stage: 'approval_required' } });
     const [{ requestId }] = session.getPendingCliApprovals();
     await session.approveCliRequest(requestId);
@@ -96,6 +99,10 @@ describe('GatekeeperSession CLI approval store', () => {
     await expect(prompt('one.ts')).resolves.toMatchObject({ behavior: 'deny', classification: { stage: 'element_policy' } });
     expect(session.getCliApproval(requestId)?.consumed).toBe(false);
     restrictions.denyPatterns.pop();
+    allowPatterns.push('Read');
+    await expect(prompt('one.ts')).resolves.toMatchObject({ behavior: 'deny', classification: { stage: 'element_policy' } });
+    expect(session.getCliApproval(requestId)?.consumed).toBe(false);
+    allowPatterns.pop();
     await expect(prompt('one.ts')).resolves.toMatchObject({
       behavior: 'allow', classification: { stage: 'cli_approval' }, approvalContext: { requestId },
     });
@@ -453,6 +460,70 @@ describe('GatekeeperSession CLI approval store', () => {
         cancelledAt,
       });
       expect(session.checkCliApproval(TOOL_BASH, NPM_INSTALL)).toBeUndefined();
+    });
+  });
+
+  describe('approval deadlines', () => {
+    beforeEach(() => { jest.useFakeTimers(); });
+    afterEach(() => { jest.useRealTimers(); });
+
+    it('rejects a pending request exactly at its deadline', async () => {
+      const id = await session.createCliApprovalRequest(dangerousArgs(TOOL_BASH, NPM_INSTALL, 'review', 1_000));
+      jest.advanceTimersByTime(1_000);
+      expect(await session.approveCliRequest(id)).toBeUndefined();
+      expect(session.getCliApproval(id)?.expiredAt).toBe(new Date().toISOString());
+    });
+
+    it('rejects a grant with a future or malformed request time or invalid TTL', async () => {
+      const id = await session.createCliApprovalRequest(dangerousArgs(TOOL_BASH, NPM_INSTALL));
+      const grant = requireRecord(await session.approveCliRequest(id, 'tool_session'));
+      const { requestedAt } = grant;
+      grant.requestedAt = new Date(Date.now() + 60_000).toISOString();
+      expect(session.checkCliApproval(TOOL_BASH, NPM_INSTALL)).toBeUndefined();
+      grant.requestedAt = 'invalid';
+      expect(session.checkCliApproval(TOOL_BASH, NPM_INSTALL)).toBeUndefined();
+      grant.requestedAt = requestedAt;
+      grant.ttlMs = Number.POSITIVE_INFINITY;
+      expect(session.checkCliApproval(TOOL_BASH, NPM_INSTALL)).toBeUndefined();
+    });
+
+    it('rejects a malformed, future, premature or late approval time', async () => {
+      const id = await session.createCliApprovalRequest(dangerousArgs(TOOL_BASH, NPM_INSTALL, 'review', 1_000));
+      const grant = requireRecord(await session.approveCliRequest(id, 'tool_session'));
+      const requested = Date.parse(grant.requestedAt);
+      for (const approvedAt of ['invalid', new Date(requested - 1).toISOString(), new Date(requested + 500).toISOString()]) {
+        grant.approvedAt = approvedAt;
+        expect(session.checkCliApproval(TOOL_BASH, NPM_INSTALL)).toBeUndefined();
+      }
+      jest.advanceTimersByTime(1_000);
+      grant.approvedAt = new Date().toISOString();
+      expect(session.checkCliApproval(TOOL_BASH, NPM_INSTALL)).toBeUndefined();
+    });
+
+    it.each(['single', 'tool_session', 'input_session'] as const)(
+      'honors a timely %s grant past the request deadline and rejects it at the grant deadline', async scope => {
+        const id = await session.createCliApprovalRequest({
+          ...dangerousArgs(TOOL_BASH, NPM_INSTALL, 'review', 1_000), allowedScopes: [scope],
+        });
+        jest.advanceTimersByTime(900);
+        const grant = requireRecord(await session.approveCliRequest(id, scope));
+        jest.advanceTimersByTime(999);
+        expect(await session.checkCliApprovalForInput(TOOL_BASH, NPM_INSTALL, {
+          allowInputSession: true, consume: false,
+        })).toBe(grant);
+        jest.advanceTimersByTime(1);
+        expect(session.checkCliApproval(TOOL_BASH, NPM_INSTALL)).toBeUndefined();
+        expect(await session.checkCliApprovalForInput(TOOL_BASH, NPM_INSTALL, { allowInputSession: true })).toBeUndefined();
+        expect(grant.consumed).toBe(false);
+      });
+
+    it('rechecks the deadline after awaiting the exact-input hash', async () => {
+      const id = await session.createCliApprovalRequest(dangerousArgs(TOOL_BASH, NPM_INSTALL, 'review', 1_000));
+      const grant = requireRecord(await session.approveCliRequest(id));
+      const checking = session.checkCliApprovalForInput(TOOL_BASH, NPM_INSTALL);
+      jest.advanceTimersByTime(1_000);
+      expect(await checking).toBeUndefined();
+      expect(grant.consumed).toBe(false);
     });
   });
 

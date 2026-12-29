@@ -1,4 +1,4 @@
-import { usableHookApproval, type HookApprovalGrant } from './HookApprovalGrant.js';
+import { hookPolicyRevision, usableHookApproval, type HookApprovalGrant } from './HookApprovalGrant.js';
 import { GatekeeperSession, type ApprovalNotifier } from '../../../handlers/mcp-aql/GatekeeperSession.js';
 import type { IConfirmationStore } from '../../../state/IConfirmationStore.js';
 import { redactToolInput, type AuditHmacResolver } from '../../../security/toolRedaction.js';
@@ -18,11 +18,10 @@ export class HostedHookApprovals {
     // Installation, credential revision, session and current policy participate
     // in the exact-input proof. Another installation or changed policy cannot
     // spend this approval, even with an identical command.
-    const policyHashes = await Promise.all(policy.map(async element =>
-      (await redactToolInput('HookPolicy', { element }, this.options.auditHmac)).hash));
-    policyHashes.sort((a, b) => a.localeCompare(b));
-    const bound = { ...input.input, __hookBinding: { credentialId: c.id, installationId: c.installationId, version: c.version, sessionId,
-      policy: policyHashes } };
+    const policyRevision = hookPolicyRevision(policy);
+    const bound = { ...input.input, __hookBinding: {
+      credentialId: c.id, installationId: c.installationId, version: c.version, sessionId, policyRevision,
+    } };
     const confirmation = metadataOnlyStore(this.options.confirmationStore(c.userId, sessionId));
     const session = new GatekeeperSession(undefined, 100, 100, confirmation, sessionId, this.options.auditHmac,
       this.options.onApprovalCreated?.(c.userId));
@@ -31,7 +30,9 @@ export class HostedHookApprovals {
     const approved = await session.checkCliApprovalForInput(input.tool_name, bound, {
       allowToolSession: false, allowInputSession: false, consume: false,
     });
-    if (approved && usableHookApproval(approved, hash)) return { allowed: true, grant: { sessionId, approvalId: approved.requestId, inputHash: hash } };
+    if (approved && usableHookApproval(approved, hash)) {
+      return { allowed: true, grant: { sessionId, approvalId: approved.requestId, inputHash: hash, policyRevision } };
+    }
     const pending = session.getAllCliApprovals().find(r => r.toolName === input.tool_name && r.toolInputHash === hash &&
       !r.consumed && !r.approvedAt && !r.deniedAt && !r.expiredAt && !r.cancelledAt && Date.parse(r.requestedAt) + (r.ttlMs ?? 300000) > Date.now());
     if (pending) return { allowed: false, approvalId: pending.requestId };

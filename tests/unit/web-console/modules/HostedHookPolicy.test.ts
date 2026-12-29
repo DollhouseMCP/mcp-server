@@ -1,6 +1,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import { CanonicalHostedHookPolicyReader, evaluateHostedHookPolicy } from '../../../../src/web-console/modules/hooks/HostedHookPolicy.js';
 import { hookPolicy } from '../../../helpers/hostedHookFixture.js';
+import { hookPolicyRevision } from '../../../../src/web-console/modules/hooks/HookApprovalGrant.js';
 
 describe('current canonical hosted policy collection', () => {
   function fixture(live: ReturnType<typeof hookPolicy> | null) {
@@ -23,6 +24,16 @@ describe('current canonical hosted policy collection', () => {
     expect(policy.map(p => p.name)).toEqual(expect.arrayContaining(['owned-policy', 'ensemble', 'member', 'executing']));
     expect(await evaluateHostedHookPolicy({ tool_name: 'Bash', input: { command: 'make deploy' } }, policy)).toMatchObject({ decision: 'deny' });
     expect(f.findByName).toHaveBeenCalledWith('owner', 'skills', 'member');
+  });
+  it('includes a changed member version in the revision and ignores collection order', async () => {
+    const { reader, records } = fixture(hookPolicy('ask'));
+    const member = records.get('skills:member');
+    member.version = 1;
+    const original = await reader.load('owner', 'verified-session');
+    const revision = hookPolicyRevision(original);
+    expect(hookPolicyRevision([...original].reverse())).toBe(revision);
+    member.version++;
+    expect(hookPolicyRevision(await reader.load('owner', 'verified-session'))).not.toBe(revision);
   });
   it('does not authorize from stored Console activations when the originating collector is unavailable', async () => {
     const f = fixture(null); await expect(f.reader.load('owner', 'other-replica')).rejects.toThrow('Originating');

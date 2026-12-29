@@ -26,6 +26,7 @@ import { logger } from '../../utils/logger.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import { GatekeeperSession, type ClientInfo } from './GatekeeperSession.js';
 import { GatekeeperConfig, type GatekeeperConfigOptions } from './GatekeeperConfig.js';
+import { resolveOverrideRule } from './LocalPolicyOverrides.js';
 import type { AuditHmacResolver } from '../../security/toolRedaction.js';
 import type { ContextTracker } from '../../security/encryption/ContextTracker.js';
 import {
@@ -370,6 +371,10 @@ export class Gatekeeper {
     // If element policy denies, return immediately
     if (policyResult.permissionLevel === PermissionLevel.DENY) {
       const decision = createDecisionFromPolicy(operation, policyResult, elementType);
+      const rule = policyResult.matchedPolicy === 'deny'
+        ? resolveOverrideRule({ operation, elementType, params: input.params ?? {} }, activeElements, operations)
+        : undefined;
+      decision.denialKind = rule?.kind ?? 'hard';
       this.logAuditEvent(operation, endpoint, decision, elementType, session);
       return decision;
     }

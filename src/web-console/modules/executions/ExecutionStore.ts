@@ -6,6 +6,7 @@ import {
   type ConfirmationRecord,
 } from '../../../handlers/mcp-aql/GatekeeperTypes.js';
 import type { DatabaseInstance } from '../../../database/connection.js';
+import type { DrizzleTx } from '../../../database/db-utils.js';
 import { withSystemContext } from '../../../database/admin.js';
 import { agentStates, elements, sessions } from '../../../database/schema/index.js';
 import type {
@@ -21,7 +22,7 @@ import type {
 const DEFAULT_APPROVAL_TTL_MS = 300_000;
 
 export interface SessionExecutionReader {
-  list(userId: string, sessionId: string): Promise<readonly SessionExecutionSummaryDto[]>;
+  list(userId: string, sessionId: string, tx?: DrizzleTx): Promise<readonly SessionExecutionSummaryDto[]>;
   find(userId: string, sessionId: string, goalId: string): Promise<SessionExecutionDetailDto | null>;
   stream(userId: string, sessionId: string, goalId: string): AsyncIterable<SessionExecutionDetailDto>;
 }
@@ -98,8 +99,8 @@ interface AgentDecisionRecord {
 export class PostgresSessionExecutionReader implements SessionExecutionReader {
   constructor(private readonly db: DatabaseInstance) {}
 
-  async list(userId: string, sessionId: string): Promise<readonly SessionExecutionSummaryDto[]> {
-    const rows = await this.loadRows(userId, sessionId);
+  async list(userId: string, sessionId: string, tx?: DrizzleTx): Promise<readonly SessionExecutionSummaryDto[]> {
+    const rows = await this.loadRows(userId, sessionId, tx);
     return rows
       .flatMap(row => executionRecordsFromRow(row))
       .map(toSummary)
@@ -118,18 +119,19 @@ export class PostgresSessionExecutionReader implements SessionExecutionReader {
     if (record) yield record;
   }
 
-  private loadRows(userId: string, sessionId: string): Promise<readonly AgentExecutionStateRow[]> {
-    return withSystemContext(this.db, tx => tx
+  private loadRows(userId: string, sessionId: string, tx?: DrizzleTx): Promise<readonly AgentExecutionStateRow[]> {
+    const read = (executor: DrizzleTx) => executor
       .select({
         agentName: elements.name,
         sessionId: agentStates.sessionId,
         goals: agentStates.goals,
         decisions: agentStates.decisions,
       })
-        .from(agentStates)
-        .innerJoin(elements, and(eq(elements.id, agentStates.agentId), eq(elements.userId, userId)))
-        .where(and(eq(agentStates.userId, userId), eq(agentStates.sessionId, sessionId)))
-        .orderBy(desc(agentStates.lastActive), desc(agentStates.id)));
+      .from(agentStates)
+      .innerJoin(elements, and(eq(elements.id, agentStates.agentId), eq(elements.userId, userId)))
+      .where(and(eq(agentStates.userId, userId), eq(agentStates.sessionId, sessionId)))
+      .orderBy(desc(agentStates.lastActive), desc(agentStates.id));
+    return tx ? read(tx) : withSystemContext(this.db, read);
   }
 }
 

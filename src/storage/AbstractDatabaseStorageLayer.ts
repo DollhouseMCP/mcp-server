@@ -6,7 +6,7 @@
  * readContent) and common infrastructure. Subclasses implement
  * writeContent and deleteContent for their specific element types.
  *
- * All queries are RLS-scoped via withUserContext/withUserRead.
+ * Reads are tenant-scoped, including policy reads on a caller's transaction.
  *
  * @since v2.2.0 — Phase 4, Step 4.3
  */
@@ -15,7 +15,7 @@ import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
 import { eq, and, or, gt, inArray, sql } from 'drizzle-orm';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import type { DatabaseInstance } from '../database/connection.js';
-import { withUserRead } from '../database/rls.js';
+import { withElementRead } from './PolicyReadTransaction.js';
 import { elements, elementTags } from '../database/schema/elements.js';
 import type { UserIdResolver } from '../database/UserContext.js';
 import { isSerializationFailure, type DrizzleTx } from '../database/db-utils.js';
@@ -138,7 +138,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     // Explicit userId in all queries for defense-in-depth (alongside RLS)
     // and to enable composite index utilization on idx_elements_scan/idx_elements_user_type.
     try {
-      const rows = await withUserRead(this.db, userId, async (tx) => {
+      const rows = await withElementRead(this.db, userId, async (tx) => {
         if (!isFullScan && lastScan) {
           return tx
             .select({ id: elements.id, name: elements.name, updatedAt: elements.updatedAt })
@@ -235,7 +235,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
       ? or(eq(elements.userId, userId), eq(elements.visibility, 'public'))
       : eq(elements.userId, userId);
 
-    return withUserRead(this.db, userId, async (tx) => {
+    return withElementRead(this.db, userId, async (tx) => {
       const rows = await tx
         .select({
           id: elements.id,
@@ -256,12 +256,8 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
           eq(elements.elementType, this.elementType),
         ));
 
-      // Batch-load tags for all elements. When includePublic is set, pass a
-      // hint so foreign (cross-user public) IDs go through a separate loader
-      // that honors element_tags RLS — which is strict owner-only and would
-      // otherwise silently return empty tag arrays for public rows authored
-      // by other users.
-      const tagsByElementId = await this.batchLoadTags(tx, rows.map(r => r.id));
+      // Only discovery can include public elements and their cross-user tags.
+      const tagsByElementId = await this.batchLoadTags(tx, rows.map(r => r.id), options?.includePublic ? undefined : userId);
 
       return this.mapRowsToSummaries(rows, tagsByElementId, tx);
     });
@@ -477,7 +473,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     identifier: string,
   ): Promise<DatabaseStorageIdentity | undefined> {
     const userId = this.userId;
-    return withUserRead(this.db, userId, tx =>
+    return withElementRead(this.db, userId, tx =>
       this.resolveIdentityInTransaction(tx, userId, elementType, identifier));
   }
 
@@ -539,17 +535,14 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
 
   async readContent(relativePath: string): Promise<string> {
     assertRowReference(relativePath);
-    const row = await withUserRead(this.db, this.userId, async (tx) => {
-      // RLS is authoritative for cross-user visibility: the elements_select
-      // policy (migration 0005) returns rows where user_id matches the caller
-      // OR visibility = 'public'. Adding an explicit user_id filter here would
-      // re-block public reads and defeat the whole point of the policy — so
-      // RLS enforces visibility while the element-type predicate confines reads
-      // to this typed layer. The primary-key lookup still uses the id index.
+    const userId = this.userId;
+    const row = await withElementRead(this.db, userId, async (tx) => {
+      // Mirror elements_select (migration 0005) even on the hook store's system connection.
       const rows = await tx
         .select({ rawContent: elements.rawContent })
         .from(elements)
-        .where(and(eq(elements.id, relativePath), eq(elements.elementType, this.elementType)))
+        .where(and(eq(elements.id, relativePath), eq(elements.elementType, this.elementType),
+          or(eq(elements.userId, userId), eq(elements.visibility, 'public'))))
         .limit(1);
       // `.at(0)` (vs `rows[0]`) keeps `undefined` in the type so the
       // not-found guard below stays meaningful without noUncheckedIndexedAccess.
@@ -570,7 +563,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
   }> {
     assertRowReference(relativePath);
     const userId = this.userId;
-    const rows = await withUserRead(this.db, userId, tx => tx.select({
+    const rows = await withElementRead(this.db, userId, tx => tx.select({
       id: elements.id, name: elements.name, content: elements.rawContent,
       revision: elements.storageRevision,
     }).from(elements).where(and(eq(elements.id, relativePath),
@@ -781,22 +774,11 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     return error;
   }
 
-  /**
-   * Batch-load tags for a set of element IDs within an existing transaction.
-   *
-   * CONTRACT: callers MUST invoke inside a `withUserRead` /
-   * `withUserContext` block. There is no defense-in-depth `user_id = :me`
-   * filter here — RLS on `element_tags` (migrations 0004 + 0006) is the sole
-   * visibility gate. The filter was removed in Phase 4.4 Piece 2 so tags
-   * attached to cross-user public elements come through when discovery is
-   * requested; re-adding it would silently strip those tags and regress
-   * include_public behavior. Without an active user context, the RLS
-   * predicate fails closed (missing `app.current_user_id` → NULL → no rows
-   * match owner branch, only public-attached rows match the EXISTS branch).
-   */
+  /** The IDs must come from the visibility-filtered element query in this transaction. */
   protected async batchLoadTags(
     tx: DrizzleTx,
     elementIds: string[],
+    ownerId?: string,
   ): Promise<Map<string, string[]>> {
     const tagsByElementId = new Map<string, string[]>();
     if (elementIds.length === 0) return tagsByElementId;
@@ -804,7 +786,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     const tagRows = await tx
       .select({ elementId: elementTags.elementId, tag: elementTags.tag })
       .from(elementTags)
-      .where(inArray(elementTags.elementId, elementIds));
+      .where(and(inArray(elementTags.elementId, elementIds), ownerId ? eq(elementTags.userId, ownerId) : undefined));
 
     for (const t of tagRows) {
       const existing = tagsByElementId.get(t.elementId) ?? [];

@@ -790,11 +790,10 @@ export class GatekeeperHandler {
     toolName: string, input: Record<string, unknown>, outcome: PermissionOutcome, agentIdentity?: string,
   ): Promise<Record<string, unknown>> {
     const { classification, ownership, elementDecision, elements } = outcome;
-    if (ownership?.behavior === 'deny') {
-      return this.buildOwnershipDeny(toolName, classification, ownership, agentIdentity);
-    }
-    if (elementDecision?.behavior === 'deny') {
-      return this.buildElementDeny(toolName, classification, elementDecision, agentIdentity);
+    if (outcome.decision === 'deny') {
+      if (ownership?.behavior === 'deny') return this.buildOwnershipDeny(toolName, classification, ownership, agentIdentity);
+      if (elementDecision) return this.buildElementDeny(toolName, classification, elementDecision, agentIdentity);
+      return this.buildStaticDeny(toolName, classification, agentIdentity);
     }
     const policyContext = elementDecision?.policyContext;
     if (outcome.decision === 'ask') {
@@ -813,10 +812,11 @@ export class GatekeeperHandler {
         reason, denyReason: outcome.denyReason ?? reason, policySource: outcome.policySource ?? 'unknown', policyContext,
       });
     }
-    return this.resolveStaticClassification(toolName, input, classification, agentIdentity) ?? {
+    const stage = classification.behavior === 'allow' ? 'static_classification' : 'default';
+    return {
       behavior: 'allow', updatedInput: input,
-      classification: { riskLevel: classification.riskLevel, reason: classification.reason, stage: 'default' },
-      policyContext,
+      classification: { riskLevel: classification.riskLevel, reason: classification.reason, stage },
+      ...(stage === 'default' && { policyContext }),
     };
   }
 
@@ -857,26 +857,11 @@ export class GatekeeperHandler {
     return { valid: true, input };
   }
 
-  private resolveStaticClassification(
+  private buildStaticDeny(
     toolName: string,
-    toolInput: Record<string, unknown>,
     classification: ReturnType<typeof classifyTool>,
     agentIdentity: string | undefined
-  ): Record<string, unknown> | null {
-    if (classification.behavior === 'allow') {
-      return {
-        behavior: 'allow',
-        updatedInput: toolInput,
-        classification: {
-          riskLevel: classification.riskLevel,
-          reason: classification.reason,
-          stage: 'static_classification',
-        },
-      };
-    }
-    if (classification.behavior !== 'deny') {
-      return null;
-    }
+  ): Record<string, unknown> {
     SecurityMonitor.logSecurityEvent({
       type: 'PERMISSION_PROMPT_DENIED',
       severity: 'MEDIUM',
@@ -1113,6 +1098,7 @@ export class GatekeeperHandler {
         policyContext: policyResult.policyContext,
       } : undefined,
       finalBehavior: outcome.decision === 'ask' ? 'confirm' : outcome.decision,
+      denialKind: outcome.denialKind,
       reason: outcome.reason,
     };
   }
