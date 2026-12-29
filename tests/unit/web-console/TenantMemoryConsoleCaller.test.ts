@@ -87,6 +87,10 @@ function composed(f: Awaited<ReturnType<typeof fixture>>) {
   const service=new PortfolioService(store,{} as IUserIntegrationStore,{} as IPortfolioSyncJobStore);
   return {provider,store,service,managers};
 }
+function memorySummary(name: string) {
+  return { filePath: 'owned.yaml', name, description: 'Selected tenant memory', version: '1.0.0',
+    author: '', tags: [], mtimeMs: 1, sizeBytes: 1 };
+}
 function request(userId:string):ConsoleRequest {
   return {params:{},query:{type:'memories'},body:{},headers:{},consoleAuthentication:{userId,sessionIdHash:Buffer.alloc(32,7),
     authSub:'owned-console-test',authzVersion:1,grantedCapabilities:['console:self'],elevation:null}} as unknown as ConsoleRequest;
@@ -129,8 +133,9 @@ describe('tenant-bound console caller store',()=>{
   it('uses one actual selected manager for a console operation without root lookup or recapture',async()=>{
     const f=await fixture();for(const id of [f.first,f.second])f.modes.set(id,[{protocol_version:1,profile:DATABASE_MEMORY_LEGACY_PROFILE,mode:'legacy',generation:'1'}]);
     const {provider,service,managers}=composed(f);const selected=await f.scope.run(f.second,()=>f.registry.resolve(f.registry.capture()));
-    const memory=new Memory({name:'Selected Console Memory',description:'Selected tenant memory'},f.container.resolve('MetadataService'));
-    const rootList=jest.spyOn(managers.memories,'listReport').mockResolvedValue({items:[],failures:[],complete:true});const list=jest.spyOn(selected,'listReport').mockResolvedValue({items:[memory],failures:[],complete:true});
+    const memory=memorySummary('Selected Console Memory');
+    const rootList=jest.spyOn(managers.memories,'summaryReport').mockResolvedValue({items:[],failures:[],complete:true});
+    const list=jest.spyOn(selected,'summaryReport').mockResolvedValue({items:[memory],failures:[],complete:true});
     const resolve=jest.spyOn(provider,'resolve');
     await f.scope.run(f.second,()=>f.tracker.runAsync(invocation(f.tracker,f.second),async()=>{
       const result=await service.listElements(request(f.second));expect(result.status).toBe(200);expect(JSON.stringify(result)).toContain('Selected Console Memory');
@@ -139,7 +144,7 @@ describe('tenant-bound console caller store',()=>{
   });
   it('refuses context drift during initialization before selected discovery',async()=>{
     const f=await fixture();const {service}=composed(f);const wait=deferred();f.setPause(wait.promise);
-    const list=jest.spyOn(MemoryManager.prototype,'listReport');const context=invocation(f.tracker,f.first);
+    const list=jest.spyOn(MemoryManager.prototype,'summaryReport');const context=invocation(f.tracker,f.first);
     await f.tracker.runAsync(context,async()=>{
       const pending=service.listElements(request(f.first));context.requestId=randomUUID();wait.resolve();
       await expect(pending).rejects.toThrow('context changed');
@@ -147,7 +152,7 @@ describe('tenant-bound console caller store',()=>{
   });
   it('does not turn drift during an awaited list into an empty or invalid-summary success',async()=>{
     const f=await fixture();const {service}=composed(f);const selected=await f.registry.resolve(f.registry.capture());
-    const entered=deferred();const release=deferred();jest.spyOn(selected,'listReport').mockImplementation(async()=>{entered.resolve();await release.promise;return {items:[],failures:[],complete:true};});
+    const entered=deferred();const release=deferred();jest.spyOn(selected,'summaryReport').mockImplementation(async()=>{entered.resolve();await release.promise;return {items:[],failures:[],complete:true};});
     const context=invocation(f.tracker,f.first);
     await f.tracker.runAsync(context,async()=>{
       const pending=service.listElements(request(f.first));try{await Promise.race([entered.promise,pending.then(()=>{throw new Error('Listing completed before owned barrier');})]);context.requestId=randomUUID();}finally{release.resolve();}
@@ -172,9 +177,9 @@ describe('tenant-bound console caller store',()=>{
   it('refuses binding drift after a collection read containing readable items',async()=>{
     const f=await fixture();f.modes.set(f.first,[{protocol_version:1,profile:DATABASE_MEMORY_LEGACY_PROFILE,mode:'legacy',generation:'1'}]);
     const {service}=composed(f);const manager=await f.registry.resolve(f.registry.capture());
-    const memory=new Memory({name:'Parsing Memory',description:'Owned parsing memory'},f.container.resolve('MetadataService'));
+    const memory=memorySummary('Parsing Memory');
     const entered=deferred();const release=deferred();
-    jest.spyOn(manager,'listReport').mockImplementation(async()=>{entered.resolve();await release.promise;return {items:[memory],failures:[],complete:true};});
+    jest.spyOn(manager,'summaryReport').mockImplementation(async()=>{entered.resolve();await release.promise;return {items:[memory],failures:[],complete:true};});
     const context=invocation(f.tracker,f.first);
     await f.tracker.runAsync(context,async()=>{
       const pending=service.listElements(request(f.first));try{await Promise.race([entered.promise,pending.then(()=>{throw new Error('Listing completed before owned barrier');})]);context.requestId=randomUUID();}finally{release.resolve();}

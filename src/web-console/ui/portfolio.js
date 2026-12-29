@@ -8,7 +8,7 @@
  * Collection data from /api/v1/collection/* (browse) with install writing to
  * /api/v1/me/portfolio/from-collection.
  *
- * Collection is lazy-loaded the first time its source tab is opened. The source
+ * Collection loads alongside the portfolio when browsing is enabled. The source
  * control is absent when the route manifest omits collection browsing; a
  * degraded upstream shows the source's own message rather than a misleading
  * "empty collection".
@@ -47,14 +47,13 @@ const state = {
   sort: 'date-desc',
   view: 'grid',
   page: 1,
-  // Collection browse cache (lazy-loaded on first switch to the Collection tab).
+  // Collection browse cache.
   // status: idle | loading | ok | degraded | unavailable | error
   // installEnabled mirrors the list DTO's install_enabled: browse-only servers
   // don't register the install route, so no Install affordances should render.
   collection: { status: 'idle', detail: '', elements: [], installEnabled: true },
   // Catalog paths installed this session, so their cards can flip to "Installed".
   installed: new Set(),
-  summary: null,
 };
 
 let host;
@@ -155,51 +154,20 @@ function template() {
 async function load() {
   const grid = host.querySelector('#pf-grid');
   grid.innerHTML = '<li class="panel-placeholder">Loading portfolio…</li>';
-  const [list, summary] = await Promise.all([
-    get('/me/portfolio/elements'),
-    hasRoute('GET', '/me/portfolio') ? get('/me/portfolio') : Promise.resolve(null),
-  ]);
+  const list = await get('/me/portfolio/elements');
   if (list.status !== 200) {
     grid.innerHTML = `<li class="panel-placeholder">Couldn't load your portfolio (status ${escapeHtml(list.status)}).</li>`;
     return;
   }
-  // Local portfolio elements are flagged so the LOCAL badge + Portfolio source filter work.
-  state.elements = (list.body?.elements ?? []).filter(Boolean).map(el => ({ ...el, _local: true }));
-  state.readReport = list.body;
-  state.summary = summary?.status === 200 ? summary.body : null;
+  setPortfolio(list.body);
   paint();
-  // The list DTO is lean; hydrate the rich card fields (description/author/
-  // category) from each element's full detail — the legacy did the same. No
-  // backend change: GET /me/portfolio/elements/:type/:name returns metadata.
-  void hydrateDetails();
 }
 
-const HYDRATE_CONCURRENCY = 8;
-
-async function hydrateDetails() {
-  const queue = state.elements.filter(el => el.name && el.type && el._hydrated === undefined);
-  let next = 0;
-  const worker = async () => {
-    if (next >= queue.length) return;
-    const el = queue[next++];
-    el._hydrated = false;
-    try {
-      const res = await get(`/me/portfolio/elements/${encodeURIComponent(el.type)}/${encodeURIComponent(el.name)}`);
-      if (res.status === 200 && res.body) {
-        const m = res.body.metadata ?? {};
-        el.metadata = m;                 // keep the full stored frontmatter
-        el.content = res.body.content;   // for the detail view (next increment)
-        el._etag = res.etag;
-        el.description = str(m.description);
-        el.author = str(m.author);
-        el.category = str(m.category);
-        el._hydrated = true;
-      }
-    } catch { /* leave the card with its summary fields */ }
-    await worker();
-  };
-  await Promise.all(Array.from({ length: Math.min(HYDRATE_CONCURRENCY, queue.length) }, worker));
-  render(); // re-render once with the enriched fields filled in
+function setPortfolio(report) {
+  state.readReport = report;
+  state.elements = (report?.elements ?? []).filter(Boolean).map(el => ({
+    ...el, _local: true, description: str(el.description), author: str(el.author), category: str(el.category),
+  }));
 }
 
 function str(v) { return typeof v === 'string' && v.trim() ? v : undefined; }
@@ -209,7 +177,7 @@ function str(v) { return typeof v === 'string' && v.trim() ? v : undefined; }
 const COLLECTION_PAGE_SIZE = 100; // server cap; the catalog is small
 const COLLECTION_MAX_PAGES = 20;  // safety bound on the page walk
 
-// Lazy-load the whole catalog once, then filter/sort/search client-side like the
+// Load the whole catalog once, then filter/sort/search client-side like the
 // portfolio does. Re-entrancy guarded by the 'loading' status.
 async function loadCollection() {
   if (state.collection.status === 'loading') return;
@@ -284,9 +252,8 @@ function renderSummary() {
   const summary = host.querySelector('#pf-summary');
   if (!summary) return;
   if (state.source === 'portfolio') {
-    const total = state.summary?.total_elements;
-    summary.textContent = Number.isSafeInteger(total)
-      ? elementCount(total, 'portfolio')
+    summary.textContent = state.readReport
+      ? elementCount(state.elements.length, 'portfolio')
       : 'Your portfolio';
     return;
   }
@@ -429,7 +396,7 @@ function render() {
 function card(el) {
   const singular = TYPE_META[el.type]?.singular ?? el.type;
   const label = capitalize(TYPE_META[el.type]?.singular ?? el.type);
-  const stale = el.validation_status && el.validation_status !== 'valid';
+  const invalid = el.validation_status === 'invalid';
   const tagItems = (el.tags || []).slice(0, 5).map(t => `<li class="tag">${escapeHtml(t)}</li>`).join('');
   const isCollection = el.source === 'collection';
   const actions = isCollection ? installAction(el) : portfolioCardActions(el);
@@ -443,7 +410,7 @@ function card(el) {
         <span class="type-badge" data-type="${escapeAttr(singular)}">${escapeHtml(label)}</span>
         ${el._local ? '<span class="source-badge">LOCAL</span>' : ''}
         ${isCollection ? '<span class="source-badge source-badge-collection">COLLECTION</span>' : ''}
-        ${stale ? `<span class="unavailable-badge">${escapeHtml(el.validation_status)}</span>` : ''}
+        ${invalid ? `<span class="unavailable-badge">${escapeHtml(el.validation_status)}</span>` : ''}
       </div>
       <span class="card-expand-icon" aria-hidden="true">&#9662;</span>
     </div>
@@ -452,7 +419,7 @@ function card(el) {
     <footer class="card-footer">
       <div class="card-meta">
         ${el.author ? `<span class="meta-author">${escapeHtml(el.author)}</span>` : ''}
-        ${versionMeta(el.version)}
+        ${versionMeta(el.element_version ?? el.version)}
         ${el.category ? `<span class="meta-category">${escapeHtml(el.category)}</span>` : ''}
         ${el.updated_at ? `<span class="meta-date">${formatDate(el.updated_at)}</span>` : ''}
       </div>
@@ -533,7 +500,7 @@ function setCurrentCard(current) {
   }
 }
 
-// Hydration may have replaced the opener while a dialog or editor was open.
+// A refresh may have replaced the opener while a dialog or editor was open.
 function restorePortfolioFocus(previous) {
   if (previous?.isConnected && previous !== document.body && !previous.disabled) {
     focusItem(previous);
@@ -713,7 +680,7 @@ function setHeader(el) {
   dlg.querySelector('#pf-modal-title').textContent = title(el);
   dlg.querySelector('#pf-modal-type').textContent = label;
   dlg.querySelector('#pf-modal-author').textContent = el.author || el.metadata?.author ? `by ${el.author || el.metadata.author}` : '';
-  dlg.querySelector('#pf-modal-version').textContent = versionText(el.version);
+  dlg.querySelector('#pf-modal-version').textContent = versionText(el.metadata?.version ?? el.element_version ?? el.version);
   dlg.querySelector('#pf-modal-date').textContent = el.updated_at ? formatDate(el.updated_at) : '';
 
   // The Install action shows only for collection elements, and reflects whether
@@ -738,7 +705,10 @@ function renderModalBody() {
   if (modalShowRaw) {
     body.innerHTML = banner + `<pre class="element-source"><code class="element-code">${escapeHtml(rawSource(modalEl))}</code></pre>`;
   } else {
-    body.innerHTML = banner + renderElementDetail({ metadata: modalEl.metadata, content: modalContent, type: modalEl.type });
+    // The memory renderer already displays its YAML description.
+    const description = str(modalEl.metadata?.description) ?? str(modalEl.description);
+    const intro = description && modalEl.type !== 'memories' ? `<p class="detail-prose">${escapeHtml(description)}</p>` : '';
+    body.innerHTML = banner + intro + renderElementDetail({ metadata: modalEl.metadata, content: modalContent, type: modalEl.type });
   }
 }
 
@@ -785,17 +755,14 @@ function downloadElement(el) {
   URL.revokeObjectURL(a.href);
 }
 
-// Ensure the element's full detail (metadata incl. instructions + content) is
-// loaded before reconstructing its source — a card may be downloaded before the
-// background hydration reaches it.
+// Only explicit card actions need the full definition and its edit precondition.
 async function ensureLoaded(el) {
-  if (el.metadata && (typeof el.metadata.instructions === 'string' || el._hydrated)) return el;
-  const res = await get(`/me/portfolio/elements/${encodeURIComponent(el.type)}/${encodeURIComponent(el.name)}`);
-  if (res.status === 200 && res.body) {
-    el.metadata = res.body.metadata ?? {};
-    el.content = typeof res.body.content === 'string' ? res.body.content : '';
-    el._etag = res.etag;
-  }
+  if (el.metadata && typeof el.content === 'string') return el;
+  const res = await get(detailPath(el));
+  if (res.status !== 200 || typeof res.body?.content !== 'string') throw new Error('Element unavailable');
+  el.metadata = res.body.metadata ?? {};
+  el.content = res.body.content;
+  el._etag = res.etag;
   return el;
 }
 
@@ -878,17 +845,11 @@ async function installFromModal(btn) {
 // the Portfolio tab shows the new element without a jarring full "Loading…".
 async function refreshPortfolio() {
   try {
-    const [list, summary] = await Promise.all([
-      get('/me/portfolio/elements'),
-      hasRoute('GET', '/me/portfolio') ? get('/me/portfolio') : Promise.resolve(null),
-    ]);
+    const list = await get('/me/portfolio/elements');
     if (list.status !== 200) return;
-    state.elements = (list.body?.elements ?? []).filter(Boolean).map(el => ({ ...el, _local: true }));
-    state.readReport = list.body;
-    state.summary = summary?.status === 200 ? summary.body : state.summary;
-    renderSummary();
-    if (state.source !== 'collection') paint();
-    void hydrateDetails();
+    setPortfolio(list.body);
+    if (state.source === 'collection') renderSummary();
+    else paint();
   } catch { /* leave the current portfolio view; the next full load will catch up */ }
 }
 
@@ -942,6 +903,8 @@ async function editCard(element, button) {
       return;
     }
     authoring.openEdit(element, button);
+  } catch {
+    notify('This element could not be opened for safe editing.', 'error');
   } finally {
     button.disabled = false;
     button.textContent = prior;

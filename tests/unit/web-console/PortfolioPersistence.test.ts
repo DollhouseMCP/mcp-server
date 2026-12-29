@@ -31,6 +31,28 @@ describe.each(CONSOLE_PORTFOLIO_ELEMENT_TYPES)('portfolio persistence: %s', type
     metadata: { description: 'Persistence example', goal: 'Assist carefully', elements: [], instructions: 'Apply careful review.' },
     tags: ['original'], content: 'Original reference body', now: NOW };
 
+  it('shows the authored description and updated tags from the index after a write and an edit', async () => {
+    const { store, managers } = fixture();
+    const created = await store.create(input);
+    const manager = managers[type];
+    manager.clearCache();
+    const fullList = jest.spyOn(manager, 'listReport');
+    const summary = await store.summarizeByUser(USER_ID, { type, tag: 'ORIGINAL' });
+    expect(summary).toMatchObject({ complete: true, failures: [], items: [{
+      type, name: input.name, description: input.metadata.description, tags: input.tags,
+      validationStatus: 'unknown', updatedAt: expect.any(Date),
+    }] });
+    expect(fullList).not.toHaveBeenCalled();
+    expect(summary.items[0]).not.toHaveProperty('metadata');
+    expect(summary.items[0]).not.toHaveProperty('content');
+    const updated = await store.update({ userId: USER_ID, type, canonicalName: created.canonicalName,
+      expectedVersion: created.version, expectedContentHash: created.contentHash, now: NOW,
+      metadata: { ...created.metadata, description: 'Fresh description' }, tags: ['edited'] });
+    expect(updated).not.toBeNull();
+    expect((await store.summarizeByUser(USER_ID, { type, tag: 'edited' })).items)
+      .toMatchObject([{ description: 'Fresh description', tags: ['edited'] }]);
+  });
+
   it.each(['Renamed Element', null])('refuses rename to %s atomically while ordinary edits still work', async displayName => {
     const { store, managers } = fixture();
     const created = await store.create({ ...input, name: 'original-name', displayName: 'Original Name' });
@@ -66,6 +88,32 @@ describe.each(CONSOLE_PORTFOLIO_ELEMENT_TYPES)('portfolio persistence: %s', type
     expect((await store.findByName(USER_ID, type, input.name))?.tags).toEqual(['winner']);
   });
 
+});
+
+it('refuses an indexed row belonging to a different user', async () => {
+  const { managers, store } = fixture();
+  jest.spyOn(managers.memories, 'summaryReport').mockResolvedValue({ complete: true, failures: [], items: [{
+    filePath: 'foreign.yaml', name: 'Foreign', description: 'Other owner', version: '1.0.0',
+    userId: '00000000-0000-4000-8000-000000000002', tags: [], author: '', mtimeMs: 1, sizeBytes: 1,
+  }] });
+  await expect(store.summarizeByUser(USER_ID, { type: 'memories' })).rejects.toThrow('index owner');
+});
+
+it('preserves indexed survivors and failure evidence in filtered browsing without exposing bodies', async () => {
+  const { directory, store } = fixture();
+  const dir = path.join(directory, 'skills');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'wrapped.md'), [
+    '---', 'name: Wrapped', 'description: "  "', 'metadata:', '  description: |',
+    '    Imported café', '    notes', 'author: Reviewer', 'category: Code', 'version: 2.1.0',
+    'tags: [review]', '---', 'Private instructions',
+  ].join('\n'));
+  fs.writeFileSync(path.join(dir, 'broken.md'), '---\nname: [broken\n---\nPrivate content');
+  const report = await store.summarizeByUser(USER_ID, { type: 'skills', tag: 'REVIEW' });
+  expect(report).toMatchObject({ complete: false, failures: [{ reference: 'broken.md' }], items: [{
+    name: 'Wrapped', description: 'Imported café notes', author: 'Reviewer', category: 'Code', elementVersion: '2.1.0',
+  }] });
+  expect(JSON.stringify(report.items)).not.toContain('Private');
 });
 
 it('preserves a skill reference body through console import and save', async () => {

@@ -34,6 +34,8 @@ export function projectPortfolioSummary(value: unknown): PortfolioSummaryDto {
 export function projectPortfolioElementList(value: unknown): PortfolioElementListDto {
   const input = asRecord(value);
   return {
+    // Surface partial discovery without forwarding raw storage diagnostics.
+    ...(typeof input.complete === 'boolean' ? { complete: input.complete } : {}),
     elements: Array.isArray(input.elements)
       ? input.elements.map(projectPortfolioElementPartial)
       : [],
@@ -53,6 +55,10 @@ function projectPortfolioElementPartial(value: unknown): Partial<PortfolioElemen
   }
   if ('name' in input) projected.name = stringField(input.name);
   if ('display_name' in input) projected.display_name = nullableString(input.display_name);
+  if ('description' in input) projected.description = stringField(input.description);
+  if ('author' in input) projected.author = stringField(input.author);
+  if ('category' in input) projected.category = stringField(input.category);
+  if ('element_version' in input) projected.element_version = stringField(input.element_version);
   if ('version' in input) projected.version = positiveInteger(input.version);
   if ('updated_at' in input) projected.updated_at = stringField(input.updated_at);
   if ('validation_status' in input) projected.validation_status = validationStatus(input.validation_status);

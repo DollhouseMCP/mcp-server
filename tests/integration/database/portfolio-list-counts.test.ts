@@ -12,5 +12,6 @@ it.each(ALL_TYPES)('lists 50 %s with linear SQL cost and no projection queries',
   const small = await consoleListCounts('db', type, 10, {url: TEST_DB_URL, userId});
   await cleanupAllTestData();
   const large = await consoleListCounts('db', type, 50, {url: TEST_DB_URL, userId});
+  expect(large.browse.dataStatements).toBe(small.browse.dataStatements);
   expect(large.dataStatements).toBeLessThanOrEqual(5 * small.dataStatements + 10);
 });

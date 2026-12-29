@@ -35,6 +35,8 @@ export interface ElementIndexEntry {
   version: string;
   /** Author name */
   author: string;
+  /** Optional grouping label for browsing. */
+  category?: string;
   /** Classification tags */
   tags: string[];
   /** Last modification time in milliseconds (mirrors StorageItemMetadata.mtimeMs) */

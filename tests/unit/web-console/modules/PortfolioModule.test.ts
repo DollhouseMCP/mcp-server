@@ -344,6 +344,23 @@ describe('PortfolioModule', () => {
     });
   });
 
+  it('projects only requested card fields and keeps the revision distinct from the authored version', async () => {
+    const { module } = moduleFixture([portfolioElement({ metadata: {
+      description: '  Review\n  pull requests  ', author: ' Reviewer ', version: '2.4.0', category: 'Code',
+      private_note: 'owner-only',
+    } })]);
+    const list = findRoute(module.routes, ELEMENTS_PATH);
+    const result = await list.handler(consoleRequest({ query: {
+      fields: 'name,description,author,category,element_version,version,content,metadata',
+    } }));
+    const elements = [{ name: REVIEW_HELPER_NAME, description: 'Review pull requests', author: 'Reviewer',
+      category: 'Code', element_version: '2.4.0', version: 3 }];
+    expect(result.body).toEqual({ elements, complete: true, failures: [] });
+    expect(list.privacyProjector?.({ complete: false, failures: [{ reason: 'private' }],
+      elements: [{ ...elements[0], metadata: { private_note: 'owner-only' },
+        content: 'private', contentHash: CONTENT_HASH, userId: USER_ID }] })).toEqual({ elements, complete: false });
+  });
+
   it('returns detail with owner-private metadata and content for owned elements', async () => {
     const { module } = moduleFixture();
     const detail = findRoute(module.routes, ELEMENT_DETAIL_PATH);

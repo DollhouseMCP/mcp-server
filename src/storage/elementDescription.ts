@@ -1,0 +1,9 @@
+/** Only use declared description fields, including wrapped import metadata. */
+export function elementDescription(source: { readonly description?: unknown; readonly metadata?: unknown },
+  preferNested = false): string {
+  const nested = source.metadata;
+  const wrapped = nested && typeof nested === 'object' && !Array.isArray(nested) && 'description' in nested
+    ? nested.description : undefined;
+  const candidates = preferNested ? [wrapped, source.description] : [source.description, wrapped];
+  return candidates.find((value): value is string => typeof value === 'string' && value.trim().length > 0) ?? '';
+}

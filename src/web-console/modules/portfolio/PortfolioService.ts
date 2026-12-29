@@ -61,6 +61,10 @@ const PORTFOLIO_ELEMENT_FIELDS = new Set([
   'type',
   'name',
   'display_name',
+  'description',
+  'author',
+  'category',
+  'element_version',
   'version',
   'updated_at',
   'validation_status',
@@ -209,7 +213,7 @@ export class PortfolioService {
     if (fields.kind === 'invalid') return invalidRequest('fields query parameter contains unsupported portfolio fields.');
     const store = this.store.bindForOperation ? await this.store.bindForOperation(userId) : this.store;
     store.assertOperationBinding?.();
-    const records = await store.listByUser(userId, {
+    const records = await store.summarizeByUser(userId, {
       type: type.value,
       tag: tag ?? undefined,
     });

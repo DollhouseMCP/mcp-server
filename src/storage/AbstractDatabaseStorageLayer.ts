@@ -36,6 +36,10 @@ import {
 } from './IStorageLayer.js';
 import { ELEMENT_FILE_EXTENSIONS, databaseNameCandidates, foldedNameKey, namedCandidateTier, resolveNamedCandidateAmong, slugNameKey } from './ElementNameKeys.js';
 
+export type DatabaseSummaryRow = Pick<typeof elements.$inferSelect,
+  'id' | 'name' | 'description' | 'version' | 'author' | 'updatedAt' | 'byteSize' |
+  'autoLoad' | 'priority' | 'memoryType' | 'userId'> & { category: string | null };
+
 /**
  * Canonical key for case/format-insensitive name resolution: lowercase, with
  * runs of whitespace/underscores collapsed to a single hyphen and surrounding
@@ -240,7 +244,17 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
         .select({
           id: elements.id,
           name: elements.name,
-          description: elements.description,
+          // Older imports may only have a JSONB description. Return string scalars
+          // in the existing batch query, never the metadata document or raw content.
+          description: sql<string | null>`case
+            when ${elements.description} ~ '[^[:space:]]' then ${elements.description}
+            when jsonb_typeof(${elements.metadata}->'description') = 'string'
+              and ${elements.metadata}->>'description' ~ '[^[:space:]]' then ${elements.metadata}->>'description'
+            when jsonb_typeof(${elements.metadata}#>'{metadata,description}') = 'string'
+              then ${elements.metadata}#>>'{metadata,description}'
+          end`,
+          category: sql<string | null>`case when jsonb_typeof(${elements.metadata}->'category') = 'string'
+            then ${elements.metadata}->>'category' end`,
           version: elements.version,
           author: elements.author,
           updatedAt: elements.updatedAt,
@@ -835,19 +849,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
    * Subclasses can override to add extra fields (e.g., totalEntries for memories).
    */
   protected mapRowsToSummaries(
-    rows: Array<{
-      id: string;
-      name: string;
-      description: string | null;
-      version: string | null;
-      author: string | null;
-      updatedAt: Date;
-      byteSize: number;
-      autoLoad: boolean | null;
-      priority: number | null;
-      memoryType: string | null;
-      userId?: string;
-    }>,
+    rows: DatabaseSummaryRow[],
     tagsByElementId: Map<string, string[]>,
     _tx: DrizzleTx,
   ): ElementIndexEntry[] | Promise<ElementIndexEntry[]> {
@@ -855,6 +857,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
       filePath: row.id,
       name: row.name,
       description: row.description ?? '',
+      category: row.category ?? undefined,
       version: row.version ?? '1.0.0',
       author: row.author ?? '',
       tags: tagsByElementId.get(row.id) ?? [],

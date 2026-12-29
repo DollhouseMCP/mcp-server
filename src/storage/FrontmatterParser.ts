@@ -11,6 +11,7 @@ import { SecureYamlParser } from '../security/secureYamlParser.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { elementContentContext } from '../security/elementContentContext.js';
 import { storedElementName } from './ElementNameKeys.js';
+import { elementDescription } from './elementDescription.js';
 
 export interface FrontmatterData {
   name: string;
@@ -44,9 +45,6 @@ export class FrontmatterParser {
     const blank = typeof data.name !== 'string' || !data.name.trim();
     const sourceName = importName !== undefined && blank ? importName : data.name;
     const normalizedName = storedElementName(sourceName, elementType, stem);
-    const normalizedDescription = typeof data.description === 'string'
-      ? UnicodeValidator.normalizeProse(data.description)
-      : '';
     const normalizedVersion = typeof data.version === 'string'
       ? FrontmatterParser.normalizeText(data.version)
       : '';
@@ -62,9 +60,7 @@ export class FrontmatterParser {
     return {
       ...data,
       name: normalizedName,
-      description: normalizedDescription.length > 0
-        ? normalizedDescription
-        : '',
+      description: UnicodeValidator.normalizeProse(elementDescription(data)),
       version: normalizedVersion.length > 0
         ? normalizedVersion
         : '1.0.0',

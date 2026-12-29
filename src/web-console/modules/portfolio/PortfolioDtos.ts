@@ -17,6 +17,10 @@ export interface PortfolioElementSummaryDto {
   readonly type: ConsolePortfolioElementType;
   readonly name: string;
   readonly display_name: string | null;
+  readonly description?: string;
+  readonly author?: string;
+  readonly category?: string;
+  readonly element_version?: string;
   readonly version: number;
   readonly updated_at: string;
   readonly validation_status: ConsolePortfolioValidationStatus;
@@ -54,6 +58,7 @@ export interface PortfolioElementDeleteDto {
 }
 
 export interface PortfolioElementListDto {
+  readonly complete?: boolean;
   readonly elements: readonly Partial<PortfolioElementSummaryDto>[];
 }
 
@@ -131,6 +136,10 @@ export function serializePortfolioElementSummary(
     type: record.type,
     name: record.name,
     display_name: record.displayName,
+    ...(record.description === undefined ? {} : { description: record.description }),
+    ...(record.author ? { author: record.author } : {}),
+    ...(record.category ? { category: record.category } : {}),
+    ...(record.elementVersion ? { element_version: record.elementVersion } : {}),
     version: record.version,
     updated_at: record.updatedAt.toISOString(),
     validation_status: record.validationStatus,
