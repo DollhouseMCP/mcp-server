@@ -150,7 +150,12 @@ export class PostgresHookStore implements HookStore {
     assertUuid(userId, 'userId');
     const rows = await withUserContext(this.db, userId, tx => tx.select().from(hookDecisions)
       .where(eq(hookDecisions.userId, userId)).orderBy(desc(hookDecisions.createdAt)).limit(100));
-    return rows.map(({ model_integrity, ...row }) => ({ ...row, ...integrityFields(model_integrity) })) as HookDecisionAudit[];
+    return rows.map(({ model_integrity, sessionIds, ...row }) => ({
+      ...row,
+      // Legacy JSONB values need not be arrays. Keep arbitrary JSON out of owner history.
+      sessionIds: Array.isArray(sessionIds) ? sessionIds.filter(id => typeof id === 'string') : [],
+      ...integrityFields(model_integrity),
+    })) as HookDecisionAudit[];
   }
   async claimApprovals(c: HookCredential, grants: HookApprovalGrant[], audit?: HookDecisionAudit): Promise<boolean> {
     if (!grants.length) return true;

@@ -67,9 +67,13 @@ Send a single `POST /hooks/v1/evaluate` to the issued origin over HTTPS. Verify 
 
 Send `tool_name` and an object named `input`. Perform the same minimization yourself. The hosted route uses these two fields for evaluation. If omitted, `platform` comes from the credential. If present it must match exactly. For a custom installation send `custom`, even when the MCP client name is `generic`.
 
-The wrapper validates and forwards optional top-level `cwd`, `model`, `turn_id`, `tool_use_id` and `transcript_path`. The hosted route accepts these fields but ignores them for evaluation and session selection. You can omit them from direct calls. Only Claude Code credentials support `model_integrity` reports. The custom route ignores that field. Omit session selectors from the body, query and headers. Sending `session_id` or `sessionId` in a custom request body or query causes rejection. The native Claude HTTP `tool_input` envelope is a separate protocol.
+| Custom request fields | Hosted behavior |
+| --- | --- |
+| Top-level `cwd`, `model`, `turn_id`, `tool_use_id`, `transcript_path` | The wrapper validates and forwards these optional strings. The route accepts them and ignores them for policy and session selection. Omit them from direct calls to keep them local. |
+| `model_integrity` | Ignored for custom installations. Only Claude Code credentials support these reports. |
+| `session_id`, `sessionId` | Rejected in the body or query. Omit session headers too. The server selects verified sessions for the account and platform bound to the credential. |
 
-Accept only HTTP 200 with a valid v1 binding and a standard decision.
+The native Claude HTTP `tool_input` envelope is a separate protocol. Accept only HTTP 200 with a valid v1 binding and a standard decision. The example below uses a synthetic installation UUID.
 
 ```json
 {
@@ -88,7 +92,9 @@ Match `_dollhouseHook.installationId` exactly to the locally stored UUID. The HT
 
 Use a 2-second connect timeout and a 5-second total request timeout to match the wrapper defaults. The hosted wrapper makes one attempt and pauses probes for 20 seconds after DNS or connection failures. Block on any transport error, invalid or unbound response, or outage such as `{"status":"outage","code":"session_unavailable","reason":"…"}`. HTTP 400 indicates an invalid request or required HTTPS, 429 indicates throttling and 503 includes invalid, expired or revoked credentials and unavailable policy sessions. Resolve the cause before requesting a fresh decision.
 
-Review your account’s redacted decisions in **Connect → Local Hooks**. Elevated administrators with `console:admin:audit` can view approval metadata across accounts and platforms in **Audit → Approvals**. Filter by source `hook:custom` to see custom decisions. Hook decisions follow the account’s audit retention window, with a 90-day maximum and a 90-day default when no plan is available. Revoking an installation prevents further evaluation with its token. CLI status checks local files only.
+Review your account’s latest 100 decisions in **Connect → Local Hooks**. Elevated administrators with `console:admin:audit` can view approval metadata across accounts and platforms in **Audit → Approvals**. Filter by source `hook:custom` to see custom decisions.
+
+The account’s plan sets the retention window, bounded to 1–90 days. Without a plan it defaults to 90 days. Cleanup runs hourly by default and removes up to 5,000 expired hook decisions per run in batches of 500. Locked rows and any backlog can remain until later runs. Revoking an installation prevents further evaluation with its token. CLI status checks local files only.
 
 ## Optional Claude Code model integrity reports
 
