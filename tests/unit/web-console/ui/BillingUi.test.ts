@@ -187,6 +187,37 @@ describe('Billing tab visibility via the route manifest (single source of truth:
 });
 
 describe('Billing & Plan UI', () => {
+  it('shows a non-interactive shell immediately, makes one GET and enables actions only after a successful retry', async () => {
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    get.mockRejectedValueOnce(new Error('offline'));
+    const pending = billingUi.init(panel);
+    const refresh = () => panel.querySelector<HTMLButtonElement>('#billing-refresh-btn')!;
+    const portal = () => panel.querySelector<HTMLButtonElement>('#billing-portal-btn')!;
+
+    expect(panel.querySelector('h2')?.textContent).toBe('Billing & Plan');
+    expect(panel.querySelector('[role="status"]')?.textContent).toContain('Loading');
+    expect(panel.querySelector('#billing-tier-badge, [data-checkout-plan], #billing-delete-form')).toBeNull();
+    expect(refresh().disabled).toBe(true);
+    expect(portal().disabled).toBe(true);
+    refresh().click();
+    await pending;
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(get).toHaveBeenCalledWith('/me/billing');
+    expect(panel.querySelector('#billing-load-error')?.textContent).toContain('Could not reach');
+    expect(refresh().disabled).toBe(false);
+    expect(portal().disabled).toBe(true);
+
+    get.mockResolvedValueOnce({ status: 200, body: billingSnapshot() });
+    refresh().click();
+    refresh().click();
+    await flushMicrotasks();
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(post).not.toHaveBeenCalled();
+    expect(panel.querySelector('#billing-load-error')).toBeNull();
+    expect(panel.querySelector('#billing-tier-badge')?.textContent).toBe('Pro');
+    expect(portal().disabled).toBe(false);
+  });
+
   it('renders trial countdown banner, independent module status cards, quota bars, and Deterministic Gatekeeper 0-credit notice', async () => {
     get.mockResolvedValueOnce({ status: 200, body: billingSnapshot() });
     const panel = document.querySelector<HTMLElement>('#panel')!;
@@ -347,6 +378,15 @@ describe('Billing & Plan UI', () => {
     await flushMicrotasks();
     expect(panel.querySelector('#billing-promo-feedback')?.textContent).toContain('Promo rate limit exceeded.');
 
+    // An in-flight manual refresh must not overwrite the newer grant.
+    let finishRefresh!: (response: unknown) => void;
+    get.mockReturnValueOnce(new Promise(resolve => { finishRefresh = resolve; }));
+    const refresh = panel.querySelector<HTMLButtonElement>('#billing-refresh-btn')!;
+    refresh.click();
+    refresh.click();
+    expect(refresh.disabled).toBe(true);
+    expect(get).toHaveBeenCalledTimes(2);
+
     // Successful redemption refreshes the view with returned billing snapshot
     post.mockResolvedValueOnce({
       status: 200,
@@ -366,6 +406,11 @@ describe('Billing & Plan UI', () => {
     expect(post).toHaveBeenLastCalledWith('/me/billing/redeem', { body: { code: 'EVENT-2026' } });
     expect(panel.querySelector('#billing-tier-badge')?.textContent).toBe('Team');
     expect(panel.querySelector('#billing-promo-feedback')?.textContent).toContain('Team access granted');
+    finishRefresh({ status: 200, body: billingSnapshot({ effectiveTier: 'free' }) });
+    await flushMicrotasks();
+    expect(panel.querySelector('#billing-tier-badge')?.textContent).toBe('Team');
+    expect(panel.querySelector<HTMLButtonElement>('#billing-refresh-btn')?.disabled).toBe(false);
+    expect(get).toHaveBeenCalledTimes(2);
   });
 
   it.each([

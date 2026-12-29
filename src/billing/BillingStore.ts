@@ -3,7 +3,7 @@ import type { DatabaseInstance } from '../database/connection.js';
 import { withSystemContext } from '../database/admin.js';
 import { getErrorCode, type DrizzleTx } from '../database/db-utils.js';
 import { users } from '../database/schema/users.js';
-import { measureElementStorageUsage } from '../storage/ElementStorageUsageReporter.js';
+import { measureElementStorageUsage, type ElementStorageUsage } from '../storage/ElementStorageUsageReporter.js';
 import {
   billingCustomers,
   billingPlanWaitlist,
@@ -97,6 +97,8 @@ export interface IBillingConsoleStore {
   ): Promise<{ readonly overLimitPolicy: Snapshot['overLimitPolicy']; readonly monthlySpendCapCents: number }>;
   redeemPromoCode(userId: string, code: string, now?: Date): Promise<BillingPromoRedemptionResult>;
   getCurrentCreditUsage(userId: string, now?: Date): Promise<BillingCreditPeriodUsage>;
+  /** When supported, read both quota totals from the same owner-scoped query. */
+  getUserPortfolioUsage?(userId: string): Promise<ElementStorageUsage>;
   getUserPortfolioStorageBytes(userId: string): Promise<number>;
   recordSecurityAuditEvent(event: {
     readonly eventType: string;
@@ -334,10 +336,13 @@ export class PostgresBillingConsoleStore implements IBillingConsoleStore {
     });
   }
 
-  async getUserPortfolioStorageBytes(userId: string): Promise<number> {
+  getUserPortfolioUsage(userId: string): Promise<ElementStorageUsage> {
     // The storage-layer reporter is the single measurement shared with write admission.
-    const usage = await withSystemContext(this.db, tx => measureElementStorageUsage(tx, userId));
-    return usage.storageBytes;
+    return withSystemContext(this.db, tx => measureElementStorageUsage(tx, userId));
+  }
+
+  async getUserPortfolioStorageBytes(userId: string): Promise<number> {
+    return (await this.getUserPortfolioUsage(userId)).storageBytes;
   }
 
   async recordSecurityAuditEvent(event: {

@@ -440,7 +440,7 @@ function renderCheckoutBanner(checkoutParam) {
   if (checkoutParam === 'success') {
     return `
       <div class="billing-banner billing-banner--success" id="billing-checkout-banner" role="status">
-        <p><strong>Checkout complete.</strong> Your plan and module access have been updated.</p>
+        <p><strong>Returned from checkout.</strong> If your new plan isn’t visible yet, refresh in a moment while Stripe confirms the change.</p>
       </div>`;
   }
   if (checkoutParam === 'cancel') {
@@ -816,6 +816,7 @@ export async function init(panelEl, deps = {}) {
 
   const state = {
     billing: null,
+    pendingLoad: null,
     loadError: null,
     interval: 'month',
     checkoutParam: new URLSearchParams(globalThis.location?.search || '').get('checkout'),
@@ -866,6 +867,7 @@ export async function init(panelEl, deps = {}) {
     const canDelete = hasRoute('POST', '/me/account/delete');
     const canJoinWaitlist = hasRoute('POST', '/me/billing/waitlist');
     const billing = state.billing;
+    const loading = state.pendingLoad && !billing;
 
     // Only fixed markup and local catalog copy go in the template. Account
     // values are assigned to the resulting DOM in populateBilling below.
@@ -881,12 +883,13 @@ export async function init(panelEl, deps = {}) {
             <p class="billing-hero-sub">Manage your hosted plan, independent module access, usage quotas, and account data portability.</p>
           </div>
           <div class="billing-hero-actions">
-            <button class="btn btn-ghost" id="billing-refresh-btn" type="button">Refresh</button>
-            <button class="btn btn-primary" id="billing-portal-btn" type="button">Manage Billing &amp; Invoices</button>
+            <button class="btn btn-ghost" id="billing-refresh-btn" type="button"${state.pendingLoad ? ' disabled' : ''}>Refresh</button>
+            <button class="btn btn-primary" id="billing-portal-btn" type="button" disabled>Manage Billing &amp; Invoices</button>
           </div>
         </header>
-        ${renderCheckoutBanner(state.checkoutParam)}
+        ${loading ? '<p class="billing-note" role="status">Loading your plan and usage…</p>' : ''}
         ${billing ? `
+          ${renderCheckoutBanner(state.checkoutParam)}
           <section class="billing-card" aria-labelledby="billing-modules-heading">
             <div class="billing-card-head">
               <h3 id="billing-modules-heading">Module Entitlements</h3>
@@ -907,9 +910,10 @@ export async function init(panelEl, deps = {}) {
           ${renderPolicyAndPromo(billing)}
           ${renderUpgradePlans(billing, state.interval, canJoinWaitlist, state.pendingWaitlistPlans)}
         ` : ''}
-        ${renderAccountActions(canExport, canDelete, canImport)}
+        ${loading ? '' : renderAccountActions(canExport, canDelete, canImport)}
       </div>`;
 
+    if (loading) return;
     if (billing) populateBilling(billing);
     if (state.loadError) {
       const error = billingBanner('error', '', state.loadError, 'alert');
@@ -924,7 +928,9 @@ export async function init(panelEl, deps = {}) {
       Promise.resolve(deps.viewPortfolioImport?.()).catch(() => toast('Could not open portfolio import.', 'error'));
     });
 
-    panelEl.querySelector('#billing-refresh-btn')?.addEventListener('click', () => {
+    panelEl.querySelector('#billing-refresh-btn')?.addEventListener('click', event => {
+      if (state.pendingLoad) return;
+      event.currentTarget.disabled = true;
       loadBilling().catch(() => toast('Could not refresh billing details.', 'error'));
     });
 
@@ -1032,18 +1038,23 @@ export async function init(panelEl, deps = {}) {
   }
 
   async function loadBilling() {
-    try {
-      const res = await get('/me/billing');
-      if (res.status === 200 && res.body) {
-        state.billing = res.body;
-        state.loadError = null;
-      } else {
-        state.billing = null;
-        state.loadError = extractErrorDetail(res, 'Billing details are currently unavailable.');
-      }
-    } catch {
+    const request = get('/me/billing');
+    state.pendingLoad = request;
+    state.loadError = null;
+    // Show the shell immediately on first load, but keep the page stable on refresh.
+    if (!state.billing) render();
+
+    const res = await request.catch(() => null);
+    // A newer snapshot from promo redemption supersedes an outstanding refresh.
+    if (state.pendingLoad !== request) return;
+    state.pendingLoad = null;
+    if (res?.status === 200 && res.body) {
+      state.billing = res.body;
+    } else {
       state.billing = null;
-      state.loadError = 'Could not reach the billing service.';
+      state.loadError = res
+        ? extractErrorDetail(res, 'Billing details are currently unavailable.')
+        : 'Could not reach the billing service.';
     }
     render();
   }
@@ -1226,6 +1237,7 @@ export async function init(panelEl, deps = {}) {
         return;
       }
       if (res.body.billing) {
+        state.pendingLoad = null;
         state.billing = res.body.billing;
         state.loadError = null;
         render();

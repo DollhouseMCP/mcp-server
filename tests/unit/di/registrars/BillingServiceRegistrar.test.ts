@@ -5,7 +5,8 @@ import {
   resolveBillingConfigFromEnv,
 } from '../../../../src/di/registrars/BillingServiceRegistrar.js';
 import type { DiContainerFacade } from '../../../../src/di/DiContainerFacade.js';
-import type { BillingService } from '../../../../src/billing/BillingService.js';
+import type { BillingPortfolioElementReader, BillingService } from '../../../../src/billing/BillingService.js';
+import type { IBillingConsoleStore } from '../../../../src/billing/BillingStore.js';
 import type { BillingCleanupScheduler } from '../../../../src/billing/BillingCleanup.js';
 import { DEFAULT_BILLING_PLAN_CATALOG } from '../../../../src/billing/BillingConfig.js';
 import type { PlanCatalog } from '../../../../src/billing/model.js';
@@ -266,7 +267,8 @@ describe('BillingServiceRegistrar (#3396 Fix 3)', () => {
     const billingService = container.resolve<BillingService>(BILLING_SERVICE_NAMES.service);
     expect(container.hasRegistration(BILLING_SERVICE_NAMES.cleanupScheduler)).toBe(false);
 
-    const summarizeByUser = jest.fn(async () => ({ items: [{ id: 'e1' }, { id: 'e2' }, { id: 'e3' }] }));
+    const summarizeByUser = jest.fn<BillingPortfolioElementReader['summarizeByUser']>()
+      .mockResolvedValue({ items: [{ id: 'e1' }, { id: 'e2' }, { id: 'e3' }] });
     const countActivePresenceByUser = jest.fn(async () => 4);
     container.register(WEB_CONSOLE_SERVICE_NAMES.portfolioStore, () => ({ summarizeByUser }));
     container.register(WEB_CONSOLE_SERVICE_NAMES.runtimeSessionControlStore, () => ({ countActivePresenceByUser }));
@@ -274,6 +276,7 @@ describe('BillingServiceRegistrar (#3396 Fix 3)', () => {
     const store = container.resolve<{
       readFreshSnapshot: jest.Mock;
       getCustomerByUserId: jest.Mock;
+      getUserPortfolioUsage: IBillingConsoleStore['getUserPortfolioUsage'];
       getUserPortfolioStorageBytes: jest.Mock;
       getCurrentCreditUsage: jest.Mock;
     }>(BILLING_SERVICE_NAMES.store);
@@ -282,6 +285,9 @@ describe('BillingServiceRegistrar (#3396 Fix 3)', () => {
     const { deriveSnapshot } = await import('../../../../src/billing/model.js');
     store.readFreshSnapshot = jest.fn(async () => deriveSnapshot(catalog, [], [], now));
     store.getCustomerByUserId = jest.fn(async () => null);
+    // Simulate a byte-only adapter to exercise late resolution of the fallback reader.
+    expect(store.getUserPortfolioUsage).toEqual(expect.any(Function));
+    store.getUserPortfolioUsage = undefined;
     store.getUserPortfolioStorageBytes = jest.fn(async () => 123);
     store.getCurrentCreditUsage = jest.fn(async () => ({
       creditsUsed: 0,
@@ -297,8 +303,18 @@ describe('BillingServiceRegistrar (#3396 Fix 3)', () => {
     expect(countActivePresenceByUser).toHaveBeenCalledTimes(1);
     expect((res.body as { usage: { elements: number; sessions: number } }).usage).toMatchObject({
       elements: 3,
+      storageBytes: 123,
       sessions: 4,
     });
+
+    store.getUserPortfolioUsage = jest.fn(async () => ({ elementCount: 7, storageBytes: 456 }));
+    const hosted = await billingService.getBilling({
+      consoleAuthentication: { userId: '00000000-0000-4000-8000-000000000001' },
+    });
+    expect(hosted).toMatchObject({ status: 200, body: { usage: { elements: 7, storageBytes: 456, sessions: 4 } } });
+    expect(summarizeByUser).toHaveBeenCalledTimes(1);
+    expect(store.getUserPortfolioStorageBytes).toHaveBeenCalledTimes(1);
+    expect(countActivePresenceByUser).toHaveBeenCalledTimes(2);
   });
 
   it('skips DB-backed services gracefully when enabled without a DatabaseInstance', async () => {
