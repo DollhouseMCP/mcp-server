@@ -1,6 +1,8 @@
-import type { CompiledTemplate, TemplateMetadata, TemplateSections, TemplateVariable } from './Template.js';
+import type { CompiledTemplate, TemplateExample, TemplateMetadata, TemplateSections, TemplateVariable } from './Template.js';
 
-const MULTILINE = /\b(?:lists?|rows?|commands?|multi[- ]?line|multiple items|several items|newlines?)\b/i;
+export const VARIABLE_PATTERN = /\{\{\s*([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*\}\}/g;
+const MULTILINE_WORDS = /\b(?:list|row|command|newline)s?\b/i;
+const MULTILINE_PHRASES = /\b(?:multi[- ]?(?:line|item)s?|multiple items|several items)\b/i;
 
 function variableName(path: string, declared: ReadonlySet<string>): string {
   // resolveVariable traverses the root even when save also derived the full path.
@@ -8,26 +10,52 @@ function variableName(path: string, declared: ReadonlySet<string>): string {
   return declared.has(root) || !declared.has(path) ? root : path;
 }
 
-function tableCells(line: string): string[] {
-  if (!line.includes('|')) return [];
-  const trimmed = line.trim();
-  const parts = trimmed.split('|');
-  if (trimmed.startsWith('|')) parts.shift();
-  if (trimmed.endsWith('|')) parts.pop();
-  return parts;
+// Allow tables without leading/trailing pipes. A shell pipeline inside a fenced
+// example and an escaped literal pipe are not table delimiters.
+function* tableRows(body: string): Generator<string> {
+  let fence = '';
+  for (const line of body.split('\n')) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence) && line.trim() === marker) fence = '';
+    } else if (marker) {
+      fence = marker;
+    } else if (/(?<!\\)\|/.test(line)) {
+      yield line;
+    }
+  }
+}
+
+function maySpanLines(variable: TemplateVariable): boolean {
+  if (variable.type === 'array') return true;
+  const description = variable.description ?? '';
+  return MULTILINE_WORDS.test(description) || MULTILINE_PHRASES.test(description)
+    || (typeof variable.default === 'string' && /[\r\n]/.test(variable.default));
 }
 
 function fragileCells(body: string, variables: TemplateVariable[], references: ReadonlyMap<string, string>): Set<string> {
-  const multiline = new Set(variables.filter(v => v.type === 'array' || MULTILINE.test(v.description ?? '')).map(v => v.name));
+  const multiline = new Set(variables.filter(maySpanLines).map(v => v.name));
   const cells = new Set<string>();
   if (!multiline.size) return cells;
-  for (const line of body.split('\n')) {
-    for (const cell of tableCells(line)) {
-      const name = references.get(cell.trim());
+  for (const line of tableRows(body)) {
+    for (const [token] of line.matchAll(VARIABLE_PATTERN)) {
+      const name = references.get(token);
       if (name && multiline.has(name)) cells.add(name);
     }
   }
   return cells;
+}
+
+function workedExample(example: TemplateExample, required: readonly TemplateVariable[], used: ReadonlySet<string>): boolean {
+  if (example.output?.trim()) return true;
+  const inputs = example.variables;
+  if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) return false;
+  const supplied = (name: string) => {
+    if (!Object.hasOwn(inputs, name)) return false;
+    const value = inputs[name];
+    return value != null && (typeof value !== 'string' || value.trim().length > 0);
+  };
+  return required.every(({ name }) => supplied(name)) && Object.keys(inputs).some(name => used.has(name) && supplied(name));
 }
 
 export function splitTemplateSections(content: string): TemplateSections {
@@ -85,12 +113,7 @@ export function inspectTemplate({ content, tokens }: CompiledTemplate, metadata:
     unsupported: !unmatched && opens > tokens.length,
     undeclared: [...used].filter(name => !declared.has(name)),
     unused: variables.filter(v => v.required && !used.has(v.name)).map(v => v.name),
-    fragile: metadata.output_format === 'markdown' ? fragileCells(content, variables, references) : [],
-    hasExample: metadata.examples?.some(({ output, variables: inputs }) => {
-      if (output?.trim()) return true;
-      if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) return false;
-      return Object.keys(inputs).length > 0 && requiredInputs.every(({ name }) =>
-        Object.hasOwn(inputs, name) && inputs[name] !== undefined);
-    }),
+    fragile: metadata.output_format?.toLowerCase() === 'markdown' ? fragileCells(content, variables, references) : [],
+    hasExample: metadata.examples?.some(example => workedExample(example, requiredInputs, used)),
   };
 }

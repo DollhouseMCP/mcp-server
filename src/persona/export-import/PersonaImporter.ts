@@ -238,7 +238,7 @@ export class PersonaImporter {
   private async validateExportDefinition(exportData: ExportedPersona, validateDefinition: ImportedDefinitionValidator | undefined, rawValidated: boolean): Promise<void> {
     if (rawValidated || !validateDefinition) return;
     await validateDefinition(matter.stringify(exportData.content, {
-      ...exportData.metadata, ...(exportData.instructions ? {instructions: exportData.instructions} : {}),
+      ...exportData.metadata, ...(exportData.instructions === undefined ? {} : {instructions: exportData.instructions}),
     }), exportData.metadata as unknown as Record<string, unknown>);
   }
 
@@ -287,7 +287,7 @@ export class PersonaImporter {
       // Fix #917: Restore instructions from export data so they survive the round-trip.
       // Instructions are placed on metadata so PersonaManager.createElement() picks them up
       // via the v2 format path (instructions from metadata, body as content).
-      if (exportData.instructions) {
+      if (exportData.instructions !== undefined) {
         metadata.instructions = exportData.instructions;
       }
 
