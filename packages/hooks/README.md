@@ -49,13 +49,15 @@ For **Grok Build (Cursor)**, setup writes `~/.cursor/hooks.json` for the Agents 
 
 ## Other tools (Custom / Standard PreToolUse)
 
+Custom setup requires `@dollhousemcp/hooks` **> 0.1.1**. Maintainers should publish a version supporting both `--platform custom` and `--platform generic` before or alongside promotion of the Console setup hint to `beta` or `main`.
+
 ```sh
 npx -y @dollhousemcp/hooks setup --platform custom --device-label "Example agent"
 ```
 
 Use `custom` or `generic` for a tool that can run a command before each action. Approve the device, register the printed wrapper command in your tool and run the printed smoke test. Setup leaves editor settings alone.
 
-- **Policy sessions** require a live, verified MCP connection for your account by default. The MCP client names `custom` and `generic` both map to `custom`. For direct HTTPS requests, omit `platform` or send `custom`.
+- **Policy sessions** require a live, verified MCP connection for your account by default. The MCP client names `custom` and `generic` both map to `custom`. For direct HTTPS requests, omit `platform` or send `custom`. The hosted route rejects `"platform":"generic"`.
 - **Shell commands** match static Bash rules only when the tool name is exactly `Bash`. Map `bash` or `shell` to `Bash` with a `command` argument, or define explicit rules for those names. Otherwise they follow the unknown-tool path.
 - **Optional metadata** can leave your machine. The wrapper forwards top-level `cwd`, `model`, `turn_id`, `tool_use_id` and `transcript_path`. The hosted route accepts and ignores these fields. It evaluates `tool_name` and `input` for the authenticated installation. Omit session IDs from direct calls.
 

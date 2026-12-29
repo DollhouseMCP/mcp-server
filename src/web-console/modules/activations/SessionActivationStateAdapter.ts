@@ -1,3 +1,4 @@
+import type { DrizzleTx } from '../../../database/db-utils.js';
 import { canonicalizePortfolioName } from '../../../utils/portfolioName.js';
 import { recordedActivation } from '../../../state/activation-record-utils.js';
 import type { ResolvedActivationTarget } from '../../../state/PendingActivationDeletions.js';
@@ -18,7 +19,7 @@ export interface SessionActivationChangeResult {
 }
 
 export interface ISessionActivationStateAdapter {
-  list(sessionId: string): Promise<readonly SessionActivationRecord[]>;
+  list(sessionId: string, tx?: DrizzleTx): Promise<readonly SessionActivationRecord[]>;
   activate(sessionId: string, type: ConsoleActivatableElementType, name: string): Promise<SessionActivationChangeResult>;
   deactivate(sessionId: string, type: ConsoleActivatableElementType, name: string): Promise<boolean>;
 }

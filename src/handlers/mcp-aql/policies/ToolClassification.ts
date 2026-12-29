@@ -15,7 +15,8 @@ import { MAX_INTEGRATION_REQUEST_PATH_LENGTH } from '../../../config/integration
 import { hasUnsafeMultilineShellInput, matchesPattern } from '../../../utils/patternMatcher.js';
 import { isActiveSummary, isAllowlistRecovery, isSingleOperation } from './RecoveryRequest.js';
 import { logger } from '../../../utils/logger.js';
-import type { ActiveElement } from './ElementPolicies.js';
+import { resolveInputElementType } from '../shared.js';
+import { blocksElementType, type ActiveElement } from './ElementPolicies.js';
 import type { RiskAssessment } from '../GatekeeperTypes.js';
 
 // ── Types ──────────────────────────────────────────────────────────
@@ -30,11 +31,13 @@ export interface ToolClassificationResult {
   reason: string;
 }
 
+type PatternField = 'allowPatterns' | 'confirmPatterns' | 'denyPatterns';
+
 export interface PolicyEvaluationContext {
   evaluatedElements: Array<{
     type: string;
     name: string;
-    matched?: 'allowPatterns' | 'confirmPatterns' | 'denyPatterns';
+    matched?: PatternField;
     matchedPattern?: string;
     matchedTarget?: string;
   }>;
@@ -328,10 +331,12 @@ export function classifyTool(
   return { riskLevel: 'moderate', behavior: 'evaluate', reason: `Unknown tool '${toolName}', requires policy evaluation` };
 }
 
+const AQL_ENDPOINT = /^mcp_aql(?:_(?:read|create|update|delete|execute))?$/u;
+
 /** Classify an `mcp__*` tool call by its operation. */
 function classifyMcpToolCall(normalizedName: string, toolInput: Record<string, unknown>): ToolClassificationResult {
   const operation = isSingleOperation(toolInput) && typeof toolInput.operation === 'string' ? toolInput.operation : '';
-  if (operation && /^mcp_aql(?:_(?:read|create|update|delete|execute))?$/u.test(normalizedName)
+  if (operation && AQL_ENDPOINT.test(normalizedName)
       && (GATEKEEPER_ESSENTIAL_OPERATIONS.has(operation) || isActiveSummary(normalizedName, toolInput))) {
     return {
       gatekeeperEssential: true,
@@ -588,19 +593,16 @@ export function getStaticPolicyData() {
 /**
  * Evaluate a CLI tool call against active element gatekeeper policies.
  *
- * Four-step evaluation per element (Issue #625 Phase 2, Issue #1660):
- * 1. denyPatterns (highest priority) — first match = immediate deny
- * 1.5. confirmPatterns — retain the first match while scanning for later denies
- * 2. allowPatterns — if element defines them, record whether tool matched
- * 3. After all elements: if any had allowPatterns but tool wasn't allowed by any = deny
+ * Collect every element's restrictions before resolving explicit denials,
+ * scope and required allowlists, then confirmation and default classification.
  *
- * Union semantics: tool must match at least ONE element's allowPatterns (not all).
- * Elements without allowPatterns don't restrict.
+ * An allow match satisfies the union of allowlists. A confirmation match
+ * satisfies only the allowlist on the element that requested confirmation.
  *
  * @example
  * // Tool matches allowPatterns in element A but not B → ALLOWED (union semantics)
  * // Tool matches denyPatterns in any element → DENIED (deny always wins)
- * // Tool matches no allowPatterns but some exist → DENIED ("not in any allowlist")
+ * // No allow match and an allowlisting element does not confirm → DENIED
  * // No allowPatterns defined anywhere → Phase 1 behavior (fall through to default)
  *
  * @returns 'deny' if blocked, 'confirm' if approval is required, or 'evaluate'
@@ -634,57 +636,68 @@ export function evaluateCliToolPolicy(
   const elementTypeSummary = summarizeElementTypes(activeElements);
   logger.debug(`[CliPolicy] Evaluating ${toolName} against ${activeElements.length} elements (${elementTypeSummary}), matchTargetCount: ${matchTargets.length}`);
 
-  let toolAllowedByAnyElement = false;
-  let confirmation: CliToolPolicyResult | undefined;
-  const elementsWithAllowPatterns: string[] = [];
+  const targetType = AQL_ENDPOINT.test(normalizeMcpToolName(toolName)) && typeof toolInput.operation === 'string'
+    ? resolveInputElementType({ ...toolInput, operation: toolInput.operation }) : undefined;
+  const policyContext = { evaluatedElements, decisionChain };
+  const restrictions = activeElements.map(element =>
+    evaluateElementRestrictions(element, matchTargets, targetType, policyContext));
+  // Preserve the original trace, but choose a stable source for tied rules.
+  restrictions.sort((a, b) => a.source.localeCompare(b.source));
+  const denial = resolveExplicitDenial(restrictions, targetType, policyContext, startTime);
+  if (denial) return denial;
 
-  for (const element of activeElements) {
-    const evaluation = evaluateElementRestrictions(element, matchTargets, evaluatedElements, decisionChain, startTime);
-    if ('terminal' in evaluation) {
-      if (evaluation.terminal.behavior === 'deny') {
-        return evaluation.terminal;
-      }
-      confirmation ??= evaluation.terminal;
-      continue;
+  const requiredAllowlists = restrictions.filter(rule => rule.hasAllowPatterns && !rule.confirm);
+  const allowed = restrictions.some(rule => rule.allow);
+  if (requiredAllowlists.length && !allowed) {
+    if (!isAllowlistRecovery(toolName, toolInput, activeElements)) {
+      return resolveAllowlistMiss(toolName, requiredAllowlists.map(rule => rule.label), policyContext, startTime);
     }
-    if (evaluation.hasAllowPatterns) {
-      elementsWithAllowPatterns.push(`${element.type} '${element.name}'`);
-      toolAllowedByAnyElement ||= evaluation.allowed;
-    }
+    decisionChain.push('Single-operation recovery — continue to approval and server checks');
   }
 
-  // Confirmation must not hide a deny rule on a later active element.
-  if (confirmation) {
-    return confirmation;
+  const confirmation = restrictions.find(rule => rule.confirm);
+  if (confirmation?.confirm) {
+    logger.debug(`[CliPolicy] CONFIRM: ${confirmation.label} confirm pattern matched (${elapsed(startTime)})`);
+    return {
+      behavior: 'confirm',
+      message: `Requires approval: ${confirmation.label} policy requires confirmation for pattern '${confirmation.confirm.matchedPattern}'`,
+      confirmSource: confirmation.source,
+      policyContext,
+    };
   }
 
-  // Step 3: If any element had allowPatterns, tool must have matched at least one
-  if (elementsWithAllowPatterns.length && !toolAllowedByAnyElement) {
-    return resolveAllowlistMiss(toolName, toolInput, activeElements, elementsWithAllowPatterns, { evaluatedElements, decisionChain }, startTime);
-  }
-
-  if (elementsWithAllowPatterns.length) {
+  if (allowed) {
     decisionChain.push('Tool matched allowlist — fall through to default');
     logger.debug(`[CliPolicy] ${toolName}: matched allowlist, fall through to default (${elapsed(startTime)})`);
-  } else {
+  } else if (!requiredAllowlists.length) {
     decisionChain.push('No allowPatterns defined — fall through to default (Phase 1 behavior)');
     logger.debug(`[CliPolicy] ${toolName}: no allowPatterns defined, fall through to default (${elapsed(startTime)})`);
   }
 
-  return {
-    behavior: 'evaluate',
-    policyContext: { evaluatedElements, decisionChain },
-  };
+  return { behavior: 'evaluate', policyContext };
+}
+
+function resolveExplicitDenial(
+  restrictions: ReturnType<typeof evaluateElementRestrictions>[], targetType: string | undefined,
+  policyContext: PolicyEvaluationContext, startTime: number,
+): CliToolPolicyResult | undefined {
+  const denied = restrictions.find(rule => rule.deny);
+  if (denied?.deny) {
+    const { label, deny } = denied;
+    logger.debug(`[CliPolicy] DENY: ${label} deny pattern matched (${elapsed(startTime)})`);
+    const message = `Denied by ${label} policy: pattern '${deny.matchedPattern}' matches '${deny.matchedTarget}'`;
+    return { behavior: 'deny', message, policyContext };
+  }
+  const blocked = restrictions.find(rule => rule.scopeBlocked);
+  if (!blocked) return undefined;
+  const message = `Element type '${targetType}' blocked by ${blocked.label} scope restrictions`;
+  policyContext.decisionChain.push(`DENY: ${message}`);
+  return { behavior: 'deny', message, policyContext };
 }
 
 function resolveAllowlistMiss(
-  toolName: string, toolInput: Record<string, unknown>, activeElements: ActiveElement[],
-  elementsWithAllowPatterns: string[], policyContext: PolicyEvaluationContext, startTime: number,
+  toolName: string, elementsWithAllowPatterns: string[], policyContext: PolicyEvaluationContext, startTime: number,
 ): CliToolPolicyResult {
-  if (isAllowlistRecovery(toolName, toolInput, activeElements)) {
-    policyContext.decisionChain.push('Single-operation recovery — continue to approval and server checks');
-    return { behavior: 'evaluate', policyContext };
-  }
   const restrictors = elementsWithAllowPatterns.join(', ');
   policyContext.decisionChain.push(`DENY: tool not in any element allowlist (restricted by: ${restrictors})`);
   logger.debug(`[CliPolicy] DENY: ${toolName} not in any allowlist (restricted by: ${restrictors}) (${elapsed(startTime)})`);
@@ -695,19 +708,15 @@ function resolveAllowlistMiss(
   };
 }
 
-interface ElementRestrictionEvaluation {
-  readonly hasAllowPatterns: boolean;
-  readonly allowed: boolean;
-}
-
 /**
  * Find the first (pattern, target) pair that matches, scanning patterns then
  * targets. Returns null for non-array/empty pattern lists or no match.
  */
 function findPatternMatch(
+  matched: PatternField,
   patterns: unknown,
   matchTargets: string[],
-): { pattern: string; target: string } | null {
+) {
   if (!Array.isArray(patterns)) return null;
   const readTool = READ_INPUTS.has(matchTargets[0]);
   const mode = matchTargets[0] === 'Bash' ? 'bash' : undefined;
@@ -717,110 +726,44 @@ function findPatternMatch(
     const targets = readTool && !pattern.includes(':') ? [matchTargets[0]] : matchTargets;
     for (const target of targets) {
       if (matchesPattern(target, pattern, mode)) {
-        return { pattern, target };
+        return { matched, matchedPattern: pattern, matchedTarget: target };
       }
     }
   }
   return null;
 }
 
-/**
- * Evaluate one element's externalRestrictions against the match targets.
- * Returns a terminal deny/confirm result, or allow-pattern tracking info.
- * Pushes evaluation/decision entries as a side effect (identical to the prior
- * inline behavior).
- */
 function evaluateElementRestrictions(
-  element: ActiveElement,
-  matchTargets: string[],
-  evaluatedElements: PolicyEvaluationContext['evaluatedElements'],
-  decisionChain: string[],
-  startTime: number,
-): { terminal: CliToolPolicyResult } | ElementRestrictionEvaluation {
-  const restrictions = element.metadata.gatekeeper?.externalRestrictions;
-  const denyPatterns = restrictions?.denyPatterns;
-  const confirmPatterns = restrictions?.confirmPatterns;
-  const allowPatterns = restrictions?.allowPatterns;
+  element: ActiveElement, targets: string[], targetType: string | undefined, context: PolicyEvaluationContext,
+) {
+  const { type, name } = element;
+  const label = `${type} '${name}'`;
+  const policy = element.metadata.gatekeeper;
+  const { denyPatterns, confirmPatterns, allowPatterns } = policy?.externalRestrictions ?? {};
+  const deny = findPatternMatch('denyPatterns', denyPatterns, targets);
+  const confirm = findPatternMatch('confirmPatterns', confirmPatterns, targets);
+  const allow = findPatternMatch('allowPatterns', allowPatterns, targets);
+  const scopeBlocked = Boolean(policy && targetType && blocksElementType(policy, targetType));
+  const hasAllowPatterns = Array.isArray(allowPatterns) && allowPatterns.length > 0;
 
-  const hasRestrictions = (Array.isArray(denyPatterns) && denyPatterns.length > 0)
-    || (Array.isArray(confirmPatterns) && confirmPatterns.length > 0)
-    || (Array.isArray(allowPatterns) && allowPatterns.length > 0);
-
-  if (!hasRestrictions) {
-    evaluatedElements.push({ type: element.type, name: element.name });
-    decisionChain.push(`${element.type} '${element.name}': no externalRestrictions`);
-    logger.debug(`[CliPolicy] ${element.type} '${element.name}': no externalRestrictions, skipping`);
-    return { hasAllowPatterns: false, allowed: false };
+  // Keep one summary per element, and record simultaneous matches in the trace.
+  context.evaluatedElements.push({ type, name, ...(deny ?? confirm ?? allow) });
+  const { decisionChain } = context;
+  if (!denyPatterns?.length && !confirmPatterns?.length && !hasAllowPatterns) {
+    decisionChain.push(`${label}: no externalRestrictions`);
+    logger.debug(`[CliPolicy] ${label}: no externalRestrictions, skipping`);
+  } else {
+    logger.debug(`[CliPolicy] ${label}: evaluating (deny: ${denyPatterns?.length ?? 0}, confirm: ${confirmPatterns?.length ?? 0}, allow: ${allowPatterns?.length ?? 0} patterns)`);
   }
-
-  logger.debug(`[CliPolicy] ${element.type} '${element.name}': evaluating (deny: ${Array.isArray(denyPatterns) ? denyPatterns.length : 0}, confirm: ${Array.isArray(confirmPatterns) ? confirmPatterns.length : 0}, allow: ${Array.isArray(allowPatterns) ? allowPatterns.length : 0} patterns)`);
-
-  // Step 1: denyPatterns (highest priority)
-  const denyMatch = findPatternMatch(denyPatterns, matchTargets);
-  if (denyMatch) {
-    evaluatedElements.push({
-      type: element.type,
-      name: element.name,
-      matched: 'denyPatterns',
-      matchedPattern: denyMatch.pattern,
-      matchedTarget: denyMatch.target,
-    });
-    decisionChain.push(`DENY: ${element.type} '${element.name}' denyPattern '${denyMatch.pattern}' matches '${denyMatch.target}'`);
-    logger.debug(`[CliPolicy] DENY: ${element.type} '${element.name}' deny pattern matched (${elapsed(startTime)})`);
-    return {
-      terminal: {
-        behavior: 'deny',
-        message: `Denied by ${element.type} '${element.name}' policy: pattern '${denyMatch.pattern}' matches '${denyMatch.target}'`,
-        policyContext: { evaluatedElements, decisionChain },
-      },
-    };
+  if (deny) decisionChain.push(`DENY: ${label} denyPattern '${deny.matchedPattern}' matches '${deny.matchedTarget}'`);
+  if (confirm) decisionChain.push(`CONFIRM: ${label} confirmPattern '${confirm.matchedPattern}' matches '${confirm.matchedTarget}'`);
+  if (allow) {
+    decisionChain.push(`${label}: allowPattern '${allow.matchedPattern}' matches '${allow.matchedTarget}'`);
+    logger.debug(`[CliPolicy] ALLOW: ${label} allow pattern matched`);
+  } else if (hasAllowPatterns) {
+    decisionChain.push(`${label}: allowPatterns defined but no match`);
   }
-
-  // Step 1.5: confirmPatterns (requires approval — Issue #1660)
-  const confirmMatch = findPatternMatch(confirmPatterns, matchTargets);
-  if (confirmMatch) {
-    evaluatedElements.push({
-      type: element.type,
-      name: element.name,
-      matched: 'confirmPatterns',
-      matchedPattern: confirmMatch.pattern,
-      matchedTarget: confirmMatch.target,
-    });
-    decisionChain.push(`CONFIRM: ${element.type} '${element.name}' confirmPattern '${confirmMatch.pattern}' matches '${confirmMatch.target}'`);
-    logger.debug(`[CliPolicy] CONFIRM: ${element.type} '${element.name}' confirm pattern matched (${elapsed(startTime)})`);
-    return {
-      terminal: {
-        behavior: 'confirm' as const,
-        message: `Requires approval: ${element.type} '${element.name}' policy requires confirmation for pattern '${confirmMatch.pattern}'`,
-        confirmSource: `${element.type}:${element.name}`,
-        policyContext: { evaluatedElements, decisionChain },
-      },
-    };
-  }
-
-  // Step 2: allowPatterns
-  if (Array.isArray(allowPatterns) && allowPatterns.length > 0) {
-    const allowMatch = findPatternMatch(allowPatterns, matchTargets);
-    if (allowMatch) {
-      evaluatedElements.push({
-        type: element.type,
-        name: element.name,
-        matched: 'allowPatterns',
-        matchedPattern: allowMatch.pattern,
-        matchedTarget: allowMatch.target,
-      });
-      decisionChain.push(`${element.type} '${element.name}': allowPattern '${allowMatch.pattern}' matches '${allowMatch.target}'`);
-      logger.debug(`[CliPolicy] ALLOW: ${element.type} '${element.name}' allow pattern matched`);
-      return { hasAllowPatterns: true, allowed: true };
-    }
-    evaluatedElements.push({ type: element.type, name: element.name });
-    decisionChain.push(`${element.type} '${element.name}': allowPatterns defined but no match`);
-    return { hasAllowPatterns: true, allowed: false };
-  }
-
-  evaluatedElements.push({ type: element.type, name: element.name });
-  decisionChain.push(`${element.type} '${element.name}': denyPatterns checked, no match`);
-  return { hasAllowPatterns: false, allowed: false };
+  return { source: `${type}:${name}`, label, deny, confirm, allow, hasAllowPatterns, scopeBlocked };
 }
 
 /** Format elapsed time since startTime in milliseconds. */

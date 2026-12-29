@@ -5,7 +5,7 @@
  * agent_states table. Replaces .state.yaml files in database mode.
  * Uses optimistic locking via the state_version column.
  *
- * All queries are RLS-scoped via withUserContext/withUserRead.
+ * Reads are tenant-scoped, including policy reads on a caller's transaction.
  *
  * @since v2.2.0 — Phase 4, Step 4.3
  */
@@ -16,6 +16,7 @@ import { withSystemContext } from '../database/admin.js';
 import type { DatabaseInstance } from '../database/connection.js';
 import type { DrizzleTx } from '../database/db-utils.js';
 import { withUserContext, withUserRead } from '../database/rls.js';
+import { withElementRead } from './PolicyReadTransaction.js';
 import { agentStates } from '../database/schema/agents.js';
 import type { SessionIdResolver, UserIdResolver } from '../database/UserContext.js';
 import type { AgentState } from '../elements/agents/types.js';
@@ -146,7 +147,7 @@ export class DatabaseAgentStateStore implements IAgentStateStore {
   private async loadData(agentElementId: string): Promise<AgentStateData | null> {
     const userId = this.userId;
     const sessionId = this.sessionId;
-    return withUserRead(this.db, userId, async (tx) => {
+    return withElementRead(this.db, userId, async (tx) => {
       // Defense-in-depth: userId filter alongside RLS enforcement.
       const rows = await tx
         .select({

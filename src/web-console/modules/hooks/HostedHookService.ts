@@ -1,4 +1,5 @@
 import type { HookApprovalGrant } from './HookApprovalGrant.js';
+import type { ActiveElement } from '../../../handlers/mcp-aql/policies/ElementPolicies.js';
 import { integrityWarning, type ModelIntegrity } from '../../../utils/modelIntegrity.js';
 import { randomUUID } from 'node:crypto';
 import type { HookCredential, HookStore, HookDecisionAudit } from './HookTypes.js';
@@ -13,6 +14,14 @@ import type { HookRateLimiter } from './HookRateLimiter.js';
 
 const NATIVE_ASK_HOSTS = new Set(['claude_code', 'vscode', 'cursor', 'antigravity', 'custom']);
 type Outcome = { status: number; body: Record<string, unknown> };
+interface EvaluationState {
+  sessions: string[];
+  approvalsRequired: boolean;
+  grants: HookApprovalGrant[];
+  snapshots: Map<string, ActiveElement[]>;
+  report?: ModelIntegrity;
+}
+
 export class HostedHookService {
   constructor(readonly options: {
     store: HookStore; runtime: IRuntimeSessionControlStore; policy: HostedHookPolicyReader;
@@ -20,7 +29,7 @@ export class HostedHookService {
   }) {}
 
   async evaluate(c: HookCredential, input: HookEvaluationInput, native: boolean, report?: ModelIntegrity): Promise<Outcome> {
-    const state = { sessions: [] as string[], approvalsRequired: false, grants: [] as HookApprovalGrant[], report };
+    const state: EvaluationState = { sessions: [], approvalsRequired: false, grants: [], snapshots: new Map(), report };
     let auditHash: string;
     try { auditHash = (await redactToolInput(input.tool_name, input.input, this.options.auditHmac)).hash; }
     catch { return outage('evaluation_unavailable'); }
@@ -42,7 +51,7 @@ export class HostedHookService {
   }
 
   private async persistDecision(c: HookCredential, input: HookEvaluationInput, auditHash: string,
-    state: { sessions: string[]; grants: HookApprovalGrant[]; report?: ModelIntegrity }, result: HookPolicyResult, code: HookDecisionAudit['reasonCode']) {
+    state: EvaluationState, result: HookPolicyResult, code: HookDecisionAudit['reasonCode']) {
     let audit: HookDecisionAudit = { id: randomUUID(), userId: c.userId, credentialId: c.id, installationId: c.installationId,
       toolName: input.tool_name, inputHash: auditHash, decision: 'decision' in result ? result.decision : 'outage',
       reasonCode: code, sessionIds: state.sessions, createdAt: new Date(),
@@ -51,7 +60,8 @@ export class HostedHookService {
       if ('decision' in result && result.decision === 'allow' && state.grants.length) {
         // The allowing audit and ALL grant receipts commit together. An audit
         // failure cannot burn approvals without authorizing the call.
-        if (await this.options.store.claimApprovals(c, state.grants, audit)) return { result, code };
+        const check = { snapshots: state.snapshots, reader: this.options.policy };
+        if (await this.options.store.claimApprovals(c, state.grants, check, audit)) return { result, code };
         result = { status: 'outage', code: 'session_unavailable' }; code = 'session_unavailable';
         audit = { ...audit, decision: 'outage', reasonCode: code };
       }
@@ -61,7 +71,7 @@ export class HostedHookService {
   }
 
   private async evaluateBinding(c: HookCredential, input: HookEvaluationInput,
-    state: { sessions: string[]; approvalsRequired: boolean; grants: HookApprovalGrant[] }): Promise<HookPolicyResult> {
+    state: EvaluationState): Promise<HookPolicyResult> {
     const present = await this.presence(c);
     const verified: VerifiedHookPolicySession[] = present.map(p => ({
       id: p.sessionId, hostPlatform: c.hostPlatform, connectionId: presenceKey(p),
@@ -84,8 +94,9 @@ export class HostedHookService {
   }
 
   private async evaluateSession(c: HookCredential, sessionId: string, input: HookEvaluationInput,
-    state: { approvalsRequired: boolean; grants: HookApprovalGrant[] }): Promise<HookPolicyResult> {
-    const policy = await this.options.policy.load(c.userId, sessionId);
+    state: EvaluationState): Promise<HookPolicyResult> {
+    const policy = structuredClone(await this.options.policy.load(c.userId, sessionId));
+    state.snapshots.set(sessionId, policy);
     const result = await evaluateHostedHookPolicy(input, policy);
     if (!('decision' in result) || result.decision !== 'ask' || NATIVE_ASK_HOSTS.has(c.hostPlatform)) return result;
     const approval = await this.options.approvals.prepare(c, sessionId, input, policy);

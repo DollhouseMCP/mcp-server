@@ -1124,7 +1124,7 @@ export class MCPAQLHandler {
     }, this.operations);
 
     this.recordGatekeeperDecision(decision);
-    if (endpoint === 'READ' && decision.errorCode === GatekeeperErrorCode.ELEMENT_POLICY_VIOLATION) {
+    if (decision.denialKind === 'discretionary_local_read') {
       const action = { operation, elementType, params: params ?? {} };
       const override = await this.handleLocalPolicyDenial(action, policies.elements, handlers);
       if (override?.status === 'consumed') return {};
