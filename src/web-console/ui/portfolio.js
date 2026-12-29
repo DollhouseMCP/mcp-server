@@ -373,9 +373,7 @@ function render() {
       ? '<li class="panel-placeholder">No collection elements match your filters.</li>'
       : '<li class="panel-placeholder">No elements yet. Create one to get started.</li>';
   } else {
-    grid.innerHTML = pageItems.map(card).join('');
-    const cards = [...grid.querySelectorAll(CARD_SELECTOR)];
-    setCurrentCard(cards.find(item => sameCard(item, previous)) ?? cards[0]);
+    setCurrentCard(renderCards(grid, pageItems, previous));
   }
 
   if (focused) restorePortfolioFocus(focused);
@@ -390,6 +388,28 @@ function render() {
   host.querySelector('#pf-pageinfo').textContent = `Page ${state.page} of ${pages}`;
   host.querySelector('#pf-prev').disabled = state.page <= 1;
   host.querySelector('#pf-next').disabled = state.page >= pages;
+}
+
+function renderCards(grid, items, previous) {
+  const template = document.createElement('template');
+  template.innerHTML = items.map(card).join('');
+  const cards = [...template.content.children];
+  const index = cards.findIndex(item => sameCard(item, previous));
+  if (index < 0) {
+    grid.replaceChildren(...cards);
+    return cards[0];
+  }
+
+  // Keep the current card connected so a refresh cannot blur it, even if it moves.
+  const updated = cards[index];
+  previous.setAttribute('aria-label', updated.getAttribute('aria-label'));
+  previous.replaceChildren(...updated.childNodes);
+  for (const child of [...grid.children]) {
+    if (child !== previous) child.remove();
+  }
+  previous.before(...cards.slice(0, index));
+  previous.after(...cards.slice(index + 1));
+  return previous;
 }
 
 // Faithful port of the legacy card template (fields degrade gracefully).
