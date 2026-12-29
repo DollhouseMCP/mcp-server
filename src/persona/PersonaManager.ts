@@ -1399,10 +1399,11 @@ export class PersonaManager extends BaseElementManager<PersonaElement> {
       // Convert legacy PersonaMetadata to PersonaElementMetadata
       const elementMetadata = this.toPersonaElementMetadata(result.persona.metadata);
 
-      // Only a missing field needs the v1 import default (#906). Keep the
-      // markdown body below the frontmatter and respect explicit blanks.
-      if (elementMetadata.instructions === undefined) {
-        elementMetadata.instructions = result.persona.content
+      // YAML null marks explicitly blank instructions. Only a missing field
+      // gets the v1 import default (#906).
+      const imported: { instructions?: string | null } = result.persona.metadata;
+      if (imported.instructions !== null) {
+        elementMetadata.instructions ??= result.persona.content
           ? elementMetadata.description || elementMetadata.name
           : result.persona.instructions;
       }
