@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { CliApprovalRecord } from '../../../handlers/mcp-aql/GatekeeperTypes.js';
 import type { ActiveElement } from '../../../handlers/mcp-aql/policies/ElementPolicies.js';
+import type { PolicyReadContext } from '../../../storage/PolicyReadTransaction.js';
 import { canonicalJSON } from '../../../security/toolRedaction.js';
 import type { HostedHookPolicyReader } from './HostedHookPolicy.js';
 
@@ -26,14 +27,20 @@ export function hookPolicyRevision(policy: readonly ActiveElement[]): string {
 
 /** Called by the store under its consumption locks, before validating the grant TTL. */
 export async function currentHookPolicies(
-  userId: string, grants: readonly HookApprovalGrant[], check: HookPolicyCheck,
+  userId: string, grants: readonly HookApprovalGrant[], check: HookPolicyCheck, context?: PolicyReadContext,
 ): Promise<boolean> {
   const { snapshots, reader } = check;
   if (grants.some(grant => !snapshots.has(grant.sessionId))) return false;
   const revisions = new Map(Array.from(snapshots, ([id, policy]) => [id, hookPolicyRevision(policy)]));
   if (grants.some(grant => revisions.get(grant.sessionId) !== grant.policyRevision)) return false;
-  const checks = Array.from(revisions, async ([sessionId, revision]) =>
-    hookPolicyRevision(await reader.load(userId, sessionId)) === revision);
+  const checks = Array.from(revisions, async ([sessionId, revision]) => {
+    try {
+      const current = await reader.load(userId, sessionId, undefined, context);
+      return hookPolicyRevision(current) === revision;
+    } catch {
+      return false;
+    }
+  });
   return (await Promise.all(checks)).every(Boolean);
 }
 

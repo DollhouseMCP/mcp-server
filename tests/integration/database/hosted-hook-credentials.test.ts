@@ -1,6 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it, jest } from '@jest/globals';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { sessions } from '../../../src/database/schema/sessions.js';
+import { elements } from '../../../src/database/schema/elements.js';
+import { DatabaseStorageLayer } from '../../../src/storage/DatabaseStorageLayer.js';
+import { PostgresSessionActivationStateAdapter } from '../../../src/web-console/modules/activations/PostgresSessionActivationStateAdapter.js';
+import { PostgresSessionExecutionReader } from '../../../src/web-console/modules/executions/ExecutionStore.js';
+import { CanonicalHostedHookPolicyReader } from '../../../src/web-console/modules/hooks/HostedHookPolicy.js';
+import { InMemoryPortfolioElementStore } from '../../../src/web-console/stores/InMemoryPortfolioElementStore.js';
 import { DatabaseConfirmationStore } from '../../../src/state/DatabaseConfirmationStore.js';
 import { PermissionLevel, type CliApprovalRecord } from '../../../src/handlers/mcp-aql/GatekeeperTypes.js';
 import { StaticAuditHmacKeyResolver } from '../../../src/security/auditHmacKey.js';
@@ -232,12 +238,48 @@ describe('PostgreSQL hosted hook credentials, RLS, quotas and audit', () => {
     const load = jest.fn<HookPolicyCheck['reader']['load']>().mockResolvedValue(hookPolicy('deny'));
     const check = { snapshots: new Map([[sid, policy]]), reader: { load } };
     expect(await store.claimApprovals(credential, [grant!], check, audit)).toBe(false);
-    expect(load).toHaveBeenCalledWith(a, sid);
+    expect(load).toHaveBeenCalledWith(a, sid, undefined, expect.any(Object));
     expect((await consoleStore.find(a, sid, record.requestId))?.consumed).toBe(false);
     expect(await getTestAdminDb().select().from(hookApprovalConsumptions)
       .where(eq(hookApprovalConsumptions.approvalId, record.requestId))).toHaveLength(0);
     expect(await getTestAdminDb().select().from(hookDecisions).where(eq(hookDecisions.id, audit.id))).toHaveLength(0);
   });
+  it('preserves element visibility while reloading on the sole consumption transaction', async () => {
+    if (!available) return;
+    const admin = getTestAdminDb(), app = getTestDb();
+    const issued = await store.issue(a, parseHookCredentialInput({ hostPlatform: 'codex' }));
+    owned.push(issued.credential.id);
+    const credential = (await store.verify('Bearer ' + issued.token))!;
+    const state = await confirmation(), sid = state.getSessionId(), record = approval();
+    state.saveCliApproval(record.requestId, record);
+    await state.persist();
+    const skills = new DatabaseStorageLayer(app, () => a, 'skills');
+    const name = randomUUID();
+    const [skill] = await admin.insert(elements).values({ userId: b, elementType: 'skills', name,
+      rawContent: name, byteSize: name.length, contentHash: 'a'.repeat(64), visibility: 'public' }).returning({ id: elements.id });
+    try {
+      const reader = new CanonicalHostedHookPolicyReader({
+        storageDb: app, activations: new PostgresSessionActivationStateAdapter(admin),
+        executions: new PostgresSessionExecutionReader(admin), portfolio: new InMemoryPortfolioElementStore(),
+        withContext: (_user, _sid, work) => work(),
+        livePolicy: async () => [{ ...hookPolicy('ask')[0], name: await skills.readContent(skill.id) }],
+      });
+      const snapshot = await reader.load(a, sid);
+      const check = { snapshots: new Map([[sid, snapshot]]), reader };
+      const grant = { ...grantFor(state, record), policyRevision: hookPolicyRevision(snapshot) };
+      const systemTransactions = jest.spyOn(admin, 'transaction');
+      const appTransactions = jest.spyOn(app, 'transaction');
+      await admin.update(elements).set({ visibility: 'private' }).where(eq(elements.id, skill.id));
+      expect(await store.claimApprovals(credential, [grant], check)).toBe(false);
+      await admin.update(elements).set({ visibility: 'public' }).where(eq(elements.id, skill.id));
+      expect(await store.claimApprovals(credential, [grant], check)).toBe(true);
+      expect(systemTransactions).toHaveBeenCalledTimes(2);
+      expect(appTransactions).not.toHaveBeenCalled();
+    } finally {
+      await admin.delete(elements).where(eq(elements.id, skill.id));
+    }
+  });
+
   it('loads the exact user/session pair even through a system-role store when session names coincide', async () => {
     if (!available) return;
     const left = await confirmation(), right = await confirmation(left.getSessionId(), b), one = approval(), two = approval();

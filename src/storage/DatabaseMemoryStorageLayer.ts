@@ -15,7 +15,8 @@ import { ElementCreateConflict } from './ElementCreateConflict.js';
 import { createHash } from 'node:crypto';
 import { eq, and, gt, lt, sql, desc, inArray, arrayOverlaps } from 'drizzle-orm';
 import type { DatabaseInstance } from '../database/connection.js';
-import { withUserContext, withUserRead } from '../database/rls.js';
+import { withUserContext } from '../database/rls.js';
+import { withElementRead } from './PolicyReadTransaction.js';
 import { requireDatabaseMemoryWriteAuthority, requireDatabaseMemoryCommittedWriteAuthority, type DatabaseMemoryWriteAuthority } from './DatabaseMemoryAdmissionGate.js';
 import { elements } from '../database/schema/elements.js';
 import { memoryEntries } from '../database/schema/memories.js';
@@ -150,7 +151,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
             count: sql<number>`count(*)::int`,
           })
           .from(memoryEntries)
-          .where(inArray(memoryEntries.memoryId, elementIds))
+          .where(and(eq(memoryEntries.userId, this.userId), inArray(memoryEntries.memoryId, elementIds)))
           .groupBy(memoryEntries.memoryId)
       : [];
 
@@ -187,7 +188,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     // Content and token come from one row in one RLS-scoped SELECT. A later
     // identity probe would allow the content and revision to describe different
     // writes, which is unsafe for a conditional whole-head save.
-    const rows = await withUserRead(this.db, userId, tx => tx
+    const rows = await withElementRead(this.db, userId, tx => tx
       .select({
         id: elements.id,
         name: elements.name,
@@ -655,7 +656,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     memoryElementId: string,
     options?: MemoryEntryQueryOptions,
   ): Promise<MemoryEntryData[]> {
-    return withUserRead(this.db, this.userId, async (tx) => {
+    return withElementRead(this.db, this.userId, async (tx) => {
       // Defense-in-depth: include userId in WHERE even though RLS enforces it,
       // so the query is correct under any misconfigured session context.
       const conditions = [

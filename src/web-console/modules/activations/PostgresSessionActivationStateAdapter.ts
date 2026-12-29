@@ -2,6 +2,7 @@ import { and, asc, eq } from 'drizzle-orm';
 
 import { withSystemContext } from '../../../database/admin.js';
 import type { DatabaseInstance } from '../../../database/connection.js';
+import type { DrizzleTx } from '../../../database/db-utils.js';
 import { validateDbSessionId } from '../../../state/db-persistence-utils.js';
 import {
   sessionActivationEvents,
@@ -21,14 +22,13 @@ export class PostgresSessionActivationStateAdapter implements ISessionActivation
     private readonly now: () => Date = () => new Date(),
   ) {}
 
-  async list(sessionId: string): Promise<readonly SessionActivationRecord[]> {
+  async list(sessionId: string, tx?: DrizzleTx): Promise<readonly SessionActivationRecord[]> {
     validateDbSessionId(sessionId);
-    const rows = await withSystemContext(this.db, tx =>
-      tx.select().from(sessionActivationRecords)
-        .where(eq(sessionActivationRecords.sessionId, sessionId))
-        .orderBy(asc(sessionActivationRecords.activatedAt), asc(sessionActivationRecords.elementType), asc(sessionActivationRecords.elementName)),
-    );
-    return rows.map(row => fromRecordRow(row));
+    const read = (executor: DrizzleTx) => executor.select().from(sessionActivationRecords)
+      .where(eq(sessionActivationRecords.sessionId, sessionId))
+      .orderBy(asc(sessionActivationRecords.activatedAt), asc(sessionActivationRecords.elementType), asc(sessionActivationRecords.elementName));
+    const rows = await (tx ? read(tx) : withSystemContext(this.db, read));
+    return rows.map(fromRecordRow);
   }
 
   async activate(

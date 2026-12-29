@@ -1,4 +1,6 @@
 import { visitSequentially } from '../../../utils/visitSequentially.js';
+import type { DatabaseInstance } from '../../../database/connection.js';
+import { withPolicyReadTransaction, type PolicyReadContext } from '../../../storage/PolicyReadTransaction.js';
 import type { ActiveElement } from '../../../handlers/mcp-aql/policies/ElementPolicies.js';
 import { classifyTool, evaluateCliToolPolicy } from '../../../handlers/mcp-aql/policies/ToolClassification.js';
 import { detectGitHubMutations } from '../../../handlers/mcp-aql/policies/OwnershipPolicy.js';
@@ -14,12 +16,13 @@ import { toPolicyElementType } from '../../../services/policy/ActivePolicyCollec
 import type { HookBaselineElement } from './HookTypes.js';
 
 export interface HostedHookPolicyReader {
-  load(userId: string, sessionId: string, baseline?: HookBaselineElement[]): Promise<ActiveElement[]>;
+  load(userId: string, sessionId: string, baseline?: HookBaselineElement[], context?: PolicyReadContext): Promise<ActiveElement[]>;
 }
 
 /** Uses current tenant records, never dashboard snapshots or a default user's managers. */
 export class CanonicalHostedHookPolicyReader implements HostedHookPolicyReader {
   constructor(private readonly options: {
+    storageDb?: DatabaseInstance;
     activations: ISessionActivationStateAdapter;
     portfolio: IPortfolioElementStore;
     executions: SessionExecutionReader;
@@ -27,18 +30,21 @@ export class CanonicalHostedHookPolicyReader implements HostedHookPolicyReader {
     livePolicy?: (userId: string, sessionId: string) => Promise<ActiveElement[] | null>;
   }) {}
 
-  async load(userId: string, sessionId: string, baseline?: HookBaselineElement[]): Promise<ActiveElement[]> {
-    return this.options.withContext(userId, sessionId, async () => {
+  async load(userId: string, sessionId: string, baseline?: HookBaselineElement[], context?: PolicyReadContext): Promise<ActiveElement[]> {
+    const read = () => this.options.withContext(userId, sessionId, async () => {
       const live = !baseline && this.options.livePolicy ? await this.options.livePolicy(userId, sessionId) : [];
       if (live === null) throw new Error('Originating live policy connection is unavailable');
       const store = await this.options.portfolio.bindForOperation?.(userId) ?? this.options.portfolio;
-      const active = baseline ?? await this.options.activations.list(sessionId);
-      const running = baseline ? [] : (await this.options.executions.list(userId, sessionId))
+      const active = baseline ?? await this.options.activations.list(sessionId, context?.tx);
+      const running = baseline ? [] : (await this.options.executions.list(userId, sessionId, context?.tx))
         .filter(e => e.status === 'running' || e.status === 'queued').map(e => ({ type: 'agents' as const, name: e.agent_name }));
       const result = [...live, ...await this.collect(store, userId, [...active, ...running])];
       store.assertOperationBinding?.();
       return result;
     });
+    return context && this.options.storageDb
+      ? withPolicyReadTransaction(this.options.storageDb, userId, context, read)
+      : read();
   }
   private async collect(store: IPortfolioElementStore, userId: string, refs: ArrayLike<{ type: string; name: string }>): Promise<ActiveElement[]> {
     const pending = Array.from(refs, e => ({ ...e, depth: 0 }));

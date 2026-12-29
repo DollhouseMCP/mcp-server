@@ -20,8 +20,7 @@ import { createHookCredential, hookTokenHash, hookTokenId, newHookToken, publicH
 
 const LAST_USED_REFRESH_MS = 60_000;
 const INACTIVE_LIST_LIMIT = 200;
-// The canonical reader can need a pooled connection of its own. Bound the
-// wait so concurrent redemptions cannot hold every connection indefinitely.
+// Bound the time spent waiting for live session state while holding the locks.
 const POLICY_RELOAD_TIMEOUT_MS = 5_000;
 const inactiveCredential = or(isNotNull(hookCredentials.revokedAt), lte(hookCredentials.expiresAt, sql`now()`))!;
 
@@ -195,6 +194,7 @@ class GrantUnavailable extends Error {}
 
 async function lockApprovedSessions(tx: DrizzleTx, userId: string, grants: HookApprovalGrant[], policy: HookPolicyCheck) {
   const sessionIds = [...policy.snapshots.keys()];
+  if (!sessionIds.length || grants.some(g => !policy.snapshots.has(g.sessionId))) throw new GrantUnavailable();
   const rows = await tx.select().from(sessions).where(and(eq(sessions.userId, userId),
     inArray(sessions.sessionId, sessionIds))).orderBy(asc(sessions.sessionId)).for('update');
   if (rows.length !== sessionIds.length) throw new GrantUnavailable();
@@ -209,7 +209,7 @@ async function lockApprovedSessions(tx: DrizzleTx, userId: string, grants: HookA
     await tx.select({ id: elements.id }).from(elements).where(and(eq(elements.userId, userId),
       inArray(elements.name, [...names]))).orderBy(asc(elements.id)).for('share');
   }
-  await verifyCurrentPolicies(userId, grants, policy);
+  await verifyCurrentPolicies(tx, userId, grants, policy);
 
   const approvals = new Map(rows.map(row => [row.sessionId, row.cliApprovals]));
   for (const grant of grants) {
@@ -219,15 +219,24 @@ async function lockApprovedSessions(tx: DrizzleTx, userId: string, grants: HookA
   return rows.filter(row => claimedSessions.has(row.sessionId));
 }
 
-async function verifyCurrentPolicies(userId: string, grants: HookApprovalGrant[], policy: HookPolicyCheck) {
+async function verifyCurrentPolicies(tx: DrizzleTx, userId: string, grants: HookApprovalGrant[], policy: HookPolicyCheck) {
+  // A live lookup may resume after the timeout. Never give it a released connection.
+  let active = true;
+  const context = {
+    get tx() {
+      if (!active) throw new GrantUnavailable();
+      return tx;
+    },
+  };
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<boolean>(resolve => {
     timer = setTimeout(() => resolve(false), POLICY_RELOAD_TIMEOUT_MS);
   });
   try {
-    const current = await Promise.race([currentHookPolicies(userId, grants, policy), timeout]);
+    const current = await Promise.race([currentHookPolicies(userId, grants, policy, context), timeout]);
     if (!current) throw new GrantUnavailable();
   } finally {
+    active = false;
     clearTimeout(timer);
   }
 }

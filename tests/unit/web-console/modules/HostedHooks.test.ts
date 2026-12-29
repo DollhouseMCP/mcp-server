@@ -147,6 +147,7 @@ describe('hosted verified hook authority and durable approvals', () => {
     expect(redemption).toHaveBeenCalledTimes(1);
     expect(f.store.claims.size).toBe(0);
     expect(f.store.audits.some(audit => audit.decision === 'allow')).toBe(false);
+    expect(f.store.audits.at(-1)).toMatchObject({ decision: 'outage', reasonCode: 'session_unavailable' });
     expect(await approvals.find(userId, sid, pending.requestId)).toMatchObject({ consumed: false });
   });
 
