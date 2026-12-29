@@ -816,7 +816,8 @@ export async function init(panelEl, deps = {}) {
 
   const state = {
     billing: null,
-    pendingLoad: null,
+    pendingLoad: false,
+    loadGeneration: 0,
     loadError: null,
     interval: 'month',
     checkoutParam: new URLSearchParams(globalThis.location?.search || '').get('checkout'),
@@ -1039,15 +1040,16 @@ export async function init(panelEl, deps = {}) {
 
   async function loadBilling() {
     const request = get('/me/billing');
-    state.pendingLoad = request;
+    const generation = ++state.loadGeneration;
+    state.pendingLoad = true;
     state.loadError = null;
     // Show the shell immediately on first load, but keep the page stable on refresh.
     if (!state.billing) render();
 
     const res = await request.catch(() => null);
     // A newer snapshot from promo redemption supersedes an outstanding refresh.
-    if (state.pendingLoad !== request) return;
-    state.pendingLoad = null;
+    if (state.loadGeneration !== generation) return;
+    state.pendingLoad = false;
     if (res?.status === 200 && res.body) {
       state.billing = res.body;
     } else {
@@ -1237,7 +1239,8 @@ export async function init(panelEl, deps = {}) {
         return;
       }
       if (res.body.billing) {
-        state.pendingLoad = null;
+        state.loadGeneration += 1;
+        state.pendingLoad = false;
         state.billing = res.body.billing;
         state.loadError = null;
         render();
