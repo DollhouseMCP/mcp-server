@@ -40,6 +40,7 @@ import { InMemoryConsoleSessionStore } from '../../../../src/web-console/stores/
 import { InMemoryIdempotencyStore } from '../../../../src/web-console/stores/InMemoryIdempotencyStore.js';
 import { InMemoryRuntimeSessionControlStore } from '../../../../src/web-console/services/runtime/InMemoryRuntimeSessionControlStore.js';
 import { InMemoryConsoleAccountAdminStore } from '../../../../src/web-console/stores/InMemoryConsoleAccountAdminStore.js';
+import { InMemoryConsoleAccountAllowlistStore } from '../../../../src/web-console/stores/InMemoryConsoleAccountAllowlistStore.js';
 import { InMemoryConsoleSecurityInvalidationStore } from '../../../../src/web-console/services/invalidation/InMemoryConsoleSecurityInvalidationStore.js';
 import { InMemoryAccountAdminMutationTransactionRunner } from '../../../../src/web-console/modules/account-admin/AccountAdminMutationTransaction.js';
 import { AccountAdminDeletionService, type AccountDeletionBillingOptions } from '../../../../src/web-console/modules/account-admin/AccountAdminDeletionService.js';
@@ -576,6 +577,8 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
 
       const app = await buildApp({ billingEnabled: false });
       expect((await request(app).get('/api/v1/me/billing').set(readHeaders())).status).toBe(404);
+      expect((await request(app).get('/api/v1/me/billing/plan').set(readHeaders())).status).toBe(404);
+      expect((await request(app).get('/api/v1/me/billing/usage').set(readHeaders())).status).toBe(404);
       expect((await request(app).post('/webhooks/stripe').set('Content-Type', 'application/json').send('{}')).status).toBe(404);
 
       const manifest = await request(app).get('/api/v1/me/manifest').set(readHeaders());
@@ -585,6 +588,28 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
   });
 
   describe('GET /api/v1/me/billing', () => {
+    it('advertises private plan and usage reads that together match the full response for the signed-in owner', async () => {
+      await store.ensureBillingCustomerRecord(userId, 'cus_plan_1');
+      await store.joinPlanWaitlist(userId, 'team');
+      const app = await buildApp();
+      const manifest = await request(app).get('/api/v1/me/manifest').set(readHeaders());
+      const full = await request(app).get('/api/v1/me/billing').set(readHeaders());
+      const { usage, ...plan } = full.body;
+      expect(plan).toMatchObject({ portalAvailable: true, waitlistPlans: ['team'] });
+      for (const [part, expected] of Object.entries({ plan, usage })) {
+        const path = `/api/v1/me/billing/${part}`;
+        expect(manifest.body.routes).toContainEqual(expect.objectContaining({ method: 'GET', path }));
+        expect((await request(app).get(path)).status).toBe(401);
+        const res = await request(app).get(path).query({ userId: randomUUID() }).set(readHeaders());
+        expect(res.status).toBe(200);
+        expect(res.headers['cache-control']).toContain('no-store');
+        expect(res.body).toEqual(expected);
+        expect(JSON.stringify(res.body)).not.toContain('cus_plan_1');
+      }
+      expect(store.reconcileCalls).toBe(1);
+      for (const method of Object.values(stripe)) expect(method).not.toHaveBeenCalled();
+    });
+
     it('returns the exact shared contract shape without leaking Stripe customer IDs', async () => {
       const app = await buildApp();
       const res = await request(app).get('/api/v1/me/billing').set(readHeaders());
@@ -1140,6 +1165,8 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       // again at the same clock time to catch stale response caches.
       const initial = await request(app).get('/api/v1/me/billing').set(readHeaders());
       expect(initial.body).toMatchObject({ effectiveTier: 'free', usage: { elements: 5, storageBytes: 1024 } });
+      const readPlan = () => request(app).get('/api/v1/me/billing/plan').set(readHeaders());
+      expect((await readPlan()).body.effectiveTier).toBe('free');
       expect(getUserPortfolioUsage).toHaveBeenCalledWith(userId);
       expect(stripe.retrieveSubscription).not.toHaveBeenCalled();
 
@@ -1173,6 +1200,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       expect(r1.status).toBe(200);
       expect(r1.body).toEqual({ received: true, status: 'processed' });
 
+      expect((await readPlan()).body).toMatchObject({ effectiveTier: 'pro', trial: { active: true } });
       const afterCheckout = await request(app).get('/api/v1/me/billing').set(readHeaders());
       expect(afterCheckout.body.effectiveTier).toBe('pro');
       expect(afterCheckout.body.trial.active).toBe(true);
@@ -1208,6 +1236,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         data: { object: { id: 'sub_lifecycle_1', customer: 'cus_webhook_1' } },
       });
       expect(r3.status).toBe(200);
+      expect((await readPlan()).body.effectiveTier).toBe('team');
       const afterUpgrade = await request(app).get('/api/v1/me/billing').set(readHeaders());
       expect(afterUpgrade.body.effectiveTier).toBe('team');
 
@@ -1222,6 +1251,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         data: { object: { customer: 'cus_webhook_1', subscription: 'sub_lifecycle_1' } },
       });
       expect(r4.status).toBe(200);
+      expect((await readPlan()).body).toMatchObject({ effectiveTier: 'team', subscriptionStatus: 'past_due' });
       const afterPastDue = await request(app).get('/api/v1/me/billing').set(readHeaders());
       expect(afterPastDue.body.effectiveTier).toBe('team');
       expect(afterPastDue.body.subscriptionStatus).toBe('past_due');
@@ -1236,6 +1266,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       expect(r5.status).toBe(200);
       expect(r5.body).toEqual({ received: true, status: 'processed' });
       // Only a terminal status drops paid access (read-only grace).
+      expect((await readPlan()).body).toMatchObject({ effectiveTier: 'free', subscriptionStatus: null });
       const afterCanceled = await request(app).get('/api/v1/me/billing').set(readHeaders());
       expect(afterCanceled.body.effectiveTier).toBe('free');
       expect(afterCanceled.body.subscriptionStatus).toBeNull();
@@ -1498,10 +1529,16 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       const invalidationStore = new InMemoryConsoleSecurityInvalidationStore();
       const transactionRunner = new InMemoryAccountAdminMutationTransactionRunner({
         accountAdminStore,
+        accountAllowlistStore: new InMemoryConsoleAccountAllowlistStore(),
         securityInvalidationStore: invalidationStore,
         adminAuditWriter: auditWriter,
       });
-      const revokeGrants = jest.fn(async () => ({ oauthGrantFamiliesRevoked: 1 }));
+      const revocation = {
+        userId: targetId, revokedAt: now, linkedSubjectsProcessed: 1,
+        oauthGrantFamiliesDiscovered: 1, oauthGrantFamiliesRevoked: 1,
+        subjects: [{ sub: 'paying-sub', grantsDiscovered: 1, grantsRevoked: 1 }],
+      };
+      const revokeGrants = jest.fn(async () => revocation);
       const revokeSessionsSpy = jest.spyOn(sessionStore, 'revokeForUser');
       const service = new AccountAdminDeletionService({
         accountAdminStore,
@@ -1541,7 +1578,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         requiredCapability: 'console:admin:accounts',
         auditOperation: 'accounts.users.delete',
       } as unknown as ConsoleRouteDefinition;
-      return { service, req, route, targetId, accountAdminStore, revokeGrants, revokeSessionsSpy };
+      return { service, req, route, targetId, accountAdminStore, revocation, revokeGrants, revokeSessionsSpy };
     }
 
     it('fails closed before destructive writes when billing is enabled but no cancellation hook is wired', async () => {
@@ -1568,7 +1605,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       });
       f.revokeGrants.mockImplementation(async () => {
         order.push('revoke_grants');
-        return { oauthGrantFamiliesRevoked: 1 };
+        return f.revocation;
       });
 
       const res = await f.service.deletePrincipal(f.req, f.route, f.targetId);
@@ -1621,7 +1658,7 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
         db: mockDb,
         stripe: stripeMissing,
       });
-      const f = await createDeletionFixture(cancelHook);
+      const f = await createDeletionFixture({ required: true, cancellationHook: cancelHook });
 
       const res = await f.service.deletePrincipal(f.req, f.route, f.targetId);
       expect(res.status).toBe(200);

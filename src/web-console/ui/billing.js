@@ -531,9 +531,16 @@ function quotaItem(key, label, value, used, max, note) {
   return item;
 }
 
-function renderUsage(grid, billing) {
+function renderUsage(grid, billing, usageFailed) {
+  if (!grid) return;
+  if (usageFailed || !billing.usage) {
+    const message = usageFailed ? 'Usage is unavailable. Select Refresh to try again.' : 'Loading usage…';
+    grid.replaceChildren(element('p', 'billing-note', message));
+    return;
+  }
+  grid.replaceChildren();
   const limits = billing?.limits || {};
-  const usage = billing?.usage || {};
+  const usage = billing.usage;
   const maxElements = limits.maxElements == null ? null : Math.max(0, Number(limits.maxElements));
   const usedElements = Math.max(0, Number(usage.elements ?? 0));
   const maxStorage = Math.max(0, Number(limits.maxStorageBytes ?? 0));
@@ -561,8 +568,10 @@ function renderUsage(grid, billing) {
   }
 }
 
-function renderPolicyAndPromo(billing) {
-  const policyForm = showOverLimitPolicy(billing) ? `
+function renderPolicyAndPromo() {
+  return `
+    <div class="billing-two-col billing-two-col--single">
+      <template id="billing-policy-template">
       <form class="billing-card" id="billing-policy-form" aria-labelledby="billing-policy-heading">
         <div class="billing-card-head">
           <h3 id="billing-policy-heading">Supervision Over-Limit Policy</h3>
@@ -593,10 +602,7 @@ function renderPolicyAndPromo(billing) {
         </div>
         <div class="billing-feedback" id="billing-policy-feedback" aria-live="polite"></div>
       </form>
-      ` : '';
-
-  return `
-    <div class="billing-two-col${policyForm ? '' : ' billing-two-col--single'}">${policyForm}
+      </template>
       <form class="billing-card" id="billing-promo-form" aria-labelledby="billing-promo-heading">
         <div class="billing-card-head">
           <h3 id="billing-promo-heading">Redeem Promo / Event Code</h3>
@@ -809,6 +815,8 @@ function renderAccountActions(canExport, canDelete, canImport) {
 export async function init(panelEl, deps = {}) {
   const toast = deps.toast || (() => {});
   const hasRoute = deps.hasRoute || (() => true);
+  // Older servers advertise only the complete snapshot.
+  const splitReads = deps.hasRoute?.('GET', '/me/billing/plan') && hasRoute('GET', '/me/billing/usage');
   const navigateTo = deps.navigateTo || (url => { globalThis.location.href = url; });
   const now = deps.now || (() => Date.now());
   const download = deps.download || triggerJsonDownload;
@@ -817,6 +825,7 @@ export async function init(panelEl, deps = {}) {
   const state = {
     billing: null,
     pendingLoad: false,
+    usageFailed: false,
     loadGeneration: 0,
     loadError: null,
     interval: 'month',
@@ -840,19 +849,7 @@ export async function init(panelEl, deps = {}) {
     for (const mod of modules) {
       grid.append(renderModuleCard(mod, moduleStatus(mod, billing), available.includes(mod.id)));
     }
-    renderUsage(panelEl.querySelector('.billing-quota-grid'), billing);
-    const cap = panelEl.querySelector('#billing-spend-cap-dollars');
-    if (cap) {
-      const policy = billing.overLimitPolicy === 'metered_cap' ? 'metered_cap' : 'human_confirm_fallback';
-      panelEl.querySelectorAll('input[name="overLimitPolicy"]').forEach(radio => {
-        radio.checked = radio.value === policy;
-      });
-      cap.disabled = policy !== 'metered_cap';
-      cap.value = (Math.max(0, Number(billing.monthlySpendCapCents ?? 0)) / 100).toFixed(2);
-      panelEl.querySelectorAll('[data-billing-currency]').forEach(node => {
-        node.textContent = String(billing.currency || 'usd').toUpperCase();
-      });
-    }
+    populateUsage(billing);
 
     const banners = document.createDocumentFragment();
     if (isPastDue(billing)) banners.append(renderPastDueBanner());
@@ -860,6 +857,34 @@ export async function init(panelEl, deps = {}) {
     const promo = promoSummary(modules);
     if (promo) banners.append(billingBanner('promo', 'Active promo grant:', `${promo}.`));
     panelEl.querySelector('.billing-card').before(banners);
+  }
+
+  function populateUsage(billing) {
+    renderUsage(panelEl.querySelector('.billing-quota-grid'), billing, state.usageFailed);
+    // Usage can reveal spent credits on a downgraded plan. Add the form once
+    // without replacing an existing form or disturbing any edits in progress.
+    const template = panelEl.querySelector('#billing-policy-template');
+    if (!template || !showOverLimitPolicy(billing)) return;
+    const policyForm = template.content.querySelector('form');
+    template.parentElement.classList.remove('billing-two-col--single');
+    template.replaceWith(policyForm);
+    const policy = billing.overLimitPolicy === 'metered_cap' ? 'metered_cap' : 'human_confirm_fallback';
+    const cap = policyForm.querySelector('#billing-spend-cap-dollars');
+    cap.disabled = policy !== 'metered_cap';
+    cap.value = (Math.max(0, Number(billing.monthlySpendCapCents ?? 0)) / 100).toFixed(2);
+    policyForm.querySelectorAll('[data-billing-currency]').forEach(node => {
+      node.textContent = String(billing.currency || 'usd').toUpperCase();
+    });
+    policyForm.querySelectorAll('input[name="overLimitPolicy"]').forEach(radio => {
+      radio.checked = radio.value === policy;
+      radio.addEventListener('change', () => {
+        cap.disabled = radio.value !== 'metered_cap' || !radio.checked;
+      });
+    });
+    policyForm.addEventListener('submit', event => {
+      event.preventDefault();
+      saveOverLimitPolicy(policyForm).catch(() => toast('Could not save the billing policy.', 'error'));
+    });
   }
 
   function render() {
@@ -903,12 +928,12 @@ export async function init(panelEl, deps = {}) {
               <h3 id="billing-usage-heading">Usage &amp; Quotas</h3>
               <span class="billing-note">Live usage against your current plan limits.</span>
             </div>
-            <div class="billing-quota-grid"></div>
+            <div class="billing-quota-grid" aria-live="polite"></div>
             <div class="billing-gatekeeper-note" id="billing-gatekeeper-note">
               <strong>Deterministic Gatekeeper:</strong> Always required, unlimited, and uses <strong>0 credits</strong> regardless of plan or over-limit policy.
             </div>
           </section>
-          ${renderPolicyAndPromo(billing)}
+          ${renderPolicyAndPromo()}
           ${renderUpgradePlans(billing, state.interval, canJoinWaitlist, state.pendingWaitlistPlans)}
         ` : ''}
         ${loading ? '' : renderAccountActions(canExport, canDelete, canImport)}
@@ -945,20 +970,6 @@ export async function init(panelEl, deps = {}) {
         });
       });
     });
-
-    const policyForm = panelEl.querySelector('#billing-policy-form');
-    if (policyForm) {
-      const capInput = policyForm.querySelector('#billing-spend-cap-dollars');
-      policyForm.querySelectorAll('input[name="overLimitPolicy"]').forEach(radio => {
-        radio.addEventListener('change', () => {
-          if (capInput) capInput.disabled = radio.value !== 'metered_cap' || !radio.checked;
-        });
-      });
-      policyForm.addEventListener('submit', event => {
-        event.preventDefault();
-        saveOverLimitPolicy(policyForm).catch(() => toast('Could not save the billing policy.', 'error'));
-      });
-    }
 
     const promoForm = panelEl.querySelector('#billing-promo-form');
     if (promoForm) {
@@ -1039,7 +1050,8 @@ export async function init(panelEl, deps = {}) {
   }
 
   async function loadBilling() {
-    const request = get('/me/billing');
+    const request = get(splitReads ? '/me/billing/plan' : '/me/billing');
+    const usageRequest = splitReads ? get('/me/billing/usage').catch(() => null) : null;
     const generation = ++state.loadGeneration;
     state.pendingLoad = true;
     state.loadError = null;
@@ -1050,6 +1062,7 @@ export async function init(panelEl, deps = {}) {
     // A newer snapshot from promo redemption supersedes an outstanding refresh.
     if (state.loadGeneration !== generation) return;
     state.pendingLoad = false;
+    state.usageFailed = false;
     if (res?.status === 200 && res.body) {
       state.billing = res.body;
     } else {
@@ -1059,6 +1072,23 @@ export async function init(panelEl, deps = {}) {
         : 'Could not reach the billing service.';
     }
     render();
+    if (usageRequest && state.billing) {
+      // Don't hold up tab initialization or let late usage replace a newer plan.
+      usageRequest.then(result => {
+        if (state.loadGeneration !== generation || !state.billing) return;
+        if (result?.status === 200 && result.body) {
+          state.billing = { ...state.billing, usage: result.body };
+        } else {
+          state.usageFailed = true;
+        }
+        populateUsage(state.billing);
+      }).catch(() => {
+        if (state.loadGeneration !== generation || !state.billing) return;
+        state.usageFailed = true;
+        // Render just the retry note, without rebuilding quotas or the policy form.
+        renderUsage(panelEl.querySelector('.billing-quota-grid'), state.billing, state.usageFailed);
+      });
+    }
   }
 
   function updatePortalButtons() {
@@ -1238,6 +1268,7 @@ export async function init(panelEl, deps = {}) {
         toast(msg, 'error');
         return;
       }
+      state.usageFailed = false;
       if (res.body.billing) {
         state.loadGeneration += 1;
         state.pendingLoad = false;
