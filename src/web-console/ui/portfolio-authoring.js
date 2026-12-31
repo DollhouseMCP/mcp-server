@@ -4,6 +4,7 @@ import { del, get, patch, post } from './api.js';
 import { modalOpen, plainKey, trapTab } from './keyboard-nav.js';
 import { confirmDialog } from './ui-utils.js';
 import { parseBrowserYaml } from './yaml-safety.js';
+import { declaredDescription } from './portfolio-import-source.js';
 
 const TYPES = ['personas', 'skills', 'templates', 'agents', 'memories', 'ensembles'];
 const TYPE_GUIDANCE = Object.freeze({
@@ -475,7 +476,7 @@ function importPicker() {
 }
 
 function descriptionFrom(element) {
-  return typeof element?.metadata?.description === 'string' ? element.metadata.description : '';
+  return declaredDescription(element?.metadata, element?.type) ?? firstString(element?.description);
 }
 
 function advancedMetadata(metadata) {
@@ -1218,7 +1219,7 @@ function normalizeImportedDraft(parsed, originalSource, filename) {
     type,
     typeDetected: Boolean(detectedType),
     name,
-    description: firstString(nested.description, metadata.description),
+    description: firstString(declaredDescription(nested, type)),
     tags: tags.filter(tag => typeof tag === 'string'),
     instructions,
     metadata,

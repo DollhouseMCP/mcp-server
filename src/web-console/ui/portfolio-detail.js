@@ -100,11 +100,13 @@ function prettyMemoryKey(key) {
 }
 
 // Render a pure-YAML memory file: parse each field, detect markdown, render appropriately.
-function renderMemoryView(content) {
-  let parsed;
-  parsed = safeParseYaml(content);
+function renderMemoryView(content, description) {
+  const parsed = safeParseYaml(content);
+  // Framed and legacy memories may carry the description only in their header.
+  const hasDescription = [parsed?.description, parsed?.metadata?.description].some(value => typeof value === 'string' && value.trim());
+  const intro = description && !hasDescription ? `<p class="detail-prose">${escapeHtml(description)}</p>` : '';
   if (!parsed || typeof parsed !== 'object') {
-    return `<pre class="element-source"><code class="element-code">${escapeHtml(content)}</code></pre>`;
+    return intro + `<pre class="element-source"><code class="element-code">${escapeHtml(content)}</code></pre>`;
   }
 
   let html = '';
@@ -131,7 +133,7 @@ function renderMemoryView(content) {
     if (SKIP.has(key)) continue;
     html += renderMemoryField(key, value);
   }
-  return html || `<pre class="element-source"><code class="element-code">${escapeHtml(content)}</code></pre>`;
+  return intro + (html || `<pre class="element-source"><code class="element-code">${escapeHtml(content)}</code></pre>`);
 }
 
   function renderGoalSection(goal) {
@@ -677,13 +679,13 @@ function renderMemoryView(content) {
       : '';
 
 
-export function renderElementDetail({ metadata, content, type }) {
+export function renderElementDetail({ metadata, content, type, description = '' }) {
   const fm = metadata && typeof metadata === 'object' ? metadata : {};
   const t = PLURAL_TO_SINGULAR[type] || type;
   // Memories are pure YAML (entries + config); the BFF serves that document as
   // `content`. Render it through the legacy memory view, exactly as the legacy did.
   if (t === 'memory') {
-    return renderMemoryView(typeof content === 'string' ? content : '');
+    return renderMemoryView(typeof content === 'string' ? content : '', description);
   }
   let html = '';
   html += renderCommonMetadata(fm, t);

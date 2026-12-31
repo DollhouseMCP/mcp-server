@@ -19,6 +19,16 @@ function countNodes(value: unknown): number {
 }
 
 describe('portfolio import sources', () => {
+  it.each(['personas', 'skills', 'templates', 'agents', 'memories', 'ensembles'])(
+    'preserves declared %s descriptions when flattening local imports', async type => {
+      const source = await readPortfolioFolder(['  ', 'Wrapped'].map((description, i) =>
+        local(`${type}/item-${i}.json`, JSON.stringify({ description: 'Root', metadata: { description } }))), yaml);
+      expect(source.issues).toEqual([]);
+      const expected = ['Root', type === 'memories' ? 'Wrapped' : 'Root'];
+      expect(source.items.map(item => item.metadata.description)).toEqual(expected);
+      if (type === 'memories') expect(source.items.map(item => JSON.parse(item.content).metadata.description)).toEqual(expected);
+    });
+
   it('sorts by date, category, type and name with a deterministic fallback for missing dates', () => {
     const a = { definition: { name: 'Zulu', type: 'agents', source_modified_at: '2025-03-02' }, diagnostics: [{ category: 'A' }] };
     const b = { definition: { name: 'Alpha', type: 'skills', updated_at: '2026-05-01' }, diagnostics: [{ category: 'C' }] };

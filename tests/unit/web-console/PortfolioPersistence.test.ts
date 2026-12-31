@@ -90,6 +90,31 @@ describe.each(CONSOLE_PORTFOLIO_ELEMENT_TYPES)('portfolio persistence: %s', type
 
 });
 
+it('lists mixed imported definitions from a single summary per type, without reading details', async () => {
+  const { directory, managers, store } = fixture();
+  const long = 'Résumé '.repeat(40) + 'end';
+  const summaries = CONSOLE_PORTFOLIO_ELEMENT_TYPES.map(type => {
+    const dir = path.join(directory, type);
+    fs.mkdirSync(dir, { recursive: true });
+    const header = `name: ${type}\nmetadata:\n  description: |-\n    ${long}\n    ${type}\n`;
+    const raw = type === 'agents' ? header + 'goal: Assist carefully\n' : `---\n${header}---\nPrivate body\n`;
+    fs.writeFileSync(path.join(dir, type === 'memories' ? 'example.yaml' : 'example.md'), raw);
+    return jest.spyOn(managers[type], 'summaryReport');
+  });
+  const details = jest.spyOn(store, 'findByName');
+  const validated = jest.spyOn(store, 'listByUser');
+  const report = await store.summarizeByUser(USER_ID);
+  expect(report.complete).toBe(true);
+  expect(report.items).toHaveLength(CONSOLE_PORTFOLIO_ELEMENT_TYPES.length);
+  for (const type of CONSOLE_PORTFOLIO_ELEMENT_TYPES) {
+    expect(report.items).toContainEqual(expect.objectContaining({ type, description: `${long} ${type}` }));
+  }
+  expect(JSON.stringify(report.items)).not.toContain('Private body');
+  for (const summary of summaries) expect(summary).toHaveBeenCalledTimes(1);
+  expect(details).not.toHaveBeenCalled();
+  expect(validated).not.toHaveBeenCalled();
+});
+
 it('lists the logical memory name without changing the stored spelling or loading a definition', async () => {
   const { directory, managers, store } = fixture();
   const dir = path.join(directory, 'memories');

@@ -157,7 +157,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     const tag = filters.tag?.toLowerCase();
     // One owner-scoped snapshot per type, including stored refusals, without hydrating elements.
     const reports = await Promise.all(types.map(async type => {
-      const report = await this.manager(type).summaryReport({ verifySources: true });
+      const report = await this.manager(type).summaryReport({ verifySources: true, includeMemoryEntryCounts: false });
       this.assertAmbientUser(userId);
       const items: ConsolePortfolioElementSummaryRecord[] = [];
       for (const entry of report.items) {

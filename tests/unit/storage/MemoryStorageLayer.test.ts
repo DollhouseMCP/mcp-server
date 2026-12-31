@@ -8,6 +8,7 @@ import { describe, it, expect, jest, beforeEach, afterEach } from '@jest/globals
 import { ElementStorageLayer } from '../../../src/storage/ElementStorageLayer.js';
 import { logger } from '../../../src/utils/logger.js';
 import { MemoryStorageLayer } from '../../../src/storage/MemoryStorageLayer.js';
+import { STORAGE_SCAN_CONCURRENCY } from '../../../src/storage/mapStorageItems.js';
 import { MemoryMetadataExtractor } from '../../../src/storage/MemoryMetadataExtractor.js';
 import type { IStorageBackend } from '../../../src/storage/IStorageBackend.js';
 import type { StorageItemMetadata } from '../../../src/storage/types.js';
@@ -415,6 +416,24 @@ describe('MemoryStorageLayer', () => {
   // 5. Multi-directory scanning
   // ----------------------------------------------------------------
   describe('multi-directory scanning', () => {
+    it('overlaps date folder listings within the scan budget and keeps discovery order', async () => {
+      const days = Array.from({ length: STORAGE_SCAN_CONCURRENCY + 3 }, (_, index) => `${2000 + index}-01-01`);
+      (backend.listDirectories as jest.Mock<any>).mockResolvedValue([...days].reverse());
+      let running = 0;
+      let peak = 0;
+      (backend.listFiles as jest.Mock<any>).mockImplementation(async (dir: string) => {
+        running++;
+        peak = Math.max(peak, running);
+        if (dir.endsWith(days[0])) await new Promise(resolve => setImmediate(resolve));
+        running--;
+        return ['note.yaml'];
+      });
+      await layer.readCollection();
+      expect(peak).toBeGreaterThan(1);
+      expect(peak).toBeLessThanOrEqual(STORAGE_SCAN_CONCURRENCY);
+      expect(backend.statMany).toHaveBeenCalledWith(MEMORIES_DIR, [...days.map(day => day + '/note.yaml'), 'note.yaml']);
+    });
+
     it('should discover system/, adapters/, date folders, and root', async () => {
       (backend.listDirectories as jest.Mock<any>).mockResolvedValue([
         'system', 'adapters', '2025-06-01', '2025-12-31', 'backups', '_index.json',

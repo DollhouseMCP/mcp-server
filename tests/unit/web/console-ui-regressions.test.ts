@@ -8,6 +8,7 @@
 
 import { describe, it, expect, beforeAll, afterEach, jest } from '@jest/globals';
 import { JSDOM } from 'jsdom';
+import yaml from 'js-yaml';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PACKAGE_VERSION } from '../../../src/generated/version.js';
@@ -288,6 +289,37 @@ describe('Console background requests', () => {
 });
 
 describe('Web console cleanup regressions', () => {
+  it('reads declared local folder descriptions without displaying memory entries as card text', async () => {
+    const { window: win, cleanup } = createDom(consoleHtml);
+    try {
+      const button = win.document.createElement('button');
+      button.id = 'btn-portfolio';
+      win.document.body.appendChild(button);
+      win.jsyaml = yaml;
+      const text = jest.fn(async () => 'metadata:\n  description: Notes <img>\nentries:\n  - content: Private body');
+      win.showDirectoryPicker = async () => ({
+        async getDirectoryHandle(name: string) {
+          if (name !== 'memories') throw new Error('No directory');
+          return { entries: () => [['example.yaml', { kind: 'file', getFile: async () => ({ text }) }]] };
+        },
+      });
+      win.DollhouseAuth.apiFetch
+        .mockResolvedValueOnce(Response.json({ elements: {}, totalCount: 0 }))
+        .mockResolvedValueOnce(Response.json({ index: {} }));
+      loadScript(win, appSource);
+      await wait(0);
+      button.click();
+      await wait(0);
+      expect(text).toHaveBeenCalledTimes(1);
+      const grid = win.document.querySelector('#elements-grid')!;
+      expect(grid.querySelector('.card-description')?.textContent).toBe('Notes <img>');
+      expect(grid.querySelector('.card-description img')).toBeNull();
+      expect(grid.textContent).not.toContain('Private body');
+    } finally {
+      cleanup();
+    }
+  });
+
   it('shows the running server version in the footer', async () => {
     const { window: win, cleanup } = createDom(`
       <meta name="dollhouse-server-version" content="${PACKAGE_VERSION}">

@@ -1,6 +1,7 @@
 import { describe, expect, it } from '@jest/globals';
 
 import {
+  CONSOLE_PORTFOLIO_ELEMENT_TYPES,
   ConsoleStoreValidationError,
   InMemoryPortfolioElementStore,
   PortfolioElementAlreadyExistsError,
@@ -37,6 +38,20 @@ function portfolioElement(
 }
 
 describe('InMemoryPortfolioElementStore', () => {
+  it.each(CONSOLE_PORTFOLIO_ELEMENT_TYPES)('preserves a %s summary without projecting private fields', async type => {
+    const store = new InMemoryPortfolioElementStore([
+      portfolioElement({ type, description: '  Legacy\n  summary ', metadata: { description: ' ', note: 'private' } }),
+      portfolioElement({ type, userId: OTHER_USER_ID, description: 'Other owner', metadata: {} }),
+    ]);
+    const find = await store.summarizeByUser(USER_ID);
+    expect(find.items).toMatchObject([{ type, description: 'Legacy summary' }]);
+    expect(find.items[0]).not.toHaveProperty('metadata');
+    expect(find.items[0]).not.toHaveProperty('content');
+    await store.update({ userId: USER_ID, type, canonicalName: REVIEW_HELPER_NAME, expectedVersion: 1,
+      metadata: { instructions: 'Private body' }, now: NOW });
+    expect((await store.summarizeByUser(USER_ID)).items).toMatchObject([{ description: '' }]);
+  });
+
   it('lists and summarizes only elements owned by the requested user', async () => {
     const store = new InMemoryPortfolioElementStore([
       portfolioElement(),

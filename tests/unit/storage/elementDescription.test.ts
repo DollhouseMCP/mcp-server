@@ -6,6 +6,8 @@ describe('elementDescription', () => {
     const metadata = Object.create({ description: 'Inherited' });
     expect(elementDescription({ metadata })).toBe('');
     expect(elementDescription({ metadata, description: 'Declared' }, true)).toBe('Declared');
+    expect(elementDescription(Object.create({ description: 'Inherited' }))).toBe('');
+    expect(elementDescription(Object.create({ metadata: { description: 'Inherited' } }))).toBe('');
   });
 
   it('honors the preferred source for own descriptions and skips blank strings', () => {
