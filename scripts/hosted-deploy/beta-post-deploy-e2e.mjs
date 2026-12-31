@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 /** Offline tests: tests/unit/hosted-deploy/beta-post-deploy-e2e.test.ts */
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, parseEnv } from 'node:util';
 
@@ -24,6 +26,9 @@ const HELP = `Usage: node scripts/hosted-deploy/beta-post-deploy-e2e.mjs [option
   --require-auth               Fail if any authenticated scenario is skipped.
   --json-out <path>            Create a new JSON receipt.
   --md-out <path>              Create a new Markdown summary.
+
+Keep files under the working, home or temporary directory. Paths cannot contain
+.. segments. The parent directory must already exist.
 
 Use a dedicated test account. Supply credentials only in the environment or file.
   BETA_E2E_AUTH_TOKEN          dh_session=<value>; dh_csrf=<value>
@@ -78,10 +83,38 @@ function target(raw, readOnly, allowCustomHost) {
   return url.origin;
 }
 
-function readPrivateFile(path) {
+function cliRoots() {
+  const roots = [process.cwd(), os.homedir(), os.tmpdir()];
+  // macOS normally sets TMPDIR under /var/folders and also provides /tmp.
+  if (process.platform === 'darwin') roots.push('/tmp');
+  return roots.map(root => realpathSync(root));
+}
+
+function resolveSafeCliPath(rawPath, { allowedRoots, label }) {
+  if (!rawPath.trim() || rawPath.includes('\0') || rawPath.split(/[\\/]/u).includes('..')) {
+    throw new CheckError(`Invalid ${label} path. Use a nonempty filename without NUL bytes or .. segments.`);
+  }
+  const candidate = path.resolve(rawPath);
+  // Resolve directory links only. Receipts are new files, and O_NOFOLLOW
+  // must see the original leaf if the env file itself is a symlink.
+  let parent;
+  try {
+    parent = realpathSync(path.dirname(candidate));
+  } catch {
+    throw new CheckError(`Cannot resolve the parent directory for ${label}.`);
+  }
+  const resolved = path.join(parent, path.basename(candidate));
+  for (const root of allowedRoots) {
+    if (resolved === root || resolved.startsWith(root + path.sep)) return resolved;
+  }
+  throw new CheckError(`${label} resolves outside the working, home or temporary directory.`);
+}
+
+function readPrivateFile(rawPath) {
   check(typeof process.getuid === 'function',
     '--env-file requires POSIX ownership and mode checks. Use environment variables on this platform.');
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const filePath = resolveSafeCliPath(rawPath, { allowedRoots: cliRoots(), label: '--env-file' });
+  const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const file = fstatSync(fd);
     check(file.isFile() && file.uid === process.getuid() && (file.mode & 0o7777) === 0o600 &&
@@ -510,13 +543,20 @@ function markdown(report) {
   ].join('\n');
 }
 
-function receipt(path, text) {
-  if (path === undefined) return;
-  try {
-    writeFileSync(path, text, { mode: 0o600, flag: 'wx' });
-  } catch {
-    throw new CheckError('Could not create receipt. Use a new writable output path for each report.');
-  }
+function receipt(rawPath, label) {
+  if (rawPath === undefined) return;
+  const filePath = resolveSafeCliPath(rawPath, { allowedRoots: cliRoots(), label });
+  const parent = path.dirname(filePath);
+  return text => {
+    try {
+      // The checks can take time. Refuse a directory redirected since validation.
+      check(realpathSync(parent) === parent, `Directory changed for ${label}.`);
+      writeFileSync(filePath, text, { mode: 0o600, flag: 'wx' });
+    } catch (error) {
+      if (error instanceof CheckError) throw error;
+      throw new CheckError('Could not create receipt. Use a new writable output path for each report.');
+    }
+  };
 }
 
 /**
@@ -531,11 +571,13 @@ export async function main(args, environment, print) {
       print(HELP);
       return 0;
     }
+    const writeJson = receipt(options['json-out'], '--json-out');
+    const writeMarkdown = receipt(options['md-out'], '--md-out');
     const report = await run(options, environment);
     const summary = markdown(report);
     print(summary);
-    receipt(options['json-out'], JSON.stringify(report, null, 2) + '\n');
-    receipt(options['md-out'], summary);
+    writeJson?.(JSON.stringify(report, null, 2) + '\n');
+    writeMarkdown?.(summary);
     return report.ok ? 0 : 1;
   } catch (error) {
     print(diagnostic(error));

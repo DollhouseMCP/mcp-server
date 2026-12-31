@@ -1,10 +1,10 @@
 import { jest } from '@jest/globals';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingHttpHeaders, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, parse } from 'node:path';
 import { duplexPair } from 'node:stream';
 import { Agent } from 'undici';
 import { main } from '../../../scripts/hosted-deploy/beta-post-deploy-e2e.mjs';
@@ -341,6 +341,32 @@ describe('post-deploy CLI', () => {
     expect((await run(all, flags, production)).exit).toBe(1);
   });
 
+  describe.each(['--env-file', '--json-out', '--md-out'])('%s path validation', option => {
+    it.each([
+      ['an empty path', ''],
+      ['a NUL byte', 'file\0name'],
+      ['a parent segment', 'subdir/../file'],
+      ['a backslash-delimited parent segment', 'subdir\\..\\file'],
+    ])('rejects %s before the first request', async (_reason, suffix) => {
+      // Keep the original segments intact so the CLI sees them before normalization.
+      const rawPath = suffix && `${dir}/${session}-${suffix}`;
+      const { exit, output } = await invoke([option, rawPath]);
+      expect(exit).toBe(2);
+      expect(output).toContain(option);
+      expect(output).not.toContain(session);
+      expect(calls).toHaveLength(0);
+    });
+  });
+
+  itPosix('rejects an env file whose parent symlink resolves outside the allowed roots', async () => {
+    const link = join(dir, randomUUID());
+    symlinkSync(parse(dir).root, link);
+    const { exit, output } = await invoke(['--env-file', join(link, randomUUID())]);
+    expect(exit).toBe(2);
+    expect(output).toContain('outside');
+    expect(calls).toHaveLength(0);
+  });
+
   it('refuses --env-file before opening it when POSIX ownership checks are unavailable', async () => {
     const getuid = process.getuid;
     try {
@@ -387,6 +413,29 @@ describe('post-deploy CLI', () => {
     writeFileSync(file, session);
     expect((await invoke(['--base-url', origin, '--json-out', file])).exit).toBe(2);
     expect(readFileSync(file, 'utf8')).toBe(session);
+  });
+
+  itPosix('does not create a receipt through a dangling symlink', async () => {
+    const file = join(dir, randomUUID());
+    symlinkSync(file, file + '.link');
+    expect((await invoke(['--md-out', file + '.link'])).exit).toBe(2);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  itPosix('rejects a receipt directory redirected while the checks run', async () => {
+    const parent = mkdtempSync(join(dir, 'receipts-'));
+    const moved = parent + '-moved';
+    override = call => {
+      if (call.path === health) {
+        renameSync(parent, moved);
+        symlinkSync(moved, parent);
+      }
+      return undefined;
+    };
+    const { exit, output } = await invoke(['--json-out', join(parent, 'report.json')]);
+    expect(exit).toBe(2);
+    expect(output).toContain('Directory changed for --json-out');
+    expect(existsSync(join(moved, 'report.json'))).toBe(false);
   });
 
   it('never echoes invalid credential arguments, malformed config or hostile report fields', async () => {
