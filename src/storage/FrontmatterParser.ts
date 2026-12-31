@@ -7,7 +7,8 @@
  */
 
 import path from 'node:path';
-import { SecureYamlParser } from '../security/secureYamlParser.js';
+import { hasFrontmatterFraming, SecureYamlParser } from '../security/secureYamlParser.js';
+import { SECURITY_LIMITS } from '../security/constants.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { elementContentContext } from '../security/elementContentContext.js';
 import { storedElementName } from './ElementNameKeys.js';
@@ -32,13 +33,7 @@ export class FrontmatterParser {
    * @returns Extracted metadata with defaults for missing fields
    */
   static extractMetadata(rawContent: string, elementType?: string, filePath?: string, importName?: string): FrontmatterData {
-    const parsed = SecureYamlParser.parse(rawContent, {
-      validateContent: true,
-      validateFields: false,
-      contentContext: elementContentContext(elementType),
-    });
-
-    const { category, ...data } = parsed.data;
+    const { category, ...data } = FrontmatterParser.readHeader(rawContent, elementType);
 
     // The index holds the stored name (canonical, or the type's one default), the same one the hydrated element carries.
     // A nameless definition is named by its filename stem, as the loader names it.
@@ -72,6 +67,20 @@ export class FrontmatterParser {
         : '',
       tags: normalizedTags,
     };
+  }
+
+  private static readHeader(content: string, elementType?: string): Record<string, unknown> {
+    const contentContext = elementContentContext(elementType);
+    // AgentManager also accepts a whole YAML mapping with the failsafe schema.
+    // Other Markdown bodies must never be interpreted as card metadata.
+    if (contentContext === 'agent' && !hasFrontmatterFraming(content)) {
+      const data = SecureYamlParser.parseRawYaml(content, {
+        maxSize: SECURITY_LIMITS.MAX_YAML_LENGTH, schema: 'failsafe', contentPolicy: 'structure-only', contentContext,
+      });
+      SecureYamlParser.checkMappingKeys(data);
+      return data;
+    }
+    return SecureYamlParser.parse(content, { validateContent: true, validateFields: false, contentContext }).data;
   }
 
   private static normalizeText(value: string): string {

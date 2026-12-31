@@ -132,7 +132,9 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     rows: DatabaseSummaryRow[],
     tagsByElementId: Map<string, string[]>,
     tx: DrizzleTx,
+    includeMemoryEntryCounts = true,
   ): Promise<ElementIndexEntry[]> {
+    if (!includeMemoryEntryCounts) return super.mapRowsToSummaries(rows, tagsByElementId, tx);
     // Count entries per memory
     const elementIds = rows.map(r => r.id);
     const entryCounts = elementIds.length > 0
@@ -363,7 +365,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
         byteSize,
         elementType: 'memories',
         name: elementName,
-        description: metadata.description || extracted.description || '',
+        description: metadata.description?.trim() ? metadata.description : extracted.description ?? '',
         version: metadata.version || extracted.version || '1.0.0',
         author: metadata.author || extracted.author || '',
         metadata: this.extractMemoryMetadata(content),

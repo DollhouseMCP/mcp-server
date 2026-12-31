@@ -17,6 +17,8 @@ import express, { Router } from 'express';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join, extname, resolve } from 'node:path';
 import { SecureYamlParser } from '../security/secureYamlParser.js';
+import { elementDescription } from '../storage/elementDescription.js';
+import { mapStorageItems } from '../storage/mapStorageItems.js';
 import { logger } from '../utils/logger.js';
 import { validateElementContent, type PipelineResult } from './contentPipeline.js';
 import type { MCPAQLHandler } from '../handlers/mcp-aql/MCPAQLHandler.js';
@@ -51,50 +53,54 @@ function isBackupOrCruft(filename: string): boolean {
   return false;
 }
 
-/**
- * Scan a directory for valid elements, running each through the security
- * validation pipeline. Returns metadata objects ready for API responses.
- */
-async function scanElementDirectory(typeDir: string, type: string, logPrefix: string): Promise<unknown[]> {
-  const files = await readdir(typeDir);
-  const elements: unknown[] = [];
+type DirectoryCards = Map<string, { stamp: string; card: Record<string, unknown> }>;
 
-  for (const file of files) {
-    if (isBackupOrCruft(file)) continue;
-    const ext = extname(file);
-    if (!VALID_EXTENSIONS.has(ext)) continue;
-
+/** Reuse only validated display fields from unchanged files in this router's portfolio. */
+async function scanElementDirectory(typeDir: string, type: string, logPrefix: string, cache: Map<string, DirectoryCards>) {
+  const files = (await readdir(typeDir)).filter(file => !isBackupOrCruft(file) && VALID_EXTENSIONS.has(extname(file)));
+  const previous = cache.get(type);
+  const current: DirectoryCards = new Map();
+  const cards = await mapStorageItems(files, async file => {
     try {
       const filePath = join(typeDir, file);
-      const fileStat = await stat(filePath);
-      if (!fileStat.isFile() || fileStat.size > MAX_FILE_SIZE_BYTES) continue;
+      const info = await stat(filePath, { bigint: true });
+      if (!info.isFile() || info.size > MAX_FILE_SIZE_BYTES) return null;
+      const stamp = [info.dev, info.ino, info.ctimeNs, info.mtimeNs, info.size].join('/');
+      const cached = previous?.get(file);
+      if (cached?.stamp === stamp) {
+        current.set(file, cached);
+        return cached.card;
+      }
 
       const content = await readFile(filePath, 'utf-8');
       const validationResult = validateElementContent(file, content, type);
 
       if (!validationResult.valid) {
         logger.debug(`${logPrefix} Skipping rejected file ${file}: ${validationResult.rejection?.reason}`);
-        continue;
+        return null;
       }
 
       const { metadata } = validationResult;
-      elements.push({
-        name: metadata.name || file.replace(ext, ''),
-        description: metadata.description || '',
-        type: type.slice(0, -1),
+      const card = {
+        name: metadata.name || file.replace(extname(file), ''),
+        description: elementDescription(metadata).trim().replaceAll(/\s+/gu, ' '),
+        type: toSingularType(type),
         version: metadata.version || '1.0.0',
         author: metadata.author || '',
         category: metadata.category || '',
         tags: metadata.tags || '',
         created: metadata.created || '',
         filename: file,
-      });
+      };
+      current.set(file, { stamp, card });
+      return card;
     } catch (err) {
       logger.debug(`${logPrefix} Failed to parse ${file}:`, err);
+      return null;
     }
-  }
-
-  return elements;
+  });
+  cache.set(type, current);
+  return cards.filter(card => card !== null);
 }
 
 /** Normalize plural element type to singular form */
@@ -193,7 +199,7 @@ async function loadMemoriesFromIndex(portfolioDir: string): Promise<unknown[]> {
 
       elements.push({
         name,
-        description: entry.description || '',
+        description: elementDescription(entry, true).trim().replaceAll(/\s+/gu, ' '),
         type: 'memory',
         version: entry.version || '1.0.0',
         author: entry.author || '',
@@ -225,6 +231,10 @@ function registerPortfolioRoutes(
   options: { structuredDetail: boolean; logPrefix: string },
 ): void {
   const { structuredDetail, logPrefix } = options;
+  const cards = new Map<string, DirectoryCards>();
+  const listType = (type: string) => type === 'memories'
+    ? loadMemoriesFromIndex(portfolioDir)
+    : scanElementDirectory(join(portfolioDir, type), type, logPrefix, cards);
 
   router.get('/elements', async (req, res) => {
     try {
@@ -237,25 +247,10 @@ function registerPortfolioRoutes(
       const result: Record<string, unknown[]> = {};
       let totalCount = 0;
 
-      for (const type of ELEMENT_TYPES) {
-        try {
-          if (type === 'memories') {
-            const memElements = await loadMemoriesFromIndex(portfolioDir);
-            result[type] = memElements;
-            totalCount += memElements.length;
-            continue;
-          }
-
-          const typeDir = join(portfolioDir, type);
-          const dirStat = await stat(typeDir);
-          if (!dirStat.isDirectory()) continue;
-
-          const elements = await scanElementDirectory(typeDir, type, logPrefix);
-          result[type] = elements;
-          totalCount += elements.length;
-        } catch {
-          result[type] = [];
-        }
+      const groups = await Promise.all(ELEMENT_TYPES.map(type => listType(type).catch(() => [])));
+      for (const [index, type] of ELEMENT_TYPES.entries()) {
+        result[type] = groups[index];
+        totalCount += groups[index].length;
       }
 
       if (wantPagination) {
@@ -284,13 +279,7 @@ function registerPortfolioRoutes(
     }
 
     try {
-      if (type === 'memories') {
-        const memElements = await loadMemoriesFromIndex(portfolioDir);
-        res.json({ type, elements: memElements, count: memElements.length });
-        return;
-      }
-
-      const elements = await scanElementDirectory(join(portfolioDir, type), type, logPrefix);
+      const elements = await listType(type);
       res.json({ type, elements, count: elements.length });
     } catch {
       res.status(500).json({ error: `Failed to list ${type}` });

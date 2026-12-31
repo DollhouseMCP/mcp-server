@@ -14,6 +14,7 @@
 import { DEFAULT_MEMORY_NAME } from '../elements/memories/constants.js';
 import { sanitizeStorageError } from './StorageScanError.js';
 import { visitSequentially } from '../utils/visitSequentially.js';
+import { mapStorageItems } from './mapStorageItems.js';
 import { FileStorageLayerBase, type DirScanState } from './FileStorageLayerBase.js';
 import { DirectoryStateCache, MAX_CACHED_DIRECTORY_STATES } from './DirectoryStateCache.js';
 import * as path from 'node:path';
@@ -251,25 +252,24 @@ export class MemoryStorageLayer extends FileStorageLayerBase<MemoryDirScanState>
   }
 
   private async enumerateYamlFiles(dir: string, subdirs: string[], strict = false): Promise<string[]> {
-    const allRelativePaths: string[] = [];
-    // Collection order and first-error behavior also serve the legacy inventory path.
-    await visitSequentially(subdirs.values(), subdir =>
-      this.collectYamlFilesFromSubdir(dir, subdir, allRelativePaths, strict));
-    return allRelativePaths;
-  }
-
-  private async collectYamlFilesFromSubdir(dir: string, subdir: string, out: string[], strict = false): Promise<void> {
-    const absDir = subdir ? path.join(dir, subdir) : dir;
-    try {
-      const files = await this.backend.listFiles(absDir, this.fileExtension);
-      for (const file of files) {
-        if (this.fileFilter && !this.fileFilter(file)) continue;
-        out.push(subdir ? `${subdir}/${file}` : file);
+    // A portfolio can have a directory per day. Resolve listings concurrently,
+    // then apply filters and report the first failure in discovery order.
+    const listings = await mapStorageItems(subdirs, async subdir => {
+      try {
+        const files = await this.backend.listFiles(subdir ? path.join(dir, subdir) : dir, this.fileExtension);
+        return { subdir, files };
+      } catch (error) {
+        // Only a discovered subdirectory may vanish; strict inventory and root failures reject.
+        if (!strict && subdir && isAbsentPathError(error)) return { subdir, files: [] };
+        return { error };
       }
-    } catch (error) {
-      // Only a discovered subdirectory may vanish; strict inventory and root failures reject.
-      if (strict || !subdir || !isAbsentPathError(error)) throw error;
-    }
+    });
+    return listings.flatMap(listing => {
+      if ('error' in listing) throw listing.error;
+      const { subdir, files } = listing;
+      return files.filter(file => !this.fileFilter || this.fileFilter(file))
+        .map(file => subdir ? `${subdir}/${file}` : file);
+    });
   }
 
   // ---- scan hooks (FileStorageLayerBase) ----

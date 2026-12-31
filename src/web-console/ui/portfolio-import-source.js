@@ -154,10 +154,23 @@ function localMemoryRecord(record) {
   return { ...data, ...outer };
 }
 
+// Match the index's precedence without reading body text or memory entries.
+export function declaredDescription(record, type) {
+  if (!isRecord(record)) return undefined;
+  const root = Object.hasOwn(record, 'description') ? record.description : undefined;
+  const metadata = Object.hasOwn(record, 'metadata') ? record.metadata : undefined;
+  const wrapped = isRecord(metadata) && Object.hasOwn(metadata, 'description') ? metadata.description : undefined;
+  const candidates = type === 'memories' ? [wrapped, root] : [root, wrapped];
+  return candidates.find(value => typeof value === 'string' && value.trim());
+}
+
 function normalizedDefinition(record, file, body) {
   if (file.type === 'memories') record = localMemoryRecord(record);
   const { metadata, content, display_name: displayName } = record;
   const config = { ...record, ...(isRecord(metadata) ? metadata : {}) };
+  // Preserve malformed fields for validation, even when a fallback exists.
+  const description = declaredDescription(record, file.type);
+  if (description && (config.description == null || typeof config.description === 'string')) config.description = description;
   for (const key of ['metadata', 'content', 'display_name', 'entries', 'stats']) delete config[key];
   const name = config.name ?? file.stem;
   if (file.type === 'memories' && config.tags !== undefined) config.tags = memoryTags(config.tags);
