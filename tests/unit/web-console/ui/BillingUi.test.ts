@@ -272,6 +272,61 @@ describe('Billing & Plan UI', () => {
     expect(panel.querySelector('#billing-policy-form')).not.toBeNull();
   });
 
+  it('clears a late usage rejection when a promo replaces the plan before new usage is available', async () => {
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    const plan = billingSnapshot({ usage: null });
+    let rejectUsage!: (error: Error) => void;
+    get.mockResolvedValueOnce({ status: 200, body: plan })
+      .mockReturnValueOnce(new Promise((_resolve, reject) => { rejectUsage = reject; }));
+    await billingUi.init(panel, { hasRoute: () => true });
+    rejectUsage(new Error('offline'));
+    await flushMicrotasks();
+    expect(panel.querySelector('.billing-quota-grid')?.textContent).toContain('Select Refresh to try again');
+
+    post.mockResolvedValueOnce({
+      status: 200,
+      body: { redeemed: true, tier: 'team', billing: { ...plan, effectiveTier: 'team' } },
+    });
+    panel.querySelector<HTMLInputElement>('#billing-promo-code')!.value = 'EVENT-2026';
+    panel.querySelector<HTMLFormElement>('#billing-promo-form')!
+      .dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+    await flushMicrotasks();
+    expect(panel.querySelector('#billing-tier-badge')?.textContent).toBe('Team');
+    expect(panel.querySelector('.billing-quota-grid')?.textContent).toContain('Loading usage');
+  });
+
+  it('shows the retry note if rendering a successful usage response throws', async () => {
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    const { usage, ...plan } = billingSnapshot();
+    let finishUsage!: (response: unknown) => void;
+    get.mockResolvedValueOnce({ status: 200, body: plan })
+      .mockReturnValueOnce(new Promise(resolve => { finishUsage = resolve; }));
+    await billingUi.init(panel, { hasRoute: () => true });
+    const grid = panel.querySelector<HTMLElement>('.billing-quota-grid')!;
+    jest.spyOn(grid, 'append').mockImplementationOnce(() => { throw new Error('quota render failed'); });
+    finishUsage({ status: 200, body: usage });
+    await flushMicrotasks();
+    expect(grid.textContent).toContain('Select Refresh to try again');
+    expect(grid.querySelector('[data-quota]')).toBeNull();
+    expect(panel.querySelector('#billing-tier-badge')?.textContent).toBe('Pro');
+  });
+
+  it('continues updating the policy if the quota grid is removed before usage arrives', async () => {
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    const { usage, ...plan } = billingSnapshot();
+    plan.limits.supervisionCreditsMonthly = 0;
+    let finishUsage!: (response: unknown) => void;
+    get.mockResolvedValueOnce({ status: 200, body: plan })
+      .mockReturnValueOnce(new Promise(resolve => { finishUsage = resolve; }));
+    await billingUi.init(panel, { hasRoute: () => true });
+    panel.querySelector('.billing-quota-grid')!.remove();
+    expect(panel.querySelector('#billing-policy-form')).toBeNull();
+    finishUsage({ status: 200, body: usage });
+    await flushMicrotasks();
+    expect(panel.querySelector('#billing-policy-form')).not.toBeNull();
+    expect(panel.querySelector('.billing-quota-grid')).toBeNull();
+  });
+
   it('ignores late usage after refresh and never shows usage alone if the plan fails', async () => {
     const panel = document.querySelector<HTMLElement>('#panel')!;
     const { usage, ...plan } = billingSnapshot();

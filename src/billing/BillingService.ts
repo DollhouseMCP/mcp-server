@@ -4,6 +4,7 @@ import {
   resolveCheckoutLineItems,
   type BillingPriceCatalog,
 } from './BillingConfig.js';
+import { getErrorCode } from '../database/db-utils.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import type { ElementStorageUsage } from '../storage/ElementStorageUsageReporter.js';
 import {
@@ -33,6 +34,7 @@ import type { Snapshot } from './model.js';
 
 const MAX_BILLING_INPUT_DEPTH = 8;
 const CHECKOUT_IDEMPOTENCY_WINDOW_MS = 60_000;
+const PG_UNDEFINED_TABLE = '42P01';
 
 export interface BillingConsoleRequest {
   readonly body?: unknown;
@@ -483,8 +485,12 @@ export class BillingService {
   private async collectPlanDisplay(userId: string): Promise<BillingPlanDisplay> {
     const { store, stripe } = this.options;
     if (store.getPlanDisplay) {
-      const display = await store.getPlanDisplay(userId).catch(() => null);
-      if (display) return display;
+      try {
+        return await store.getPlanDisplay(userId);
+      } catch (error) {
+        // Avoid sending three more queries to an unavailable database.
+        if (getErrorCode(error) !== PG_UNDEFINED_TABLE) throw error;
+      }
     }
 
     // Older adapters or a missing optional display table must not take down

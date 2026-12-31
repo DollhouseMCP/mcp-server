@@ -190,7 +190,7 @@ export class PostgresBillingConsoleStore implements IBillingConsoleStore {
         .where(and(eq(users.id, userId), isNull(users.deletedAt)));
       return {
         hasCustomer: Boolean(rows[0]?.customerId),
-        subscriptionStatus: rows[0]?.status ?? null,
+        subscriptionStatus: rows.find(row => row.status === 'past_due')?.status ?? rows[0]?.status ?? null,
         waitlistPlans: normalizeWaitlistPlans(rows.map(row => row.plan)),
       };
     });

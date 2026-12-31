@@ -532,12 +532,13 @@ function quotaItem(key, label, value, used, max, note) {
 }
 
 function renderUsage(grid, billing, usageFailed) {
-  grid.replaceChildren();
-  if (!billing.usage) {
+  if (!grid) return;
+  if (usageFailed || !billing.usage) {
     const message = usageFailed ? 'Usage is unavailable. Select Refresh to try again.' : 'Loading usage…';
-    grid.append(element('p', 'billing-note', message));
+    grid.replaceChildren(element('p', 'billing-note', message));
     return;
   }
+  grid.replaceChildren();
   const limits = billing?.limits || {};
   const usage = billing.usage;
   const maxElements = limits.maxElements == null ? null : Math.max(0, Number(limits.maxElements));
@@ -1074,13 +1075,18 @@ export async function init(panelEl, deps = {}) {
     if (usageRequest && state.billing) {
       // Don't hold up tab initialization or let late usage replace a newer plan.
       usageRequest.then(result => {
-        if (state.loadGeneration !== generation) return;
+        if (state.loadGeneration !== generation || !state.billing) return;
         if (result?.status === 200 && result.body) {
           state.billing = { ...state.billing, usage: result.body };
         } else {
           state.usageFailed = true;
         }
         populateUsage(state.billing);
+      }).catch(() => {
+        if (state.loadGeneration !== generation || !state.billing) return;
+        state.usageFailed = true;
+        // Render just the retry note, without rebuilding quotas or the policy form.
+        renderUsage(panelEl.querySelector('.billing-quota-grid'), state.billing, state.usageFailed);
       });
     }
   }
@@ -1262,6 +1268,7 @@ export async function init(panelEl, deps = {}) {
         toast(msg, 'error');
         return;
       }
+      state.usageFailed = false;
       if (res.body.billing) {
         state.loadGeneration += 1;
         state.pendingLoad = false;

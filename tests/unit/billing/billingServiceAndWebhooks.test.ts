@@ -478,10 +478,44 @@ describe('BillingService.getBilling & PostgresBilling.readFreshSnapshot (#3396 F
     expect(store.listWaitlistPlansByUser).not.toHaveBeenCalled();
   });
 
-  it('preserves best-effort badges when the display join fails without masking an unavailable customer', async () => {
-    const unavailable = async () => { throw new Error('private query error'); };
+  it.each([
+    ['active', 'past_due'],
+    ['past_due', 'active'],
+  ])('prioritizes past_due when live subscriptions arrive as %s then %s', async (first, second) => {
+    const tx = drizzle(async (_sql, _params, method) => ({
+      rows: method === 'execute'
+        ? [{ canBypassRls: true }]
+        : [['customer-id', first, null], ['customer-id', second, null]],
+    }));
+    const db = { transaction: (work: (t: typeof tx) => Promise<unknown>) => work(tx) } as unknown as DatabaseInstance;
+    const store = new PostgresBillingConsoleStore(db, DEFAULT_BILLING_PLAN_CATALOG, new PromoRateLimiter(new InMemoryRateLimitStore()));
+    await expect(store.getPlanDisplay(userId)).resolves.toMatchObject({ subscriptionStatus: 'past_due' });
+  });
+
+  it.each([
+    ['pool timeout', new Error('connection timed out')],
+    ['too many connections', { code: '53300' }],
+  ])('returns 503 without additional display queries on %s', async (_reason, error) => {
     const store = createStubStore({
-      getPlanDisplay: unavailable, findLiveSubscriptionByUserId: unavailable, listWaitlistPlansByUser: unavailable,
+      getPlanDisplay: jest.fn<PostgresBillingConsoleStore['getPlanDisplay']>().mockRejectedValue(error),
+    });
+    const service = new BillingService({ store, stripe: createMockStripe(), priceCatalog: createPriceCatalog(), now: () => now });
+    await expect(service.getBilling({ consoleAuthentication: { userId } }, 'plan')).resolves.toMatchObject({
+      status: 503, body: { code: 'billing_unavailable' },
+    });
+    expect(store.getCustomerByUserId).not.toHaveBeenCalled();
+    expect(store.findLiveSubscriptionByUserId).not.toHaveBeenCalled();
+    expect(store.listWaitlistPlansByUser).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['direct', { code: '42P01' }],
+    ['wrapped', new Error('query failed', { cause: { code: '42P01' } })],
+  ])('falls back on a %s missing-table error without masking an unavailable customer', async (_kind, error) => {
+    const store = createStubStore({
+      getPlanDisplay: jest.fn<PostgresBillingConsoleStore['getPlanDisplay']>().mockRejectedValue(error),
+      findLiveSubscriptionByUserId: jest.fn<IBillingConsoleStore['findLiveSubscriptionByUserId']>().mockRejectedValue(error),
+      listWaitlistPlansByUser: jest.fn<IBillingConsoleStore['listWaitlistPlansByUser']>().mockRejectedValue(error),
       getCustomerByUserId: jest.fn<IBillingConsoleStore['getCustomerByUserId']>()
         .mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('customer unavailable')),
     });
@@ -490,6 +524,9 @@ describe('BillingService.getBilling & PostgresBilling.readFreshSnapshot (#3396 F
     await expect(service.getBilling(req, 'plan')).resolves.toMatchObject({
       status: 200, body: { portalAvailable: false, subscriptionStatus: null, waitlistPlans: [] },
     });
+    expect(store.getCustomerByUserId).toHaveBeenCalledWith(userId);
+    expect(store.findLiveSubscriptionByUserId).toHaveBeenCalledWith(userId);
+    expect(store.listWaitlistPlansByUser).toHaveBeenCalledWith(userId);
     await expect(service.getBilling(req, 'plan')).resolves.toMatchObject({ status: 503, body: { code: 'billing_unavailable' } });
   });
 
