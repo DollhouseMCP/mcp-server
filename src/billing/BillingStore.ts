@@ -35,6 +35,12 @@ export interface BillingSubscriptionSummary {
   readonly status: VerifiedSubscriptionSnapshot['subscription']['status'];
 }
 
+export interface BillingPlanDisplay {
+  readonly hasCustomer: boolean;
+  readonly subscriptionStatus: string | null;
+  readonly waitlistPlans: readonly WaitlistPlan[];
+}
+
 export interface BillingWebhookIgnoredAudit {
   readonly reason: 'stripe_permanent_4xx';
   readonly httpStatus: number;
@@ -85,6 +91,7 @@ export interface BillingWebhookApplyInput {
 export interface IBillingConsoleStore {
   readFreshSnapshot(userId: string, now?: Date): Promise<Snapshot | null>;
   reconcileUser(userId: string, now?: Date): Promise<Snapshot>;
+  getPlanDisplay?(userId: string): Promise<BillingPlanDisplay>;
   findLiveSubscriptionByUserId(userId: string): Promise<BillingSubscriptionSummary | null>;
   getCustomerByUserId(userId: string): Promise<BillingCustomerRecord | null>;
   getCustomerByStripeId(stripeCustomerId: string): Promise<BillingCustomerRecord | null>;
@@ -160,6 +167,33 @@ export class PostgresBillingConsoleStore implements IBillingConsoleStore {
     const result = await this.billing.reconcile({ userId }, now);
     const { authzVersion: _version, ...snapshot } = result;
     return snapshot;
+  }
+
+  /** Read the console's display fields together. Never use this for checkout or admission. */
+  async getPlanDisplay(userId: string): Promise<BillingPlanDisplay> {
+    return withSystemContext(this.db, async tx => {
+      // Anchor both optional relationships to the authenticated user. A user
+      // without a billing customer can still have waitlist entries.
+      const rows = await tx
+        .select({
+          customerId: billingCustomers.id,
+          status: subscriptions.status,
+          plan: billingPlanWaitlist.plan,
+        })
+        .from(users)
+        .leftJoin(billingCustomers, eq(billingCustomers.userId, users.id))
+        .leftJoin(subscriptions, and(
+          eq(subscriptions.billingCustomerId, billingCustomers.id),
+          inArray(subscriptions.status, [...LIVE_CHECKOUT_BLOCKING_STATUSES]),
+        ))
+        .leftJoin(billingPlanWaitlist, eq(billingPlanWaitlist.userId, users.id))
+        .where(and(eq(users.id, userId), isNull(users.deletedAt)));
+      return {
+        hasCustomer: Boolean(rows[0]?.customerId),
+        subscriptionStatus: rows[0]?.status ?? null,
+        waitlistPlans: normalizeWaitlistPlans(rows.map(row => row.plan)),
+      };
+    });
   }
 
   async findLiveSubscriptionByUserId(userId: string): Promise<BillingSubscriptionSummary | null> {

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { describe, expect, it, jest } from '@jest/globals';
 import type { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
+import { drizzle } from 'drizzle-orm/pg-proxy';
 import type { Request, Response } from 'express';
 import {
   DEFAULT_BILLING_PLAN_CATALOG,
@@ -29,6 +30,7 @@ import { StripeWebhookService } from '../../../src/billing/StripeWebhookService.
 import { catalogDigest, deriveSnapshot, type Snapshot } from '../../../src/billing/model.js';
 import { InMemoryRateLimitStore } from '../../../src/auth/embedded-as/storage/InMemoryRateLimitStore.js';
 import type { DatabaseInstance } from '../../../src/database/connection.js';
+import type { moduleEntitlements } from '../../../src/database/schema/billing.js';
 
 const CONSOLE_ORIGIN = 'https://console.example.test';
 const WEBHOOK_SECRET = 'whsec_test_billing_webhooks_unit';
@@ -434,6 +436,116 @@ describe('BillingService.getBilling & PostgresBilling.readFreshSnapshot (#3396 F
   const now = new Date('2026-12-03T12:00:00.000Z');
   const future = new Date('2026-12-10T12:00:00.000Z');
 
+  it('loads hosted display fields in one owner-scoped statement alongside the fresh snapshot', async () => {
+    const otherId = randomUUID();
+    const statements: { sql: string; params: unknown[] }[] = [];
+    const tx = drizzle(async (sql, params, method) => {
+      if (method === 'execute') return { rows: [{ canBypassRls: true }] };
+      statements.push({ sql, params });
+      return { rows: params.includes(userId)
+        ? [['customer-id', 'past_due', 'enterprise'], ['customer-id', 'past_due', 'team']]
+        : [[null, null, 'business']] };
+    });
+    const transaction = jest.fn((work: (t: typeof tx) => Promise<unknown>) => work(tx));
+    const pg = new PostgresBillingConsoleStore(
+      { transaction } as unknown as DatabaseInstance, DEFAULT_BILLING_PLAN_CATALOG, new PromoRateLimiter(new InMemoryRateLimitStore()),
+    );
+    const store = createStubStore({ getPlanDisplay: id => pg.getPlanDisplay(id) });
+    const service = new BillingService({ store, stripe: createMockStripe(), priceCatalog: createPriceCatalog(), now: () => now });
+    const first = service.getBilling({ consoleAuthentication: { userId }, body: { userId: otherId } }, 'plan');
+    expect(store.readFreshSnapshot).toHaveBeenCalledWith(userId, now);
+    expect(transaction).toHaveBeenCalledTimes(1);
+    const second = service.getBilling({ consoleAuthentication: { userId: otherId }, body: { userId } }, 'plan');
+    await expect(first).resolves.toMatchObject({
+      status: 200, body: { portalAvailable: true, subscriptionStatus: 'past_due', waitlistPlans: ['team', 'enterprise'] },
+    });
+    await expect(second).resolves.toMatchObject({
+      status: 200, body: { portalAvailable: false, subscriptionStatus: null, waitlistPlans: ['business'] },
+    });
+    expect(statements).toHaveLength(2);
+    expect(statements.map(q => q.params)).toEqual(expect.arrayContaining([
+      [...LIVE_CHECKOUT_BLOCKING_STATUSES, userId], [...LIVE_CHECKOUT_BLOCKING_STATUSES, otherId],
+    ]));
+    const { sql } = statements[0];
+    expect(sql).toContain('"billing_customers"."user_id" = "users"."id"');
+    expect(sql).toContain('"subscriptions"."billing_customer_id" = "billing_customers"."id"');
+    expect(sql).toContain('"billing_plan_waitlist"."user_id" = "users"."id"');
+    expect(sql).toContain('"users"."id" = $4');
+    expect(sql).toContain('"users"."deleted_at" is null');
+    expect(sql).not.toContain('stripe_');
+    expect(store.getCustomerByUserId).not.toHaveBeenCalled();
+    expect(store.findLiveSubscriptionByUserId).not.toHaveBeenCalled();
+    expect(store.listWaitlistPlansByUser).not.toHaveBeenCalled();
+  });
+
+  it('preserves best-effort badges when the display join fails without masking an unavailable customer', async () => {
+    const unavailable = async () => { throw new Error('private query error'); };
+    const store = createStubStore({
+      getPlanDisplay: unavailable, findLiveSubscriptionByUserId: unavailable, listWaitlistPlansByUser: unavailable,
+      getCustomerByUserId: jest.fn<IBillingConsoleStore['getCustomerByUserId']>()
+        .mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('customer unavailable')),
+    });
+    const service = new BillingService({ store, stripe: createMockStripe(), priceCatalog: createPriceCatalog(), now: () => now });
+    const req = { consoleAuthentication: { userId } };
+    await expect(service.getBilling(req, 'plan')).resolves.toMatchObject({
+      status: 200, body: { portalAvailable: false, subscriptionStatus: null, waitlistPlans: [] },
+    });
+    await expect(service.getBilling(req, 'plan')).resolves.toMatchObject({ status: 503, body: { code: 'billing_unavailable' } });
+  });
+
+  it('reads the plan without any usage work and measures usage without repeating plan or Stripe reads', async () => {
+    const getUserPortfolioUsage = jest.fn<PostgresBillingConsoleStore['getUserPortfolioUsage']>()
+      .mockResolvedValue({ elementCount: 100, storageBytes: 5000 });
+    const store = createStubStore({ getUserPortfolioUsage });
+    const stripe = createMockStripe();
+    const countActivePresenceByUser = jest.fn<BillingRuntimeSessionReader['countActivePresenceByUser']>().mockResolvedValue(2);
+    const service = new BillingService({
+      store, stripe, priceCatalog: createPriceCatalog(), runtimeStore: { countActivePresenceByUser }, now: () => now,
+    });
+    const req = { consoleAuthentication: { userId }, body: { userId: randomUUID() } };
+    const plan = service.getBilling(req, 'plan');
+    expect(store.readFreshSnapshot).toHaveBeenCalledWith(userId, now);
+    expect(store.getCustomerByUserId).toHaveBeenCalledWith(userId);
+    expect(store.findLiveSubscriptionByUserId).toHaveBeenCalledWith(userId);
+    expect(store.listWaitlistPlansByUser).toHaveBeenCalledWith(userId);
+    const response = await plan;
+    expect(response).toMatchObject({ status: 200, body: { effectiveTier: 'free', portalAvailable: true } });
+    expect(response.body).not.toHaveProperty('usage');
+    expect(getUserPortfolioUsage).not.toHaveBeenCalled();
+    expect(countActivePresenceByUser).not.toHaveBeenCalled();
+    expect(store.getCurrentCreditUsage).not.toHaveBeenCalled();
+
+    const usage = service.getBilling(req, 'usage');
+    expect(getUserPortfolioUsage).toHaveBeenCalledWith(userId);
+    expect(countActivePresenceByUser).toHaveBeenCalledWith(userId, now);
+    expect(store.getCurrentCreditUsage).toHaveBeenCalledWith(userId, now);
+    await expect(usage).resolves.toMatchObject({ status: 200, body: { elements: 100, storageBytes: 5000, sessions: 2 } });
+    for (const method of [store.readFreshSnapshot, store.getCustomerByUserId, store.findLiveSubscriptionByUserId,
+      store.listWaitlistPlansByUser, getUserPortfolioUsage, countActivePresenceByUser, store.getCurrentCreditUsage]) {
+      expect(method).toHaveBeenCalledTimes(1);
+    }
+    expect(store.reconcileUser).not.toHaveBeenCalled();
+    for (const method of Object.values(stripe)) expect(method).not.toHaveBeenCalled();
+  });
+
+  it('never serves a previously paid plan when the next snapshot needs reconciliation and the store fails', async () => {
+    const paid = deriveSnapshot(DEFAULT_BILLING_PLAN_CATALOG, [{
+      id: 'sub_item_1', tier: 'pro', modules: ['dollhouse'], source: 'subscription', activeUntil: future,
+    }], [], now);
+    const store = createStubStore({
+      readFreshSnapshot: jest.fn<IBillingConsoleStore['readFreshSnapshot']>().mockResolvedValueOnce(paid).mockResolvedValue(null),
+      reconcileUser: jest.fn<IBillingConsoleStore['reconcileUser']>().mockRejectedValue(new Error('private database error')),
+    });
+    const service = new BillingService({ store, stripe: null, priceCatalog: createPriceCatalog(), now: () => now });
+    const req = { consoleAuthentication: { userId } };
+    await expect(service.getBilling(req, 'plan')).resolves.toMatchObject({ status: 200, body: { effectiveTier: 'pro' } });
+    const failed = await service.getBilling(req, 'plan');
+    expect(store.reconcileUser).toHaveBeenCalledWith(userId, now);
+    expect(failed).toMatchObject({ status: 503, headers: { 'Cache-Control': 'no-store' }, body: { code: 'billing_unavailable' } });
+    expect(failed.body).not.toHaveProperty('effectiveTier');
+    expect(JSON.stringify(failed.body)).not.toContain('private database error');
+  });
+
   it('serves GET /api/v1/me/billing from readFreshSnapshot without calling reconcileUser when fresh', async () => {
     const freshSnapshot: Snapshot = deriveSnapshot(DEFAULT_BILLING_PLAN_CATALOG, [{
       id: 'sub_item_1',
@@ -584,7 +696,7 @@ describe('BillingService.getBilling & PostgresBilling.readFreshSnapshot (#3396 F
       dirty: false,
       authzVersion: 1,
     };
-    const baseModules = [
+    const baseModules: Omit<typeof moduleEntitlements.$inferSelect, 'id'>[] = [
       { entitlementId, module: 'adapters', status: 'inactive', sourceType: 'free', sourceRef: null, grantedTier: 'free', activeUntil: null, graceUntil: null },
       { entitlementId, module: 'dollhouse', status: 'active', sourceType: 'subscription', sourceRef: 'sub_1', grantedTier: 'pro', activeUntil: future, graceUntil: null },
       { entitlementId, module: 'gateway', status: 'inactive', sourceType: 'free', sourceRef: null, grantedTier: 'free', activeUntil: null, graceUntil: null },

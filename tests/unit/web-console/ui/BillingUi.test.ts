@@ -218,6 +218,83 @@ describe('Billing & Plan UI', () => {
     expect(portal().disabled).toBe(false);
   });
 
+  it('uses one complete snapshot if the server does not advertise both separate reads', async () => {
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    get.mockResolvedValueOnce({ status: 200, body: billingSnapshot() });
+    await billingUi.init(panel, { hasRoute: (_method: string, path: string) => path !== '/me/billing/usage' });
+    expect(get.mock.calls).toEqual([['/me/billing']]);
+    expect(panel.querySelector('[data-quota="sessions"]')?.textContent).toContain('3 / 10');
+  });
+
+  it('starts both reads together and makes the plan usable before usage arrives without resetting forms', async () => {
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    const { usage, ...plan } = billingSnapshot();
+    let finishUsage!: (response: unknown) => void;
+    get.mockResolvedValueOnce({ status: 200, body: plan })
+      .mockReturnValueOnce(new Promise(resolve => { finishUsage = resolve; }));
+
+    const initialized = billingUi.init(panel, { hasRoute: () => true });
+    expect(get.mock.calls).toEqual([['/me/billing/plan'], ['/me/billing/usage']]);
+    await initialized;
+    expect(panel.querySelector('#billing-tier-badge')?.textContent).toBe('Pro');
+    expect(panel.querySelector<HTMLButtonElement>('#billing-portal-btn')?.disabled).toBe(false);
+    expect(panel.querySelector('.billing-quota-grid')?.textContent).toContain('Loading usage');
+    expect(panel.querySelector('[data-quota]')).toBeNull();
+    const promo = panel.querySelector<HTMLInputElement>('#billing-promo-code')!;
+    promo.value = 'PARTLY-TYPED';
+    const cap = panel.querySelector<HTMLInputElement>('#billing-spend-cap-dollars')!;
+    cap.value = '42';
+
+    finishUsage({ status: 200, body: usage });
+    await flushMicrotasks();
+    expect(panel.querySelector('[data-quota="storage"]')?.textContent).toContain('1.5 MB / 1 GB');
+    expect(panel.querySelector('.billing-quota-grid')?.textContent).not.toContain('Loading');
+    expect(panel.querySelector('#billing-promo-code')).toBe(promo);
+    expect(panel.querySelector<HTMLInputElement>('#billing-spend-cap-dollars')?.value).toBe('42');
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the plan on usage failure, retries on refresh and reveals policy for previously spent credits', async () => {
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    const { usage, ...plan } = billingSnapshot();
+    plan.limits.supervisionCreditsMonthly = 0;
+    get.mockResolvedValueOnce({ status: 200, body: plan }).mockRejectedValueOnce(new Error('offline'));
+    await billingUi.init(panel, { hasRoute: () => true });
+    await flushMicrotasks();
+    expect(panel.querySelector('.billing-quota-grid')?.textContent).toContain('Usage is unavailable');
+    expect(panel.querySelector('#billing-tier-badge')?.textContent).toBe('Pro');
+    expect(panel.querySelector('#billing-policy-form, [data-quota]')).toBeNull();
+
+    get.mockResolvedValueOnce({ status: 200, body: plan }).mockResolvedValueOnce({ status: 200, body: usage });
+    panel.querySelector<HTMLButtonElement>('#billing-refresh-btn')!.click();
+    await flushMicrotasks();
+    expect(panel.querySelector('[data-quota="supervisionCredits"]')?.textContent).toContain('120 / 0 credits');
+    expect(panel.querySelector('#billing-policy-form')).not.toBeNull();
+  });
+
+  it('ignores late usage after refresh and never shows usage alone if the plan fails', async () => {
+    const panel = document.querySelector<HTMLElement>('#panel')!;
+    const { usage, ...plan } = billingSnapshot();
+    let finishOldUsage!: (response: unknown) => void;
+    get.mockResolvedValueOnce({ status: 200, body: plan })
+      .mockReturnValueOnce(new Promise(resolve => { finishOldUsage = resolve; }));
+    await billingUi.init(panel, { hasRoute: () => true });
+    get.mockResolvedValueOnce({ status: 200, body: { ...plan, effectiveTier: 'free' } })
+      .mockResolvedValueOnce({ status: 200, body: { ...usage, elements: 7 } });
+    panel.querySelector<HTMLButtonElement>('#billing-refresh-btn')!.click();
+    await flushMicrotasks();
+    finishOldUsage({ status: 200, body: usage });
+    await flushMicrotasks();
+    expect(panel.querySelector('#billing-tier-badge')?.textContent).toBe('Free');
+    expect(panel.querySelector('[data-quota="elements"] .billing-quota-value')?.textContent).toBe('7');
+
+    get.mockResolvedValueOnce({ status: 503 }).mockResolvedValueOnce({ status: 200, body: usage });
+    panel.querySelector<HTMLButtonElement>('#billing-refresh-btn')!.click();
+    await flushMicrotasks();
+    expect(panel.querySelector('#billing-load-error')).not.toBeNull();
+    expect(panel.querySelector('#billing-tier-badge, [data-quota], [data-checkout-plan]')).toBeNull();
+  });
+
   it('renders trial countdown banner, independent module status cards, quota bars, and Deterministic Gatekeeper 0-credit notice', async () => {
     get.mockResolvedValueOnce({ status: 200, body: billingSnapshot() });
     const panel = document.querySelector<HTMLElement>('#panel')!;
@@ -537,7 +614,7 @@ describe('Billing & Plan UI', () => {
     get.mockResolvedValueOnce({ status: 200, body: billingSnapshot({ effectiveTier: 'free', waitlistPlans: [] }) });
     await billingUi.init(panel, {
       toast,
-      hasRoute: (method: string, path: string) => !(method === 'POST' && path === '/me/billing/waitlist'),
+      hasRoute: (method: string, path: string) => method === 'GET' && path === '/me/billing',
     });
     const fallbackBtn = panel.querySelector<HTMLButtonElement>('[data-billing-plan="business"] button')!;
     expect(fallbackBtn.disabled).toBe(true);
@@ -1126,7 +1203,8 @@ describe('Self-delete re-authentication guidance', () => {
       problemCode: 'step_up_required',
       body: { code: 'step_up_required', detail: 'x' },
     });
-    const stepUp = await billingUi.submitAccountDeletion({ confirmValue: 'DELETE', onStatus, toast, navigateTo, reauthDelayMs: 0 });
+    const deletion = { confirmValue: 'DELETE', onStatus, toast, navigateTo, reauthDelayMs: 0 };
+    const stepUp = await billingUi.submitAccountDeletion(deletion);
     expect(stepUp).toMatchObject({ ok: false, status: 401, reauthRequired: 'step_up' });
     expect(onStatus).toHaveBeenLastCalledWith(expect.stringContaining('one-time-code'), 'error');
     expect(navigateTo).not.toHaveBeenCalled();
@@ -1136,7 +1214,7 @@ describe('Self-delete re-authentication guidance', () => {
       problemCode: 'recent_login_required',
       body: { code: 'recent_login_required', extensions: { login_url: '/api/v1/auth/login' } },
     });
-    const stale = await billingUi.submitAccountDeletion({ confirmValue: 'DELETE', onStatus, toast, navigateTo, reauthDelayMs: 0 });
+    const stale = await billingUi.submitAccountDeletion(deletion);
     expect(stale).toMatchObject({ ok: false, status: 401, reauthRequired: 'recent_login' });
     expect(onStatus).toHaveBeenLastCalledWith(expect.stringContaining('recent sign-in'), 'error');
     await new Promise(resolve => setTimeout(resolve, 5));
