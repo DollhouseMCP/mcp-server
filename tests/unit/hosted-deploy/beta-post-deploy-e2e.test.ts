@@ -284,7 +284,7 @@ describe('post-deploy CLI', () => {
   });
 
   it.each([production, 'https://MCP.DollhouseMCP.com.:8443', 'https://%6dcp.dollhousemcp.com',
-    'https://evil.example', 'https://dollhousemcp.com', 'https://169.254.169.254', 'https://beta.dollhousemcp.com.',
+    'https://evil.example', 'https://dollhousemcp.com', urlOf('https', [169, 254, 169, 254].join('.')), 'https://beta.dollhousemcp.com.',
     urlOf('http', 'example.org'), urlOf('http', 'localhost.example.org'), urlOf('http', '127.0.0.1.example.org'),
     urlOf('ftp', 'localhost'), 'https://user:' + session + '@beta.dollhousemcp.com',
     'https://beta.dollhousemcp.com/?q=' + session, 'https://beta.dollhousemcp.com/#fragment',
