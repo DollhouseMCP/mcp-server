@@ -193,7 +193,7 @@ describe('element write admission at the storage layer', () => {
 
     const chain = (rows: unknown[], onWrite?: () => void) => {
       const value: Record<string, unknown> = {};
-      for (const name of ['from', 'where', 'limit', 'returning', 'onConflictDoUpdate', 'onConflictDoNothing', 'values']) {
+      for (const name of ['from', 'where', 'limit', 'returning', 'onConflictDoUpdate', 'onConflictDoNothing', 'values', 'for']) {
         value[name] = () => value;
       }
       value.set = () => {
@@ -214,7 +214,7 @@ describe('element write admission at the storage layer', () => {
         }
         return Promise.resolve([]);
       }),
-      select: jest.fn(() => chain([{ revision: 2n }])),
+      select: jest.fn(() => chain([{ revision: 2n, raw: initialContent }])),
       insert: jest.fn(() => chain([{ id: ownerId }])),
       update: jest.fn(() => chain([{ id: ownerId }], () => {
         if (!events.includes('update')) events.push('update');
@@ -664,7 +664,7 @@ describe('element write admission at the storage layer', () => {
 
     const makeWriteChain = (rows: unknown[], onSet?: () => void) => {
       const value: Record<string, unknown> = {};
-      for (const name of ['from', 'where', 'limit', 'returning', 'onConflictDoUpdate', 'onConflictDoNothing', 'values']) {
+      for (const name of ['from', 'where', 'limit', 'returning', 'onConflictDoUpdate', 'onConflictDoNothing', 'values', 'for']) {
         value[name] = () => value;
       }
       value.set = () => {

@@ -108,6 +108,141 @@ describe('ConsolePortfolioSyncExecutor', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  async function memoryRemote(content = 'Body') {
+    const portfolioStore = new InMemoryPortfolioElementStore();
+    await portfolioStore.create({ userId: USER_ID, type: 'memories', name: 'example', displayName: null,
+      metadata: { description: 'Stored memory', retentionDays: 30, name: 'example', tags: [] }, content, tags: [], now: NOW });
+    const remote = new Map<string, string>();
+    const fetchMock = jest.fn<typeof fetch>(async (input, init) => {
+      const pathname = new URL(inputUrl(input)).pathname;
+      const key = pathname.split('/contents/')[1];
+      if (init?.method === 'PUT') {
+        const body = JSON.parse(bodyString(init.body)) as { content: string };
+        remote.set(key, body.content);
+        return jsonResponse(200, { content: { path: key } });
+      }
+      if (!key.includes('/')) {
+        return jsonResponse(200, [...remote.keys()].filter(file => file.startsWith(`${key}/`)).map(file => ({
+          type: 'file', name: file.split('/')[1], path: file,
+        })));
+      }
+      const content = remote.get(key);
+      return content ? jsonResponse(200, { content, sha: 'remote-sha' }) : jsonResponse(404, {});
+    });
+    const executor = new ConsolePortfolioSyncExecutor({ portfolioStore, secretEncryption,
+      integrationStore: new InMemoryUserIntegrationStore([integrationRecord()]), fetch: fetchMock, now: () => NOW });
+    return {portfolioStore, remote, fetchMock, executor};
+  }
+
+  it.each(['example.yaml', 'EXAMPLE.yml', 'Example.MD', 'different.yml'])(
+    'does not overwrite a refused pull of %s and still accepts its sibling', async filename => {
+      const {portfolioStore, remote, fetchMock, executor} = await memoryRemote();
+      const encode = (name: string, days: string) => Buffer.from(
+        '---\nname: ' + name + '\ndescription: Stored memory\nretentionDays: ' + days + '\n---\n\nRemote body',
+      ).toString('base64');
+      remote.set('memories/' + filename, encode('example', '0'));
+      remote.set('memories/sibling.yaml', encode('sibling', '"30"'));
+      const update = jest.spyOn(portfolioStore, 'update');
+      const create = jest.spyOn(portfolioStore, 'create');
+      const result = await executor.execute(syncJob({direction: 'bidirectional', conflictPolicy: 'prefer_local'}));
+      expect(result.status).toBe('failed');
+      expect(update).not.toHaveBeenCalled();
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(await portfolioStore.findByName(USER_ID, 'memories', 'sibling')).toMatchObject({
+        metadata: {retentionDays: 30}, content: 'Remote body',
+      });
+      expect((await portfolioStore.findByName(USER_ID, 'memories', 'example'))?.content).toBe('Body');
+      const puts = fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT');
+      expect(puts.map(([url]) => inputUrl(url)).some(url => url.includes('/memories/example.yaml'))).toBe(false);
+      expect(remote.get('memories/' + filename)).toBe(encode('example', '0'));
+    });
+
+  it.each(['30', '"30"'])('sends the real local edit with the remote SHA for remote days %s', async days => {
+    const {remote, fetchMock, executor} = await memoryRemote();
+    const key = 'memories/example.yaml';
+    const previous = '---\ndescription: Stored memory\nretentionDays: ' + days + '\nname: example\ntags: []\n---\n\nOld body';
+    remote.set(key, Buffer.from(previous).toString('base64'));
+    const result = await executor.execute(syncJob({direction: 'bidirectional', conflictPolicy: 'prefer_local'}));
+    expect(result).toMatchObject({status: 'succeeded', resultSummary: {pushed: 1}});
+    const puts = fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT');
+    expect(puts).toHaveLength(1);
+    expect(inputUrl(puts[0][0])).toContain('/contents/' + key);
+    const body = JSON.parse(bodyString(puts[0][1]?.body));
+    expect(body.sha).toBe('remote-sha');
+    expect(Buffer.from(body.content, 'base64').toString('utf8')).toBe(
+      '---\ndescription: Stored memory\nretentionDays: 30\nname: example\ntags: []\n---\n\nBody');
+  });
+
+  it.each(['push', 'pull', 'bidirectional'] as const)('compares commented flow bodies symmetrically on %s', async direction => {
+    const body = '{retentionDays: 30, entries: []} # note';
+    const {remote, fetchMock, executor} = await memoryRemote(body);
+    await executor.execute(syncJob({direction: 'push', conflictPolicy: 'prefer_local'}));
+    const [key, original] = [...remote.entries()][0];
+    const control = await executor.execute(syncJob({direction, conflictPolicy: 'fail'}));
+    const source = Buffer.from(original, 'base64').toString('utf8');
+    expect(source).toContain(body);
+    remote.set(key, Buffer.from(source.replace(body, '{retentionDays: "30", entries: []} # note')).toString('base64'));
+    fetchMock.mockClear();
+    const result = await executor.execute(syncJob({direction, conflictPolicy: 'fail'}));
+    expect(result.resultSummary).toEqual(control.resultSummary);
+    expect(result.status).toBe('succeeded');
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+  });
+
+  it.each(['fail', 'prefer_local', 'prefer_remote'] as const)('keeps push policy %s when remote YAML cannot be parsed', async conflictPolicy => {
+    const {remote, fetchMock, executor} = await memoryRemote();
+    remote.set('memories/example.yaml', Buffer.from('---\nname: [broken\n---\n\nBody').toString('base64'));
+    const result = await executor.execute(syncJob({direction: 'push', conflictPolicy}));
+    expect(result.resultSummary).toMatchObject({conflicts: Number(conflictPolicy === 'fail')});
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(conflictPolicy === 'prefer_local');
+  });
+
+  it.each(['fail', 'prefer_local', 'prefer_remote'] as const)('skips the exact imprecise upload under %s', async conflictPolicy => {
+    const {remote, fetchMock, executor} = await memoryRemote('entries: [{metadata: {counter: 9007199254740993}}]');
+    const push = () => executor.execute(syncJob({direction: 'push', conflictPolicy}));
+    expect((await push()).resultSummary).toMatchObject({pushed: 1});
+    expect(Buffer.from([...remote.values()][0], 'base64').toString('utf8')).toContain('9007199254740993');
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(true);
+    fetchMock.mockClear();
+    expect((await push()).resultSummary).toMatchObject({pushed: 0, skipped: 1, conflicts: 0});
+    expect(fetchMock).toHaveBeenCalled();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+    const pull = await executor.execute(syncJob({direction: 'pull', conflictPolicy: 'fail'}));
+    expect(pull.resultSummary).toMatchObject({updated: 0, skipped: 1, conflicts: 0});
+  });
+
+  it.each(['push', 'pull', 'bidirectional'] as const)('keeps conflicts for lossy memory numbers on %s', async direction => {
+    const {remote, executor} = await memoryRemote('entries: [{metadata: {counter: 9007199254740992}}]');
+    await executor.execute(syncJob({direction: 'push', conflictPolicy: 'prefer_local'}));
+    const [key, original] = [...remote.entries()][0];
+    const source = Buffer.from(original, 'base64').toString('utf8').replace('9007199254740992', '9007199254740993');
+    for (const value of ['30', '"30"']) {
+      remote.set(key, Buffer.from(source.replace('retentionDays: 30', 'retentionDays: ' + value)).toString('base64'));
+      const result = await executor.execute(syncJob({direction, conflictPolicy: 'fail'}));
+      expect(result.resultSummary).toMatchObject({conflicts: 1});
+    }
+    const result = await executor.execute(syncJob({direction: 'pull', conflictPolicy: 'prefer_remote'}));
+    expect(result.status).toBe('succeeded');
+    expect(result.resultSummary).toMatchObject({updated: 1});
+  });
+
+  it.each(['push', 'pull', 'bidirectional'] as const)('treats corrected and valid memories alike for %s', async direction => {
+    const {remote, fetchMock, executor} = await memoryRemote();
+    await executor.execute(syncJob({ direction: 'push', conflictPolicy: 'prefer_local' }));
+    const [key, original] = [...remote.entries()][0];
+    const source = Buffer.from(original, 'base64').toString('utf8');
+    expect(source).toContain('retentionDays: 30');
+    for (const conflictPolicy of ['fail', 'prefer_local', 'prefer_remote'] as const) {
+      const control = await executor.execute(syncJob({ direction, conflictPolicy }));
+      remote.set(key, Buffer.from(source.replace('retentionDays: 30', 'retentionDays: "30"')).toString('base64'));
+      fetchMock.mockClear();
+      const actual = await executor.execute(syncJob({ direction, conflictPolicy }));
+      expect(actual.resultSummary).toEqual(control.resultSummary);
+      expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+      remote.set(key, original);
+    }
+  });
+
   it.each(CONSOLE_PORTFOLIO_ELEMENT_TYPES)('pushes and pulls %s using ordinary manager details', async type => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'portfolio-sync-'));
     const suite = createRealManagerSuite(directory);

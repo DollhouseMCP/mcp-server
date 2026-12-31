@@ -6,16 +6,20 @@
  * readContent) and common infrastructure. Subclasses implement
  * writeContent and deleteContent for their specific element types.
  *
- * All queries are RLS-scoped via withUserContext/withUserRead.
+ * Reads are tenant-scoped, including policy reads on a caller's transaction.
  *
  * @since v2.2.0 — Phase 4, Step 4.3
  */
 
+import { createHash } from 'node:crypto';
 import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
 import { eq, and, or, gt, inArray, sql } from 'drizzle-orm';
+import { contentLoadIssue, isContentRejection } from '../security/contentRejection.js';
+import { withOrdinaryReadPolicy } from '../security/reviewedImportRules.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
+import { BoundedDiagnosticMap } from '../utils/BoundedDiagnosticMap.js';
 import type { DatabaseInstance } from '../database/connection.js';
-import { withUserRead } from '../database/rls.js';
+import { withElementRead } from './PolicyReadTransaction.js';
 import { elements, elementTags } from '../database/schema/elements.js';
 import type { UserIdResolver } from '../database/UserContext.js';
 import { isSerializationFailure, type DrizzleTx } from '../database/db-utils.js';
@@ -29,12 +33,18 @@ import {
   type ElementWriteMetadata,
   type NamedCandidate,
   type StorageCacheVersion,
+  type StorageCollectionOptions,
   type StorageScanOptions,
   type StorageReference,
+  type UnindexedEntry,
   type WriteContentOptions,
   type FreshCollectionSnapshot,
 } from './IStorageLayer.js';
 import { ELEMENT_FILE_EXTENSIONS, databaseNameCandidates, foldedNameKey, namedCandidateTier, resolveNamedCandidateAmong, slugNameKey } from './ElementNameKeys.js';
+
+export type DatabaseSummaryRow = Pick<typeof elements.$inferSelect,
+  'id' | 'name' | 'description' | 'version' | 'author' | 'updatedAt' | 'byteSize' |
+  'autoLoad' | 'priority' | 'memoryType' | 'userId'> & { category: string | null };
 
 /**
  * Canonical key for case/format-insensitive name resolution: lowercase, with
@@ -62,6 +72,20 @@ function assertRowReference(reference: string): void {
 
 const SERIALIZABLE_DELETE_ATTEMPTS = 3;
 const MAX_INDEX_STATES = 256;
+
+// Writers and readers may use different layer instances. Keep only digests of sources
+// checked by this process, bounded per tenant and type. Eviction just forces a recheck.
+const checkedSources = new BoundedDiagnosticMap<BoundedDiagnosticMap<string>>(MAX_INDEX_STATES);
+
+function checkedRows(userId: string, type: string): BoundedDiagnosticMap<string> {
+  const scope = `${userId}:${type}`;
+  let rows = checkedSources.get(scope);
+  if (!rows) {
+    rows = new BoundedDiagnosticMap<string>(1024);
+    checkedSources.set(scope, rows);
+  }
+  return rows;
+}
 
 interface DatabaseIndexState {
   nameToIdMap: Map<string, string>;
@@ -138,7 +162,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     // Explicit userId in all queries for defense-in-depth (alongside RLS)
     // and to enable composite index utilization on idx_elements_scan/idx_elements_user_type.
     try {
-      const rows = await withUserRead(this.db, userId, async (tx) => {
+      const rows = await withElementRead(this.db, userId, async (tx) => {
         if (!isFullScan && lastScan) {
           return tx
             .select({ id: elements.id, name: elements.name, updatedAt: elements.updatedAt })
@@ -219,7 +243,27 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     }
   }
 
-  async listSummaries(options?: { includePublic?: boolean }): Promise<ElementIndexEntry[]> {
+  protected abstract validateSummarySource(content: string, reference: string): void;
+
+  /** Only successful stored reads qualify for reuse. A write can have a different admission policy. */
+  protected checkSummarySource(userId: string, id: string, content: string, hash: string): UnindexedEntry | undefined {
+    try {
+      withOrdinaryReadPolicy(() => this.validateSummarySource(content, id));
+      checkedRows(userId, this.elementType).set(id, hash);
+      return undefined;
+    } catch (error) {
+      return { name: 'Error', reason: 'Stored definition unavailable', candidateNames: [], unattributed: false,
+        ...(isContentRejection(error) && { contentRejected: true, loadIssue: contentLoadIssue(error) }) };
+    }
+  }
+
+  async listSummaries(options?: { includePublic?: boolean; freshMetadata?: boolean }): Promise<ElementIndexEntry[]> {
+    // Guarded identity lookups need every locator, including unreadable definitions.
+    const snapshot = await this.querySummaries({ ...options, verifySources: !options?.freshMetadata });
+    return snapshot.entries;
+  }
+
+  private async querySummaries(options?: StorageCollectionOptions) {
     const userId = this.userId;
     if (!this.getState(userId).scanCompleted) {
       await this.scan();
@@ -235,12 +279,30 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
       ? or(eq(elements.userId, userId), eq(elements.visibility, 'public'))
       : eq(elements.userId, userId);
 
-    return withUserRead(this.db, userId, async (tx) => {
+    // Compare the actual bytes in the same SELECT. A direct update can leave every
+    // projected column, including content_hash and updated_at, unchanged.
+    const checked = options?.verifySources ? Object.fromEntries(checkedRows(userId, this.elementType)) : undefined;
+    const source = checked ? sql<string | null>`case when
+      (${JSON.stringify(checked)}::jsonb ->> ${elements.id}::text) = encode(sha256(convert_to(${elements.rawContent}, 'UTF8')), 'hex')
+      then null else ${elements.rawContent} end`.as('raw_content') : sql<null>`null`;
+
+    return withElementRead(this.db, userId, async (tx) => {
       const rows = await tx
         .select({
           id: elements.id,
           name: elements.name,
-          description: elements.description,
+          source,
+          // Older imports may only have a JSONB description. Return string scalars
+          // in the existing batch query, never the metadata document.
+          description: sql<string | null>`case
+            when ${elements.description} ~ '[^[:space:]]' then ${elements.description}
+            when jsonb_typeof(${elements.metadata}->'description') = 'string'
+              and ${elements.metadata}->>'description' ~ '[^[:space:]]' then ${elements.metadata}->>'description'
+            when jsonb_typeof(${elements.metadata}#>'{metadata,description}') = 'string'
+              then ${elements.metadata}#>>'{metadata,description}'
+          end`,
+          category: sql<string | null>`case when jsonb_typeof(${elements.metadata}->'category') = 'string'
+            then ${elements.metadata}->>'category' end`,
           version: elements.version,
           author: elements.author,
           updatedAt: elements.updatedAt,
@@ -256,14 +318,24 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
           eq(elements.elementType, this.elementType),
         ));
 
-      // Batch-load tags for all elements. When includePublic is set, pass a
-      // hint so foreign (cross-user public) IDs go through a separate loader
-      // that honors element_tags RLS — which is strict owner-only and would
-      // otherwise silently return empty tag arrays for public rows authored
-      // by other users.
-      const tagsByElementId = await this.batchLoadTags(tx, rows.map(r => r.id));
+      const unindexed = new Map<string, UnindexedEntry>();
+      const sourceHashes = new Map<string, string>();
+      const readable = checked ? rows.filter(row => {
+        if (row.source === null) {
+          sourceHashes.set(row.id, checked[row.id]);
+          return true;
+        }
+        const hash = createHash('sha256').update(row.source).digest('hex');
+        const failure = this.checkSummarySource(row.userId, row.id, row.source, hash);
+        if (failure) unindexed.set(row.id, { ...failure, candidateNames: [row.name] });
+        else sourceHashes.set(row.id, hash);
+        return !failure;
+      }) : rows;
 
-      return this.mapRowsToSummaries(rows, tagsByElementId, tx);
+      // Only discovery can include public elements and their cross-user tags.
+      const tagsByElementId = await this.batchLoadTags(tx, readable.map(r => r.id), options?.includePublic ? undefined : userId);
+      const entries = await this.mapRowsToSummaries(readable, tagsByElementId, tx);
+      return { entries, unindexed, ...(checked && { sourceHashes }) };
     });
   }
 
@@ -313,7 +385,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
 
   /** Rows are read from the database now; a row is never unreadable at the inventory level. */
   async readFreshCollection(_options?: { preserveDuplicates?: boolean }): Promise<FreshCollectionSnapshot> {
-    return { entries: await this.listSummaries({ includePublic: false }), unindexed: new Map() };
+    return this.querySummaries({ includePublic: false });
   }
 
   /**
@@ -327,10 +399,17 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     return this.scanRows(true);
   }
 
-  async readCollection(options?: { includePublic?: boolean }) {
+  async readCollection(options?: StorageCollectionOptions) {
     const diff = await this.scan();
-    const entries = await this.listSummaries(options);
-    return { entries, unindexed: new Map(), authoritative: true, complete: true, includesPublic: true, diff };
+    // Browsing needs per-row refusals. Hydration needs every locator, even for
+    // unreadable definitions, and a failed inventory must fail the whole read.
+    const snapshot = options?.verifySources
+      ? await this.querySummaries(options)
+      : {
+          entries: await this.listSummaries({ includePublic: options?.includePublic, freshMetadata: true }),
+          unindexed: new Map<string, UnindexedEntry>(),
+        };
+    return { ...snapshot, authoritative: true, complete: snapshot.unindexed.size === 0, includesPublic: true, diff };
   }
 
   getPathByName(name: string): string | undefined {
@@ -477,7 +556,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     identifier: string,
   ): Promise<DatabaseStorageIdentity | undefined> {
     const userId = this.userId;
-    return withUserRead(this.db, userId, tx =>
+    return withElementRead(this.db, userId, tx =>
       this.resolveIdentityInTransaction(tx, userId, elementType, identifier));
   }
 
@@ -539,17 +618,14 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
 
   async readContent(relativePath: string): Promise<string> {
     assertRowReference(relativePath);
-    const row = await withUserRead(this.db, this.userId, async (tx) => {
-      // RLS is authoritative for cross-user visibility: the elements_select
-      // policy (migration 0005) returns rows where user_id matches the caller
-      // OR visibility = 'public'. Adding an explicit user_id filter here would
-      // re-block public reads and defeat the whole point of the policy — so
-      // RLS enforces visibility while the element-type predicate confines reads
-      // to this typed layer. The primary-key lookup still uses the id index.
+    const userId = this.userId;
+    const row = await withElementRead(this.db, userId, async (tx) => {
+      // Mirror elements_select (migration 0005) even on the hook store's system connection.
       const rows = await tx
         .select({ rawContent: elements.rawContent })
         .from(elements)
-        .where(and(eq(elements.id, relativePath), eq(elements.elementType, this.elementType)))
+        .where(and(eq(elements.id, relativePath), eq(elements.elementType, this.elementType),
+          or(eq(elements.userId, userId), eq(elements.visibility, 'public'))))
         .limit(1);
       // `.at(0)` (vs `rows[0]`) keeps `undefined` in the type so the
       // not-found guard below stays meaningful without noUncheckedIndexedAccess.
@@ -570,7 +646,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
   }> {
     assertRowReference(relativePath);
     const userId = this.userId;
-    const rows = await withUserRead(this.db, userId, tx => tx.select({
+    const rows = await withElementRead(this.db, userId, tx => tx.select({
       id: elements.id, name: elements.name, content: elements.rawContent,
       revision: elements.storageRevision,
     }).from(elements).where(and(eq(elements.id, relativePath),
@@ -781,22 +857,11 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     return error;
   }
 
-  /**
-   * Batch-load tags for a set of element IDs within an existing transaction.
-   *
-   * CONTRACT: callers MUST invoke inside a `withUserRead` /
-   * `withUserContext` block. There is no defense-in-depth `user_id = :me`
-   * filter here — RLS on `element_tags` (migrations 0004 + 0006) is the sole
-   * visibility gate. The filter was removed in Phase 4.4 Piece 2 so tags
-   * attached to cross-user public elements come through when discovery is
-   * requested; re-adding it would silently strip those tags and regress
-   * include_public behavior. Without an active user context, the RLS
-   * predicate fails closed (missing `app.current_user_id` → NULL → no rows
-   * match owner branch, only public-attached rows match the EXISTS branch).
-   */
+  /** The IDs must come from the visibility-filtered element query in this transaction. */
   protected async batchLoadTags(
     tx: DrizzleTx,
     elementIds: string[],
+    ownerId?: string,
   ): Promise<Map<string, string[]>> {
     const tagsByElementId = new Map<string, string[]>();
     if (elementIds.length === 0) return tagsByElementId;
@@ -804,7 +869,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     const tagRows = await tx
       .select({ elementId: elementTags.elementId, tag: elementTags.tag })
       .from(elementTags)
-      .where(inArray(elementTags.elementId, elementIds));
+      .where(and(inArray(elementTags.elementId, elementIds), ownerId ? eq(elementTags.userId, ownerId) : undefined));
 
     for (const t of tagRows) {
       const existing = tagsByElementId.get(t.elementId) ?? [];
@@ -835,19 +900,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
    * Subclasses can override to add extra fields (e.g., totalEntries for memories).
    */
   protected mapRowsToSummaries(
-    rows: Array<{
-      id: string;
-      name: string;
-      description: string | null;
-      version: string | null;
-      author: string | null;
-      updatedAt: Date;
-      byteSize: number;
-      autoLoad: boolean | null;
-      priority: number | null;
-      memoryType: string | null;
-      userId?: string;
-    }>,
+    rows: DatabaseSummaryRow[],
     tagsByElementId: Map<string, string[]>,
     _tx: DrizzleTx,
   ): ElementIndexEntry[] | Promise<ElementIndexEntry[]> {
@@ -855,6 +908,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
       filePath: row.id,
       name: row.name,
       description: row.description ?? '',
+      category: row.category ?? undefined,
       version: row.version ?? '1.0.0',
       author: row.author ?? '',
       tags: tagsByElementId.get(row.id) ?? [],

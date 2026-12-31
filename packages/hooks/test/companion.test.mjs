@@ -75,6 +75,17 @@ test('mint authenticates with matching session/CSRF and prints the secret exactl
   assert.equal(JSON.parse(requests[1].body).expires_in_days, 30);
 });
 
+test('mint and list round-trip the dedicated Dollhouse source', async t => {
+  const core = { ...row, source_scope: 'dollhouse' };
+  const { origin, requests } = await server(t, req => req.method === 'POST'
+    ? { status: 201, body: { ...core, token } }
+    : { status: 200, body: { tokens: [core] } });
+  await cli(origin, ['mint', '--label', core.label, '--source', core.source_scope]);
+  assert.equal(JSON.parse(requests[0].body).source_scope, core.source_scope);
+  const listed = await cli(origin, ['list', '--json']);
+  assert.deepEqual(JSON.parse(listed.stdout), { tokens: [core] });
+});
+
 test('list allowlists only active metadata, revoke addresses the UUID and sends CSRF and an idempotency key', async t => {
   const { origin, requests } = await server(t, req => req.method === 'DELETE'
     ? { status: 200, body: { revoked: true, token_id: id, token } }

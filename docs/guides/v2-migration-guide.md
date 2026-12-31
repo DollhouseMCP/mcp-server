@@ -1,5 +1,7 @@
 # Migrating to DollhouseMCP v2.0
 
+When creating or editing a memory, set `metadata.retentionDays` to whole days (1–999999), or set `metadata.retention_policy.default` to `"30 days"` or `"permanent"`. A change affects new entries only. Automatic cleanup is configured separately.
+
 ## TL;DR — What You Need to Know
 
 **Your elements are fine.** All your personas, skills, templates, agents, and memories work without changes. The server reads them, normalizes them, and handles everything.
@@ -25,7 +27,7 @@ For users who want to be thorough:
 - [ ] Install v2.0 and restart your MCP client
 - [ ] Confirm the Gatekeeper prompts when they appear (this is normal)
 - [ ] If you have agents, run one to trigger auto-upgrade to V2 schema
-- [ ] If you want time-limited memories, enable retention policy and add explicit `retention` values
+- [ ] If you want time-limited memories, enable retention policy and add explicit `retentionDays` values
 - [ ] Explore new features: ensembles, introspection, community collection
 
 ---
@@ -268,7 +270,7 @@ Retention enforcement is **disabled by default** in both versions (`retentionPol
 ---
 name: my-session-notes
 type: memory
-retention: 30  # days — only enforced when retention policy is enabled
+retentionDays: 30  # days — only enforced when retention policy is enabled
 ---
 ```
 

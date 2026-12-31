@@ -1,4 +1,5 @@
 import { ElementRequestValidationError } from '../../services/validation/ElementRequestValidationError.js';
+import { generateCompactRecovery } from '../../server/PrescriptiveDigest.js';
 import { clientReadFailureReason } from '../../elements/base/ElementReadError.js';
 import type { PolicyElement } from '../../services/policy/ActivePolicyCollector.js';
 import { requireCompletePolicyReport, type PolicyReport } from '../../services/policy/PolicyReport.js';
@@ -840,6 +841,24 @@ export class MCPAQLHandler {
     return result;
   }
 
+  /** Verified stdio peer only. Resolve policy without tool dispatch, which
+   * could consume a one-time grant or create a pending operator challenge. */
+  async recoverAfterCompaction() {
+    const view = await this.captureMemoryView();
+    const handlers = view?.handlers ?? this.fixedHandlers;
+    const policies = await this.getActiveElements(undefined, handlers);
+    const operation = 'get_active_elements';
+    const permission = resolveElementPolicy(operation, policies, undefined, this.operations);
+    if (permission.permissionLevel !== PermissionLevel.AUTO_APPROVE ||
+        policies.some(element => getGatekeeperDiagnostics(element.metadata))) {
+      throw new PolicyUnavailableError('Automatic instruction recovery unavailable');
+    }
+    const blockedTypes = this.blockedInstructionTypes({ operation, params: { include_instructions: true } }, policies);
+    const manifest = await handlers.elementCRUD.getRecoveryManifest({ blockedTypes });
+    view?.operation.assertCurrent();
+    return generateCompactRecovery(manifest, policies, env.MCP_INTERFACE_MODE);
+  }
+
   private async getPolicyReportElements(sessionId?: string, handlers: HandlerRegistry = this.fixedHandlers): Promise<PolicyReport<ActiveElement>> {
     try {
       const rawElements = await handlers.elementCRUD.getPolicyElementsForReport(sessionId);
@@ -1124,7 +1143,7 @@ export class MCPAQLHandler {
     }, this.operations);
 
     this.recordGatekeeperDecision(decision);
-    if (endpoint === 'READ' && decision.errorCode === GatekeeperErrorCode.ELEMENT_POLICY_VIOLATION) {
+    if (decision.denialKind === 'discretionary_local_read') {
       const action = { operation, elementType, params: params ?? {} };
       const override = await this.handleLocalPolicyDenial(action, policies.elements, handlers);
       if (override?.status === 'consumed') return {};

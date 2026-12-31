@@ -4,7 +4,7 @@ The mobile app registers devices, reviews Gatekeeper requests, manages integrati
 
 ## Server setup
 
-Enable the hosted Companion API with `DOLLHOUSE_COMPANION_API_ENABLED=true`. Apply PostgreSQL migrations through 0079 before upgrading the server. Existing registrations start without a push encryption key. Configure both application and system database roles for the hosted API. Configure `DOLLHOUSE_DB_SECRET_KEK` and `DOLLHOUSE_DB_SECRET_KEK_ID` before registration. Registration fails closed if the server cannot encrypt device credentials. Keep the previous wrapping key in `DOLLHOUSE_DB_SECRET_KEKS_RETIRED` until affected devices have registered again.
+Enable the hosted Companion API with `DOLLHOUSE_COMPANION_API_ENABLED=true`. Apply PostgreSQL migrations through 0082 before upgrading the server. Migration 0082 allows `dollhouse` on encrypted replies without rewriting existing tokens or replies. Existing registrations start without a push encryption key. Configure both application and system database roles for the hosted API. Configure `DOLLHOUSE_DB_SECRET_KEK` and `DOLLHOUSE_DB_SECRET_KEK_ID` before registration. Registration fails closed if the server cannot encrypt device credentials. Keep the previous wrapping key in `DOLLHOUSE_DB_SECRET_KEKS_RETIRED` until affected devices have registered again.
 
 ## Sending alerts
 
@@ -18,7 +18,7 @@ Server code can call `companionPush.dispatch(userId, alert)` on the web console 
 
 Use HTTPS. Plain HTTP is available for development only when both host and client are loopback. Use the native authorization code flow with PKCE, client ID `dollhouse-companion` and scope `companion:mobile`. The default callback is `com.dollhousemcp.companion:/oauth/callback` and can be changed with `DOLLHOUSE_COMPANION_REDIRECT_URI`.
 
-Send the mobile access token in `Authorization: Bearer <access-token>` on every route except the two producer routes under `/events/`. Console cookies do not grant access. A missing or invalid bearer returns 401. Missing mobile consent or an unavailable account returns 403. Mobile routes share a limit of 60 requests per minute per user. Send uncompressed `application/json` for request bodies and omit unknown fields.
+Send the mobile access token in `Authorization: Bearer <access-token>` on every route under `/api/v1/companion` except producer routes under `/events/`. Console cookies do not grant mobile access. A missing or invalid bearer returns 401. Missing mobile consent or an unavailable account returns 403. Mobile routes share a limit of 60 requests per minute per user. Send uncompressed `application/json` for request bodies and omit unknown fields.
 
 `GET /api/v1/companion/me` returns `user_id`, `scope`, `client_id` and `companion_api_version` (`v1`). Use it to verify the grant before registering a device.
 
@@ -46,27 +46,36 @@ Apply migration 0076 and configure an HTTPS public base URL. To enroll or rotate
 
 ### Location and retention
 
-`approximate_location` defaults to `Unknown`. Enable `DOLLHOUSE_COMPANION_TRUST_CF_IPCOUNTRY=true` only when every trusted ingress strips client-supplied `CF-IPCountry` values and sets the header from a trusted source. Restrict `DOLLHOUSE_TRUSTED_PROXIES` to those peers. The QR route checks the immediate socket peer against Express proxy trust. Only a two-letter ASCII country code is stored, in uppercase. Missing, malformed and unknown codes (`XX`, `T1`) fall back to `Unknown`. Never forward an IP address or use location as an authentication factor.
+`approximate_location` defaults to `Unknown`. Enable `DOLLHOUSE_COMPANION_TRUST_CF_IPCOUNTRY=true` only when every trusted ingress strips client-supplied `CF-IPCountry` values and sets the header from a trusted source. Restrict `DOLLHOUSE_TRUSTED_PROXIES` to those peers. Both QR and push check the immediate socket peer against Express proxy trust. Only a two-letter ASCII country code is stored, in uppercase. Missing, malformed and unknown codes (`XX`, `T1`) fall back to `Unknown`. Never forward an IP address or use location as an authentication factor.
 
 The hosted console cleanup task runs hourly by default. It removes up to ten batches of 500 challenges per run, oldest first, once expiry is more than an hour in the past. This grace period supports retries and status checks. It never extends approval validity. Cleanup includes anonymous QR rows and all decision states, skips locked rows and resumes on the next run.
 
 Account deletion uses the system database through `PostgresConsoleAccountAdminStore` or `PostgresAccountAdminMutationTransactionRunner`. Both enter `withSystemContext`, which verifies `SUPERUSER` or `BYPASSRLS` before clearing the tenant setting. Hard deletion cascades to owned challenges and devices. When the user row is retained as a tombstone, `purgeUserScopedData` deletes both by user ID in that same transaction. Anonymous QR rows expire through scheduled cleanup.
 
-### QR login
+### Hosted console login
 
-1. The initiating browser or CLI calls `POST /api/v1/auth/qr-login/challenges`. Render only `qr_url`. Keep `poll_token` private to the initiating transaction and out of URLs, logs and QR images.
+Enable the Companion API on the HTTPS web console with the embedded authorization server. Replicas must share the console HMAC key, authorization storage, cookie signing keys and PostgreSQL rate limits.
+
+1. Open `/api/v1/auth/login` and choose **Scan with Companion**. Scan the displayed QR code and approve on the enrolled device.
+2. Select **Continue** in the original browser. The server derives the poll secret from the signed interaction's ID, challenge ID and origin. It checks the approving mobile subject against the active owner and consumes the approval once.
+3. If Push MFA is required, approve the separate number match on the enrolled device and select **Continue**.
+4. Review the account and approve client consent. The normal console callback verifies the login transaction, OAuth state and PKCE, then issues the secure session and CSRF cookies. Administrative step-up and reauthentication keep their existing proof requirements.
+
+The sign-in forms use single-use CSRF tokens. The browser never supplies an account ID or the expected number. If the challenge expires or is denied, restart sign-in.
+
+### Standalone QR clients
+
+1. Call `POST /api/v1/auth/qr-login/challenges`. Render only `qr_url`. Keep `poll_token` private to the initiating transaction and out of URLs, logs and QR images.
 2. Poll `GET /api/v1/auth/qr-login/challenges/:id/status` with `X-QR-Poll-Token`. Approval transitions to `consumed` once and returns the authorized `user_id` to that caller. Reuse returns 409. A denied or expired challenge cannot be exchanged.
-3. The endpoint does not issue a console cookie. A session issuer must perform the exchange itself and bind it to the initiating transaction. Never accept a user ID supplied by a client as proof of login.
+3. Standalone polls cannot issue console cookies. Start a hosted console login to establish a browser session.
 
 ### Push MFA
 
-The web console composition exposes `companionChallenges.createPushMfaChallenge(userId, summary, location)` for a login transaction that has already verified the first factor. Pass `trustedChallengeCountry(req)` from `AuthChallengeRouter` or omit location. Save the returned challenge ID in that transaction and display `expected_number` only there. A null result indicates throttling or unavailable delivery. Offer independent fallback factors. Complete the factor only when `consumePushMfaChallenge(userId, id)` succeeds for that transaction. Each approval can be consumed once.
+To require a number match for users with active signing keys, configure APNs and set `DOLLHOUSE_RATE_LIMIT_BACKEND=postgres` and `DOLLHOUSE_COMPANION_PUSH_MFA_ENABLED=true`. This option defaults to off. When enabled, the embedded authorization server requires Push MFA before client consent, including after hosted QR sign-in. Unsupported `acr_values` requests fail with `invalid_request`. Administrative step-up continues to require its own TOTP proof.
+
+Choose the number shown in the browser on the enrolled device, then select **Continue**. Each approval is bound to the original interaction and can be consumed once. Users with an enrolled authenticator can enter a TOTP or recovery code if push is unavailable. A reported denial ends that sign-in. Neither method grants administrative elevation.
 
 Each user can request three pushes per rolling minute and ten per rolling hour by default. Set `DOLLHOUSE_COMPANION_PUSH_MFA_PER_HOUR` to an integer from 1 to 60 to tune the hourly limit. Both limits share one reservation in the rate-limit store. Throttled requests create no row and send no push. Delivery failures still count.
-
-### Hosted login follow-up (#3560)
-
-The hosted sign-in UI and Embedded AS do not yet start these challenges. Bind QR and push to the initiating browser interaction before enabling them. The Embedded AS must resolve the authenticated subject, enforce consent and existing TOTP or recovery requirements, and record authentication time. Continue through `ConsoleBffAuthModule.completeLogin` for state and PKCE verification, enabled-principal checks, and session and CSRF cookie issuance. A consumed QR response alone cannot establish the OAuth subject or satisfy those checks.
 
 ### Mobile decision
 
@@ -79,6 +88,8 @@ If the device signs an incorrect number, the server marks the push challenge as 
 Sign the UTF-8 string formed by joining these six values with LF using ES256. Use `dollhouse-auth-v1`, the challenge ID, origin, action (`approve` or `deny`), exact `expires_at` and the selected two-digit string. Use an empty sixth value when no number applies. Encode the raw 64-byte IEEE P1363 signature as unpadded base64url.
 
 ## Gatekeeper approvals
+
+Approval responses can include [structured host context](host-context-and-stalls.md#shared-context). Fetch it from the authenticated API. Approval pushes never include this object.
 
 With the [AI Supervision Gateway](supervision-gateway.md) linked, the same queue includes holds from that account's gateway tenant. Use the returned identifiers unchanged. The `source` field distinguishes `mcp_aql` and `supervision_gateway`. Gateway approvals are single-use and accept only the `once` scope. A stale decision returns HTTP 409 with `confirmation_not_pending`. Refresh the queue after a conflict. A `gateway_unavailable` flag on the list means the response contains only local approvals.
 
@@ -112,6 +123,15 @@ The alert uses the request ID for collapse and expires with the request. Tool in
 }
 ```
 
+## Test encrypted notifications
+
+With APNs configured, sign in to the Web Console and open **Integrations → Companion → Send Test Encrypted Notification**. Use a browser with Web Crypto X25519 support and a Companion build that recognizes `dollhouse` for decryption. Check the device for the decrypted message. The acceptance count only confirms that APNs accepted the requests.
+
+The browser encrypts a fixed test message separately for each enrolled device in the configured APNs environment. It never requests an ingest token. The server forwards ciphertext through the normal encrypted alert feed and APNs dispatcher. There is no plaintext fallback.
+
+- `GET /api/v1/me/companion/push-keys` returns the signed-in user's active `push_keys` in the discovery format below. The limit is 60 requests per user per minute.
+- `POST /api/v1/me/companion/test-notification` requires the same Console session, same-origin CSRF protection and a UUID `Idempotency-Key`. Send only `encrypted_payloads` for 1–20 devices. The server sets the event ID and source. A 200 response contains `alert_id`, `source: "dollhouse"` and `apns_accepted`. A count of zero means the alert was recorded but APNs accepted no pushes. If no recipient still matches, the server returns 409 `push_key_unavailable` without creating an alert. The limit is three attempts per rolling minute and ten per rolling hour per owner.
+
 ## Scoped integration credentials
 
 For a server bridge, sign in on the workstation and open **Integrations → Companion**. Choose a label, the narrowest source scope the bridge needs and an expiration. Select **Mint token** and save the one-time value in your secret manager. **Copy environment variable** copies a `DOLLHOUSE_COMPANION_INGEST_TOKEN` assignment. Dismissing the card or leaving the panel clears it. You can also use [the hooks CLI](../../packages/hooks/README.md#companion-token).
@@ -120,7 +140,7 @@ The panel and CLI use the signed-in user's `/api/v1/me/companion/ingest-tokens` 
 
 ### Mobile API
 
-1. Call `POST /api/v1/companion/ingest-tokens` with the mobile grant. For a Zulip watcher, send `{"label":"Team mentions","source_scope":"zulip","expires_in_days":30}` (1 KiB maximum). Labels are trimmed, NFC-normalized and 1–128 characters long. Choose `zulip`, `agent`, `webhook` or `generic`. Expiration is an integer from 1 to 365 days, default 30.
+1. Call `POST /api/v1/companion/ingest-tokens` with the mobile grant. For a Zulip watcher, send `{"label":"Team mentions","source_scope":"zulip","expires_in_days":30}` (1 KiB maximum). Labels are trimmed, NFC-normalized and 1–128 characters long. Choose `zulip`, `agent`, `webhook`, `dollhouse` or `generic`. Expiration is an integer from 1 to 365 days, default 30.
 2. Save the `token` from the 201 response directly in the producer's secret store. It is shown once. Only a SHA-256 digest is stored. The response also includes `token_id`, `label`, `source_scope`, `created_at` and `expires_at`.
 3. Use `GET /api/v1/companion/ingest-tokens` to read those metadata fields plus `last_used_at` under `tokens`. Unrevoked entries include expired credentials. Rotate by minting a replacement and switching the producer before revoking the old credential.
 4. Call `DELETE /api/v1/companion/ingest-tokens/:token_id` with the UUID to revoke immediately. Success returns 200 with `revoked: true` and `token_id`. Unknown, foreign and already revoked IDs return the same 404.
@@ -142,14 +162,16 @@ Call `POST /api/v1/companion/events/ingest` with `Authorization: Bearer <ingest-
 ```
 
 - Required fields are `source`, `event_id`, `title` (1–120 characters) and `body` (1–500). Use a stable, account-wide event ID of 1–128 ASCII letters, digits or `._:~-`. Prefix IDs by producer to avoid collisions.
-- The source must match the credential scope. A `generic` credential accepts all four sources.
+- Use `dollhouse` for core Dollhouse system and verification alerts. Each dedicated credential can submit only its own source. For example, using a `zulip` token for a `dollhouse` event or the reverse returns 403 `source_scope_mismatch`. A `generic` credential continues to accept every source, including `dollhouse`. The source label alone cannot establish sender identity.
 - Optional fields are `subtitle` (up to 120 characters), `thread_id` (up to 128), `deep_link_url` and `category` (only `INTEGRATION_ALERT`, the default). Display text and thread IDs are trimmed, NFC-normalized and must be nonempty without control or bidirectional formatting characters. Links require HTTPS, a valid ASCII host, no user information and a port from 1 to 65535 if present.
 - A 200 response contains `accepted: true`, `alert_id` and `deduplicated`. A retry with the same user, source and event ID within 15 minutes returns the original ID with `deduplicated: true` and skips dispatch. Both formats share this retry window. Acceptance does not guarantee APNs delivery.
 - Invalid events return 400, invalid or expired credentials return 401 and source mismatches return 403. A request over 8 KiB or an encoded notification over 4096 bytes returns 413. Unsupported media types or compression return 415. All producers for one user share 60 requests per minute, separate from mobile traffic. On 429, wait for `Retry-After` seconds before retrying.
 
 ### INTEGRATION_ALERT notification
 
-The first 64 characters of `event_id` form the APNs collapse ID. The server includes both link keys when a link is present.
+With optional [structured context](host-context-and-stalls.md#companion-delivery), the server sends only a generic “Dollhouse” / “New alert” notification with `alert_id`, `source` and `created_at`. The alert UUID is the collapse ID. The authenticated recent feed includes redacted context even when body retention is disabled. For encrypted events, place context only inside the ciphertext.
+
+Without context, the first 64 characters of `event_id` form the APNs collapse ID. The server includes both link keys when a link is present.
 
 ```json
 {
@@ -182,7 +204,7 @@ The first 64 characters of `event_id` form the APNs collapse ID. The server incl
 | `nonce` | 12-byte AES-GCM nonce (16 characters) |
 | `ct` | Ciphertext followed by the 16-byte authentication tag (22–2800 characters total) |
 
-Encode all binary fields as canonical unpadded base64url. The producer and device must agree on key derivation parameters, authenticated data and the inner message format. The server forwards opaque bytes and can still see routing metadata, timing and sizes.
+Encode all binary fields as canonical unpadded base64url. For Companion push v1, use the exact wire source in the UTF-8 context `<lowercase-device-uuid>|<key_id>|<source>`. Derive 32 bytes from the X25519 shared secret with HKDF-SHA256, the raw ephemeral public key followed by the raw recipient public key as salt, and `dollhouse-companion-push-e2ee-v1|` followed by the context as info. Authenticate `v1|<alg>|` followed by the same context as AES-GCM additional data. The encrypted test message contains UTF-8 JSON with `v: 1`, `title` and `body`. The server forwards opaque bytes and can still see routing metadata, timing and sizes.
 
 Encrypted requests have a 64 KiB limit (413). Mixed plaintext fields, malformed envelopes, duplicate recipients or any notification exceeding the [4096-byte APNs limit](https://developer.apple.com/library/archive/documentation/NetworkingInternet/Conceptual/RemoteNotificationsPG/CreatingtheNotificationPayload.html) return 400. The server ignores unknown, foreign, revoked and stale recipients. If none match, it returns 400 `invalid_event` without recording the event. Refresh keys and retry. A successful submission retains only matched envelopes. There is no automatic plaintext fallback.
 

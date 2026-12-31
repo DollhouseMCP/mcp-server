@@ -26,6 +26,7 @@ export const OAUTH_STATE_MODELS: readonly string[] = [
   'RefreshToken',
   'Interaction',
   'InteractionCsrf',
+  'CompanionQrApproval',
   'InteractionMethodChoice',
   'SocialOidcState',
   'SocialOidcContinuation',

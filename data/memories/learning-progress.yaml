@@ -9,17 +9,17 @@ category: "education"
 tags: ["learning", "progress", "education", "skills", "knowledge-tracking"]
 storage_backend: "file"
 retention_policy:
-  default: "perpetual"
+  default: "permanent"
   rules:
     - type: "achievements"
-      retention: "perpetual"
+      retention: "permanent"
     - type: "practice_sessions"
-      retention: "1 year"
+      retention: "365 days"
     - type: "mistakes"
-      retention: "6 months"
+      retention: "180 days"
     - type: "resources"
-      retention: "perpetual"
-privacy_level: "user-private"
+      retention: "permanent"
+privacy_level: private
 searchable: true
 schema:
   learning_profile:

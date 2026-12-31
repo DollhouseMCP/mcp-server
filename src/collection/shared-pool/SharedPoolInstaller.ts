@@ -1,3 +1,4 @@
+import { admitStoredCopy } from '../../elements/base/definitionAdmission.js';
 import type { DefinitionAdmission } from '../../elements/base/ElementLoader.js';
 /**
  * SharedPoolInstaller
@@ -200,7 +201,7 @@ export class FileSharedPoolWriteStrategy implements SharedPoolWriteStrategy {
       throw new Error('Shared-pool element name must contain a valid filename');
     }
     const filename = safeName.endsWith('.md') ? safeName : `${safeName}.md`;
-    await this.admit(elementType, request.content, filename, {});
+    await admitStoredCopy(this.admit, elementType, request.content, filename);
     await fs.mkdir(this.sharedPoolDir, { recursive: true });
     const resolvedBase = await fs.realpath(this.sharedPoolDir);
     const typeDir = path.join(resolvedBase, elementType);
@@ -262,7 +263,8 @@ export class DatabaseSharedPoolWriteStrategy implements SharedPoolWriteStrategy 
   async writeElement(request: SharedPoolInstallRequest, contentHash: string): Promise<string> {
     // Retain primitive request fields before imports/transaction acquisition can yield.
     const captured = Object.freeze({ ...request });
-    await this.admit(captured.elementType, captured.content, '00000000-0000-4000-8000-000000000001', {});
+    const reference = '00000000-0000-4000-8000-000000000001';
+    await admitStoredCopy(this.admit, captured.elementType, captured.content, reference);
     const { withSystemContext } = await import('../../database/admin.js');
     const { elements } = await import('../../database/schema/elements.js');
     const { FrontmatterParser } = await import('../../storage/FrontmatterParser.js');

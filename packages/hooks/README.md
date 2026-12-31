@@ -49,13 +49,15 @@ For **Grok Build (Cursor)**, setup writes `~/.cursor/hooks.json` for the Agents 
 
 ## Other tools (Custom / Standard PreToolUse)
 
+Custom setup requires `@dollhousemcp/hooks` **> 0.1.1**. Maintainers should publish a version supporting both `--platform custom` and `--platform generic` before or alongside promotion of the Console setup hint to `beta` or `main`.
+
 ```sh
 npx -y @dollhousemcp/hooks setup --platform custom --device-label "Example agent"
 ```
 
 Use `custom` or `generic` for a tool that can run a command before each action. Approve the device, register the printed wrapper command in your tool and run the printed smoke test. Setup leaves editor settings alone.
 
-- **Policy sessions** require a live, verified MCP connection for your account by default. The MCP client names `custom` and `generic` both map to `custom`. For direct HTTPS requests, omit `platform` or send `custom`.
+- **Policy sessions** require a live, verified MCP connection for your account by default. The MCP client names `custom` and `generic` both map to `custom`. For direct HTTPS requests, omit `platform` or send `custom`. The hosted route rejects `"platform":"generic"`.
 - **Shell commands** match static Bash rules only when the tool name is exactly `Bash`. Map `bash` or `shell` to `Bash` with a `command` argument, or define explicit rules for those names. Otherwise they follow the unknown-tool path.
 - **Optional metadata** can leave your machine. The wrapper forwards top-level `cwd`, `model`, `turn_id`, `tool_use_id` and `transcript_path`. The hosted route accepts and ignores these fields. It evaluates `tool_name` and `input` for the authenticated installation. Omit session IDs from direct calls.
 
@@ -135,7 +137,7 @@ dollhouse-hooks companion token revoke TOKEN_ID --endpoint "$console"
 unset DOLLHOUSE_CONSOLE_SESSION DOLLHOUSE_CONSOLE_CSRF
 ```
 
-Choose `zulip`, `agent`, or `webhook` to limit the source. Use `generic` for all sources. Expiration is 1–365 days and defaults to 30. Mint prints the token once. Save it as `DOLLHOUSE_COMPANION_INGEST_TOKEN` in the bridge’s secret manager. List shows active metadata only. Omit `--json` for a table.
+Choose `zulip`, `agent`, `webhook`, or `dollhouse` to limit the source. Use `--source dollhouse` for core system alerts. Use `generic` for all sources. Expiration is 1–365 days and defaults to 30. Mint prints the token once. Save it as `DOLLHOUSE_COMPANION_INGEST_TOKEN` in the bridge’s secret manager. List shows active metadata only. Omit `--json` for a table.
 
 - **Pipelines** can add `--quiet` to mint for just the token and a newline on stdout.
 - **macOS** can add `--keychain` to store the token under service `DollhouseMCP.Companion` and the token ID as account. `--keychain-service my.bridge` selects a custom service and implies Keychain storage. This mode prints only the storage location and cannot be combined with `--quiet`.

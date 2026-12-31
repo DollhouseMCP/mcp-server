@@ -1,3 +1,4 @@
+import type { DefinitionAdmission } from './ElementLoader.js';
 import { definitionMessage, neutralMessage } from '../../services/validation/definitionMessages.js';
 import type { SaveAttemptWitness } from '../../storage/IStorageLayer.js';
 import type { IElement, ValidationError, ElementValidationResult } from '../../types/elements/IElement.js';
@@ -69,11 +70,16 @@ export function checkMemory(element: IElement, attempt: SaveAttemptWitness = {})
   }
 }
 
+export function admitStoredCopy(admit: DefinitionAdmission, type: string, content: string, reference: string): Promise<void> {
+  return type === 'memories' ? admit(type, content, reference, {}, true) : admit(type, content, reference, {});
+}
+
 /** Retain the caller's refusal evidence even when an injected reader throws directly. */
-export async function admitRead(reader: {assertDefinitionReadable(content: string, reference: string, attempt: SaveAttemptWitness): Promise<void>},
-  content: string, reference: string, attempt: SaveAttemptWitness): Promise<void> {
+export async function admitRead(reader: {assertDefinitionReadable(content: string, reference: string, attempt: SaveAttemptWitness, stored?: boolean): Promise<void>},
+  content: string, reference: string, attempt: SaveAttemptWitness, stored = false): Promise<void> {
   try {
-    await reader.assertDefinitionReadable(content, reference, attempt);
+    if (stored) await reader.assertDefinitionReadable(content, reference, attempt, true);
+    else await reader.assertDefinitionReadable(content, reference, attempt);
   } catch (error) {
     if (error instanceof ElementRequestValidationError) attempt.refusedBeforeWrite = true;
     throw error;

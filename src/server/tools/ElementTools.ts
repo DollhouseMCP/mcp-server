@@ -412,7 +412,7 @@ export function getElementTools(
             },
             metadata: {
               type: "object",
-              description: "Additional metadata specific to element type",
+              description: "Additional metadata specific to element type. For memories use maxEntries (integer 1–1000) for capacity and retentionDays in whole days or retention_policy.default set to 'permanent'.",
               additionalProperties: true,
             },
           },
@@ -440,7 +440,7 @@ export function getElementTools(
             },
             input: {
               type: "object",
-              description: "Nested object with fields to update. Fields are deep-merged with existing element. Example: { description: 'New desc', metadata: { triggers: ['code'] } }",
+              description: "Nested object with fields to update. For memories use metadata.maxEntries (integer 1–1000) for capacity and metadata.retentionDays in whole days or metadata.retention_policy.default set to 'permanent'. Fields are deep-merged with existing element. Example: { description: 'New desc', metadata: { triggers: ['code'] } }",
               additionalProperties: true,
             },
           },

@@ -24,7 +24,7 @@ import { ErrorHandler, ErrorCategory } from '../../utils/ErrorHandler.js';
 import { ValidationErrorCodes } from '../../utils/errorCodes.js';
 import { sanitizeInput } from '../../security/InputValidator.js';
 import { sanitizeProseContent } from '../../security/proseContent.js';
-import { inspectTemplate, splitTemplateSections } from './templateLints.js';
+import { inspectTemplate, splitTemplateSections, VARIABLE_PATTERN } from './templateLints.js';
 import { safeSetProperty } from '../../utils/securityUtils.js';
 import { SECURITY_LIMITS } from '../../security/constants.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
@@ -32,8 +32,6 @@ import { ContentValidator } from '../../security/contentValidator.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import * as path from 'node:path';
 import { MetadataService } from '../../services/MetadataService.js';
-
-const VARIABLE_PATTERN = /\{\{\s*([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*\}\}/g;
 
 // Markdown can embed active HTML. Encode scriptable tags and tags with
 // attributes while preserving ordinary comparisons such as A<B>C&D.
@@ -438,10 +436,8 @@ export class Template extends BaseElement implements IElement {
     const { isSectionMode, templateSection } = Template.parseSections(content);
     const scanContent = isSectionMode ? templateSection : content;
 
-    const pattern = /\{\{\s*([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*\}\}/g;
     const seen = new Set<string>();
-    let match;
-    while ((match = pattern.exec(scanContent)) !== null) {
+    for (const match of scanContent.matchAll(VARIABLE_PATTERN)) {
       seen.add(match[1]);
     }
 
@@ -544,6 +540,12 @@ export class Template extends BaseElement implements IElement {
     // Process includes if any
     if (this.metadata.includes && this.metadata.includes.length > 0) {
       rendered = this.processIncludes(rendered, includeDepth);
+    }
+
+    // Only the assembled text exposes instructions or URLs split across tokens.
+    // Scan after context-specific escaping, without rewriting Markdown or code.
+    if (compiled.tokens.length && !ContentValidator.validateProse(rendered, { contentContext: 'template' }).isValid) {
+      throw ErrorHandler.createError('Unsafe rendered content', ErrorCategory.VALIDATION_ERROR, ValidationErrorCodes.INVALID_INPUT);
     }
     
     // Update usage statistics
@@ -793,6 +795,8 @@ export class Template extends BaseElement implements IElement {
    */
   private resolveVariable(path: string, variables: Record<string, unknown>): unknown {
     const parts = path.split('.');
+    // Save can derive an exact dotted key without declaring an object root.
+    if (!Object.hasOwn(variables, parts[0]) && Object.hasOwn(variables, path)) return variables[path];
     let value: unknown = variables;
     
     for (const part of parts) {

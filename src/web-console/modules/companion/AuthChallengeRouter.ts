@@ -39,7 +39,7 @@ export function mobileChallengeRouter(challenges: AuthChallenges): Router {
       const body = (action === 'approve' ? approve : deny).safeParse(req.body);
       if (!key.success || !body.success) return rejectRequest(res, 400, 'invalid_request');
       const result = await challenges.decide(res.locals.companionUserId, req.params.id,
-        { ...body.data, action, idempotencyKey: key.data });
+        { ...body.data, action, idempotencyKey: key.data }, res.locals.companionSub);
       res.status(result.status).json(result.body);
     });
   }
@@ -55,6 +55,16 @@ function requesterSummary(rawAgent = '') {
   const browser = browsers.find(([part]) => agent.includes(part))?.[1] ?? 'Unknown client';
   const system = systems.find(([part]) => agent.includes(part))?.[1];
   return system ? browser + ' on ' + system : browser;
+}
+
+export function challengeRequester(req: Request) {
+  return { summary: requesterSummary(req.get('User-Agent')), location: trustedChallengeCountry(req) };
+}
+
+export function reserveQrRequest(req: Request, windows: CompanionAuthOptions['windows'], create: boolean) {
+  const ip = normalizeIp(req.ip ?? req.socket.remoteAddress ?? '');
+  const scope = create ? 'companion:qr-create' : 'companion:qr-poll';
+  return reserveRequest(windows, ip, scope, create ? 10 : 120);
 }
 
 // Trust for forwarding addresses alone does not guarantee that a proxy
@@ -77,15 +87,13 @@ export function qrLoginRouter(challenges: AuthChallenges | undefined, windows: C
     if (!challenges) return rejectRequest(res, 503, 'companion_unavailable');
     const origin = req.get('Origin');
     if (origin && (!canonical(origin) || origin !== challenges.origin)) return rejectRequest(res, 403, 'invalid_origin');
-    const ip = normalizeIp(req.ip ?? req.socket.remoteAddress ?? '');
-    const create = req.method === 'POST';
-    const scope = create ? 'companion:qr-create' : 'companion:qr-poll';
-    if (!await reserveRequest(windows, ip, scope, create ? 10 : 120)) return rejectRequest(res, 429, 'companion_rate_limited');
+    if (!await reserveQrRequest(req, windows, req.method === 'POST')) return rejectRequest(res, 429, 'companion_rate_limited');
     next();
   });
   if (challenges) {
     router.post('/', async (req, res) => {
-      res.json(await challenges.createQr(requesterSummary(req.get('User-Agent')), trustedChallengeCountry(req)));
+      const { summary, location } = challengeRequester(req);
+      res.json(await challenges.createQr(summary, location));
     });
     router.get('/:id/status', async (req, res) => {
       const token = req.get('X-QR-Poll-Token');

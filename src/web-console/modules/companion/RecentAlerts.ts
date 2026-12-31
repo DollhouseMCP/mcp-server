@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
+import { contextEnvelope, redactContextText } from '../../../security/contextEnvelope.js';
 import { apnsPayload, encryptedApnsPayload, type ApnsAlert } from './ApnsPushDispatcher.js';
 import type { EncryptedAlert, IntegrationAlert, IntegrationEvent } from './CompanionIngestRouter.js';
-import { matchesPushKey, type PushEncryptionKey } from './PushEncryption.js';
+import { encryptedPayloads, matchesPushKey, type PushEncryptionKey } from './PushEncryption.js';
 
 const DAY = 86_400_000;
 const RETRY_WINDOW = 15 * 60_000;
 const MAX_USERS = 512;
 
 type StoredAlert = (Omit<IntegrationAlert, 'body'> & { body?: string }) | (EncryptedAlert & { body?: never });
+type AlertMetadata = Pick<IntegrationAlert, 'alert_id' | 'source' | 'created_at'>;
 type Recipient = PushEncryptionKey & { device_id: string };
 
 interface History {
@@ -23,21 +25,50 @@ function prune(history: History, now: number) {
   }
 }
 
+function contextualAlert(input: Extract<IntegrationEvent, { body: string }>,
+  metadata: AlertMetadata, storeBody: boolean) {
+  // Internal producers can bypass the router. Recheck before recording, and
+  // scrub the display fields too in case a producer repeated a credential.
+  const parsed = contextEnvelope.safeParse(input.context);
+  if (!parsed.success) return null;
+  const { title, subtitle, thread_id, deep_link_url, body, category } = input;
+  const alert = {
+    ...metadata, context: parsed.data, title: redactContextText(title),
+    ...(subtitle && { subtitle: redactContextText(subtitle) }),
+    ...(thread_id && { thread_id: redactContextText(thread_id) }),
+    ...(deep_link_url && redactContextText(deep_link_url) === deep_link_url && { deep_link_url }),
+    ...(storeBody && { body: redactContextText(body) }),
+  };
+  // Only server-generated identifiers and fixed display text may reach APNs.
+  const push: ApnsAlert = {
+    category, collapseId: metadata.alert_id, title: 'Dollhouse', body: 'New alert', userInfo: metadata,
+  };
+  return { alert, push };
+}
+
+function encryptedAlert(input: Extract<IntegrationEvent, { encrypted_payloads: unknown }>,
+  metadata: AlertMetadata, keys: Recipient[]) {
+  // Store only strict copies, even for direct submissions. Never retain
+  // caller-owned recipient objects that could acquire plaintext metadata.
+  const recipients = encryptedPayloads.safeParse(input.encrypted_payloads);
+  if ('context' in input || !recipients.success) return null;
+  const active = new Map(keys.map(key => [key.device_id, key]));
+  const encrypted_payloads = [];
+  for (const item of recipients.data) {
+    if (Buffer.byteLength(encryptedApnsPayload(metadata, item)) > 4096) return null;
+    if (matchesPushKey(item, active.get(item.device_id))) encrypted_payloads.push(item);
+  }
+  if (!encrypted_payloads.length) return null;
+  const alert: EncryptedAlert = { ...metadata, encrypted: true, encrypted_payloads };
+  return { alert, push: alert };
+}
+
 function prepare(input: IntegrationEvent, keys: Recipient[], now: number, storeBody: boolean) {
   const metadata = { alert_id: randomUUID(), source: input.source, created_at: new Date(now).toISOString() };
-  if ('encrypted_payloads' in input) {
-    const active = new Map(keys.map(key => [key.device_id, key]));
-    const encrypted_payloads = [];
-    for (const item of input.encrypted_payloads) {
-      if (Buffer.byteLength(encryptedApnsPayload(metadata, item)) > 4096) return null;
-      if (matchesPushKey(item, active.get(item.device_id))) encrypted_payloads.push(item);
-    }
-    if (!encrypted_payloads.length) return null;
-    const alert: EncryptedAlert = { ...metadata, encrypted: true, encrypted_payloads };
-    return { alert, push: alert };
-  }
+  if ('encrypted_payloads' in input) return encryptedAlert(input, metadata, keys);
 
-  const { event_id, category, body, ...fields } = input;
+  const { event_id, category, body, context, ...fields } = input;
+  if (context !== undefined) return contextualAlert(input, metadata, storeBody);
   const alert = { ...fields, ...metadata };
   const push: ApnsAlert = {
     category, collapseId: event_id.slice(0, 64), title: fields.title, subtitle: fields.subtitle, body,

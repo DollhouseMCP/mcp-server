@@ -369,7 +369,7 @@ export class ElementPersister<T extends IElement> {
       await this.host.beforeSourceSave?.(element, filePath);
       content = source;
     }
-    await admitRead(this.loader, content, filePath, attempt);
+    await admitRead(this.loader, content, filePath, attempt, source !== undefined && this.host.elementType === ElementType.MEMORY);
     return content;
   }
 

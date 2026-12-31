@@ -1,3 +1,5 @@
+import { allMemoryRequests } from '../../helpers/memoryRequestCases.js';
+import yaml from 'js-yaml';
 import type { ElementValidator } from '../../../src/services/validation/ElementValidator.js';
 import { PersonaManager } from '../../../src/persona/PersonaManager.js';
 import { MCPAQLHandler, type HandlerRegistry } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
@@ -83,7 +85,7 @@ describe.each(['file', 'database'])('%s edit request boundary', backend => {
   });
 
   const controls = [
-    ...['retentionDays','retention_days'].map(path=>({type:ElementType.MEMORY,path,valid:'30d'})),
+    ...['retentionDays','retention_days'].map(path=>({type:ElementType.MEMORY,path,valid:'30'})),
     ...['retention_policy.default','retentionPolicy.default','retention_policy.byTag.keep','retention_policy.by_tag.keep','retentionPolicy.byTag.keep','retentionPolicy.by_tag.keep'].map(path=>({type:ElementType.MEMORY,path,valid:'30 days'})),
     {type:ElementType.TEMPLATE,path:'variables[0].name',valid:'name'},
     {type:ElementType.TEMPLATE,path:'variables[0].type',valid:'string'},
@@ -118,6 +120,49 @@ describe.each(['file', 'database'])('%s edit request boundary', backend => {
     for(const key of keys.slice(0,-1)){target[key]??={};target=target[key] as Record<string,unknown>;}
     target[keys.at(-1)!]=value;return record;
   }
+  const routes = ['mcp-create', 'mcp-edit', 'mcp-bare', 'body-root', 'body-nested', 'root-create', 'nested-create', 'console-create', 'console-update', 'echo-body', 'echo-metadata', 'echo-both'];
+  it.each(routes.flatMap(route => allMemoryRequests.map(row => ({route, ...row}))))(
+    'applies memory setting $path on $route', async ({route, path, valid, invalid, expected, conflict}) => {
+      const type = ElementType.MEMORY;
+      const manager = await seed(type);
+      const userId = '11111111-1111-4111-8111-111111111111';
+      const store = consoleStore();
+      const current = (await store.findByName(userId, type, name))!;
+      const target = route.endsWith('create') ? 'new-memory' : name;
+      const before = (await manager.findForUpdate(target))?.content;
+      const handler = mcpHandler();
+      async function send(fields: Record<string, unknown>) {
+        const params = {element_type: type, element_name: target};
+        if (route === 'mcp-create') return handler.handleCreate({operation: 'create_element', params: {
+          ...params, description: 'New memory', content: 'A note', metadata: fields}});
+        if (route === 'mcp-bare') return handler.handleUpdate({operation: 'edit_element', params: {...params, input: fields}});
+        if (route === 'mcp-edit') return handler.handleUpdate({operation: 'edit_element', params: {...params, input: {metadata: fields}}});
+        const content = yaml.dump({...(route.includes('nested') ? {metadata: fields} : fields), entries: []});
+        if (route.endsWith('-create') && route !== 'console-create') return store.create({userId, type, name: target,
+          displayName: null, metadata: {description: 'New memory'}, content, tags: [], now: new Date()});
+        if (route === 'console-create') return store.create({userId, type, name: target, displayName: null,
+          metadata: {description: 'New memory', ...fields}, content: 'A note', tags: [], now: new Date()});
+        return store.update({userId, type, canonicalName: current.canonicalName, expectedVersion: current.version,
+          expectedContentHash: current.contentHash, now: new Date(),
+          metadata: route === 'echo-metadata' || route === 'echo-both' ? {...current.metadata, ...fields} : fields,
+          content: route === 'echo-body' || route === 'echo-both' ? current.content : undefined,
+          ...(route.startsWith('body-') ? {metadata: {description: 'Safe fixture'}, content} : {})});
+      }
+      const prefix = new Map([['mcp-create', ''], ['mcp-bare', ''], ['body-root', 'content.'], ['root-create', 'content.'],
+        ['body-nested', 'content.metadata.'], ['nested-create', 'content.metadata.']]);
+      const issue = (prefix.get(route) ?? 'metadata.') + path;
+      for (const fields of conflict ? [...invalid, conflict] : invalid) {
+        const result = await send(fields).catch((error: unknown) => error);
+        expect(result).toMatchObject({code: 'element_request_invalid', issues: [expect.objectContaining({path: issue})]});
+        expect((await manager.findForUpdate(target))?.content).toBe(before);
+      }
+      expect(await send(valid)).not.toMatchObject({success: false});
+      manager.clearCache();
+      const saved = (await manager.findForUpdate(target))!;
+      expect(saved.element.metadata).toMatchObject(expected);
+      expect(yaml.load(saved.content)).toMatchObject({metadata: expected});
+    });
+
   function confusableValue(path:string,valid:string):string {
     if(path==='parameters[0].type') return 'bοolean';
     if(path.startsWith('retention')) return valid.replaceAll(/[0-9]/g,char=>String.fromCodePoint(char.codePointAt(0)!+0xfee0));
@@ -159,13 +204,9 @@ describe.each(['file', 'database'])('%s edit request boundary', backend => {
       if (created) expect(saved).toBeUndefined();
     } else {
       expect(admission.isValid).toBe(true);
-      const loadOnlyAlias = route==='mcp-edit' && path==='on_full';
-      expect(refused).toBe(loadOnlyAlias);
-      if(loadOnlyAlias) expect(result).toMatchObject({success:false,code:'element_request_invalid',issues:[expect.objectContaining({path:'metadata.on_full'})]});
+      expect(refused).toBe(false);
       expect(saved).toBeDefined();
-      const text=JSON.stringify(result);
-      if(route==='mcp-edit' && path==='on_full') expect(text).toContain("Use 'onFull'");
-      else expect(text).not.toContain('❌');
+      expect(JSON.stringify(result)).not.toContain('❌');
     }
   });
   it.each(['json','base64','bundle'].flatMap(route=>['author','custom-value','custom-key'].flatMap(field=>[0xfeff,0x2028,0x85].map(cp=>({route,field,cp})))))(

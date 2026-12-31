@@ -1,3 +1,5 @@
+import { refuseElementRequest } from '../../services/validation/ElementRequestValidationError.js';
+import { ensembleValues } from '../base/definitionFields.js';
 /**
  * EnsembleManager - Implementation of IElementManager for Ensemble elements
  *
@@ -22,7 +24,7 @@ import {EnsembleMemberLifecycle} from './EnsembleMemberLifecycle.js';
 
 import type { ElementManagerLookup } from '../ElementManagerLookup.js';
 import { markContentRejection } from '../../security/contentRejection.js';
-import { authoredResourceLimits, effectiveEnsembleMemberName, isConditionLength, normalizeEnsembleContextSharing } from './ensembleConfiguration.js';
+import { storedEnsembleFields, authoredResourceLimits, effectiveEnsembleMemberName, isConditionLength, normalizeEnsembleContextSharing } from './ensembleConfiguration.js';
 import { ELEMENT_FILE_EXTENSIONS, resolveNamedCandidate } from '../../storage/ElementNameKeys.js';
 import { BoundedDiagnosticMap } from '../../utils/BoundedDiagnosticMap.js';
 import type { ActivationMetricsTracker } from '../../metrics/ActivationMetricsTracker.js';
@@ -274,11 +276,26 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     return this.parseMetadata(data, 'stored', trial);
   }
 
+  protected override storedRequestFields(fields: Record<string, unknown>): Record<string, unknown> {
+    this.validateSourceMetadata(fields, true);
+    return storedEnsembleFields(fields);
+  }
+
+  protected override validateSourceMetadata(raw: Record<string, unknown>, stored = false): void {
+    const fields = stored ? {...storedEnsembleFields(raw), max_nesting_depth: undefined, maxNestingDepth: declaredNestingDepth(raw)} : raw;
+    const issue = ensembleValues(fields)[0];
+    if (issue) {
+      const name = typeof raw.name === 'string' ? raw.name : 'unnamed';
+      refuseElementRequest('metadata.' + issue.field, `Ensemble '${name}' ${issue.field}: ${issue.message}`);
+    }
+  }
+
   protected override parseMetadata(data: any, source: ConditionPolicy['source'] = 'stored', trial = false): Promise<EnsembleMetadata> {
     const name = this.parseName(data);
     const activationStrategy = this.parseActivationStrategy(data);
     const conflictResolution = this.parseConflictResolution(data);
     const contextSharing = this.parseContextSharing(data);
+    if (source === 'import') this.validateSourceMetadata(data, true);
     const resourceLimits = this.parseResourceLimits(data, source);
     const { MAX_CONDITION_LENGTH } = getEffectiveLimits({ maxConditionLength: resourceLimits?.maxConditionLength });
     const elements = this.parseElements(data, name, { source, limit: MAX_CONDITION_LENGTH, trial });
@@ -301,7 +318,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
       contextSharing,
       resourceLimits,
       allowNested: this.parseAllowNested(data),
-      maxNestingDepth: data.max_nesting_depth || data.maxNestingDepth || ENSEMBLE_DEFAULTS.MAX_NESTING_DEPTH,
+      maxNestingDepth: declaredNestingDepth(data),
       elements,
       gatekeeper: sanitizeGatekeeperPolicy(data.gatekeeper, name, 'ensemble', data as Record<string, unknown>),
     });
@@ -368,7 +385,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
   }
 
   private parseResourceLimits(data: any, source: ConditionPolicy['source']): EnsembleMetadata['resourceLimits'] {
-    const resourceLimitsRaw = data.resource_limits || data.resourceLimits;
+    const resourceLimitsRaw = storedEnsembleFields(data).resourceLimits as Record<string, any> | undefined;
     if (!resourceLimitsRaw) {
       return undefined;
     }
@@ -383,9 +400,9 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     }
     return {
       maxActiveElements: resourceLimitsRaw.max_active_elements || resourceLimitsRaw.maxActiveElements || ENSEMBLE_LIMITS.MAX_ELEMENTS,
-      maxMemoryMb: resourceLimitsRaw.max_memory_mb || resourceLimitsRaw.maxMemoryMb,
+      maxMemoryMb: resourceLimitsRaw.maxMemoryMb,
       maxConditionLength,
-      maxExecutionTimeMs: resourceLimitsRaw.max_execution_time_ms || resourceLimitsRaw.maxExecutionTimeMs || ENSEMBLE_LIMITS.MAX_ACTIVATION_TIME
+      maxExecutionTimeMs: resourceLimitsRaw.maxExecutionTimeMs || ENSEMBLE_LIMITS.MAX_ACTIVATION_TIME
     };
   }
 
@@ -787,6 +804,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     // Use specialized validator for input validation
     // Note: element_type resolution is handled by the handler layer before calling create().
     // Elements should already have element_type set when they arrive here.
+    this.validateSourceMetadata(metadata);
     const resourceLimits = authoredResourceLimits(metadata);
     const validationResult = await this.validateAuthoredCreate(metadata, {
       name: metadata.name,
@@ -868,7 +886,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
       contextSharing: metadata.contextSharing || ENSEMBLE_DEFAULTS.CONTEXT_SHARING,
       resourceLimits,
       allowNested: metadata.allowNested ?? ENSEMBLE_DEFAULTS.ALLOW_NESTED,
-      maxNestingDepth: metadata.maxNestingDepth || ENSEMBLE_DEFAULTS.MAX_NESTING_DEPTH,
+      maxNestingDepth: declaredNestingDepth(metadata),
       elements: migratedElements,
       // Issue #524 — Gatekeeper policy (symmetric with buildMetadata deserialization)
       gatekeeper: sanitizeGatekeeperPolicy((metadata as any).gatekeeper, metadata.name, 'ensemble', metadata as unknown as Record<string, unknown>),
@@ -1001,4 +1019,11 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
     return this.retainedReferenceNotices('ensemble', async key => !!await this.findByName(key), this.activationMetricsTracker,
       'While it fails to load, policy evaluation is unavailable.');
   }
+}
+
+function declaredNestingDepth(data: {max_nesting_depth?: number; maxNestingDepth?: number}): number {
+  if (data.max_nesting_depth) return data.max_nesting_depth;
+  if (data.maxNestingDepth !== undefined) return data.maxNestingDepth;
+  if (data.max_nesting_depth !== undefined) return data.max_nesting_depth;
+  return ENSEMBLE_DEFAULTS.MAX_NESTING_DEPTH;
 }

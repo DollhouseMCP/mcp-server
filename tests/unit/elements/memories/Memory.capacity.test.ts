@@ -69,7 +69,7 @@ describe('Permanent memory capacity safety', () => {
     const memory = loadedMemory(2, { maxEntries: 2, retentionDays: 7 });
     Object.assign(memory.metadata, { onFull: 'evict-oldest' });
     const before = memory.serialize();
-    await expect(memory.addEntry('Rejected')).rejects.toThrow('is full');
+    await expect(memory.addEntry('Rejected')).rejects.toThrow('onFull');
     expect(memory.serialize()).toBe(before);
   });
 

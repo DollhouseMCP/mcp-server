@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DollhouseContainer } from '../../../src/di/Container.js';
 import { DollhouseMCPServer } from '../../../src/index.js';
 import type { MCPAQLHandler } from '../../../src/handlers/mcp-aql/MCPAQLHandler.js';
+import type { MCPResponse } from '../../../src/handlers/strategies/ElementActivationStrategy.js';
 import { createPortfolioTestEnvironment, preConfirmAllOperations, type PortfolioTestEnvironment } from '../../helpers/portfolioTestHelper.js';
 
 describe('MCP-AQL isolated element reads', () => {
@@ -24,6 +25,14 @@ describe('MCP-AQL isolated element reads', () => {
     await server.dispose();
     await env.cleanup();
   });
+
+  async function validationReport(type: string, name: string, strict: boolean) {
+    const result = await handler.handleRead({ operation: 'validate_element',
+      params: { element_type: type, element_name: name, strict } });
+    expect(result).toMatchObject({ success: true, data: { content: [{ text: expect.any(String) }] } });
+    if (!('data' in result)) throw new Error('Missing validation report');
+    return (result.data as MCPResponse).content[0].text;
+  }
 
   it.each(['templates', 'skills'])('isolates broken and rejected siblings in %s', async type => {
     const file = (name: string) => path.join(env.testDir, type, name + '.md');
@@ -48,9 +57,9 @@ variables:
       expect(rendered).toMatchObject({ success: true, data: { success: true, content: expect.stringContaining(rows) } });
       const unsafe = await handler.handleRead({ operation: 'render', params: { element_name: 'rejected', variables: {} } });
       expect(unsafe).not.toMatchObject({ success: true, data: { success: true } });
-      const review = await handler.handleRead({ operation: 'validate_element', params: { ...params, strict: true } });
-      expect(review).toMatchObject({ data: { content: [{ text: expect.stringContaining(rules) }] } });
-      expect(review).toMatchObject({ data: { content: [{ text: expect.stringContaining('Status: Invalid') }] } });
+      const review = await validationReport(type, 'good', true);
+      expect(review).toContain(rules);
+      expect(review).toContain('Status: Invalid');
     }
     const details = await handler.handleRead({ operation: 'get_element_details', params });
     expect(details).toMatchObject({ success: true, data: { content: [{ text: expect.stringContaining(rules) }] } });
@@ -60,6 +69,61 @@ variables:
     expect(listing).toMatchObject({ success: true, data: { complete: false, failures: expect.arrayContaining([
       expect.objectContaining({ reference: 'broken.md' }), expect.objectContaining({ reference: 'rejected.md' }),
     ]) } });
+  });
+
+  it('reports both variable mismatches and the table hazard on a stored template', async () => {
+    await writeFile(path.join(env.testDir, 'templates', 'review.md'), `---
+name: review
+description: Verification table
+instructions: Check the evidence.
+variables:
+  - { name: commands, type: string, description: List of commands }
+  - { name: unused, type: string, required: true }
+examples:
+  - { title: Example, variables: { unrelated: value } }
+---
+| Check | Result |
+| --- | --- |
+| Run {{commands}} | {{undeclared}} |`);
+    const standard = await validationReport('template', 'review', false);
+    expect(standard).toContain('Status: Invalid');
+    expect(standard).toContain("undefined variable 'undeclared'");
+    expect(standard).toContain("Required variable 'unused'");
+    expect(standard).toContain('Markdown table cell');
+    expect(standard).toContain('Check the evidence.');
+    expect(standard).toContain('Errors (2)');
+    const strict = await validationReport('template', 'review', true);
+    expect(strict).toContain('Errors (3)');
+    expect(strict).toContain('worked example');
+  });
+
+  it('checks actual portfolio wiring without counting reference material as persona instructions', async () => {
+    const write = (pathName: string, source: string) => writeFile(path.join(env.testDir, pathName + '.md'), source);
+    await write('personas/author', '---\nname: author\ndescription: Writer\n---\nWrite the report.');
+    await write('personas/observer', '---\nname: observer\ndescription: Reviewer\ninstructions: ""\n---\nReference data only.');
+    await write('personas/editor', '---\nname: editor\ndescription: Editor\nformat_version: v2\ninstructions: ""\n---\nEditorial notes.');
+    await write('ensembles/review', `---
+name: review
+description: Independent review
+activationStrategy: sequential
+conflictResolution: last-write
+elements:
+  - { element_name: author, element_type: persona, role: primary, priority: 100, activation: always }
+  - { element_name: observer, element_type: persona, role: monitor, priority: 98, activation: always }
+  - { element_name: editor, element_type: persona, role: support, priority: 90, activation: conditional }
+  - { element_name: missing, element_type: skill, role: support, priority: 80, activation: always }
+  - { element_name: missing-core, element_type: skill, role: core, priority: 70, activation: always }
+---
+Check results.`);
+    const review = await validationReport('ensemble', 'review', true);
+    expect(review).toContain('Status: Invalid');
+    expect(review).toContain('conflictResolution: priority');
+    expect(review).toContain('always-active personas');
+    expect(review).toContain('outranks core');
+    expect(review).toContain('Missing member');
+    expect(review).toContain("Empty instructions for persona 'observer'");
+    expect(review).toContain("Empty instructions for persona 'editor'");
+    expect(review).not.toContain("Empty instructions for persona 'author'");
   });
 
   it('persists provenance and skill parameters from create_element', async () => {

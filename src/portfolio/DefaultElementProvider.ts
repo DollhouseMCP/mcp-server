@@ -13,11 +13,13 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { logger } from '../utils/logger.js';
+import { prepareStoredMemory } from '../elements/memories/storedMemoryValues.js';
 import { ElementType } from './types.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { readFrontmatter } from '../security/readFrontmatter.js';
 import { SecureYamlParser } from '../security/secureYamlParser.js';
+import { admitStoredCopy } from '../elements/base/definitionAdmission.js';
 import type { DefinitionAdmission } from '../elements/base/ElementLoader.js';
 import { createExclusiveBytes, IFileOperationsService, isAbsentKindError, directoryExists } from '../services/FileOperationsService.js';
 import { ContentValidator } from '../security/contentValidator.js';
@@ -1035,9 +1037,10 @@ export class DefaultElementProvider {
       let checking = false;
       try {
         if (!snapshot) {
-          const bytes = await this.readSnapshot(sourcePath);
+          const original = await this.readSnapshot(sourcePath);
           checking = true;
-          await admit(type, bytes.toString(), reference, {});
+          const bytes = defaultSourceBytes(type, original);
+          await admitStoredCopy(admit, type, bytes.toString(), reference);
           snapshot = { bytes, checksum: createHash(FILE_CONSTANTS.CHECKSUM_ALGORITHM).update(bytes).digest('hex') };
           checking = false;
         }
@@ -1219,4 +1222,8 @@ export class DefaultElementProvider {
       logger.info('[DefaultElementProvider] No new elements to copy - portfolio may already have content');
     }
   }
+}
+
+function defaultSourceBytes(type: ElementType, original: Buffer): Buffer {
+  return type === ElementType.MEMORY ? Buffer.from(prepareStoredMemory(original.toString())) : original;
 }

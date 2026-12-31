@@ -44,7 +44,7 @@ export function assertNumericReadFidelity(token: string, value: unknown, integer
 }
 
 /** Private per-parse types preserve pinned resolution, including explicit tags. */
-export function numericReadFidelitySchema(): yaml.Schema {
+export function numericReadFidelitySchema(legacy?: Map<object, number>): yaml.Schema {
   // js-yaml exports these pinned types; its declaration package omits `types`.
   const types = (yaml as typeof yaml & { types: { int: yaml.Type; float: yaml.Type } }).types;
   const wrap = (type: yaml.Type, tag: string, integer: boolean): yaml.Type => new yaml.Type(tag, {
@@ -53,6 +53,11 @@ export function numericReadFidelitySchema(): yaml.Schema {
     construct: scalar => {
       if (typeof scalar !== 'string' || scalar.length > MAX_NUMERIC_SCALAR_UNITS) refuse();
       const value: unknown = type.construct(scalar);
+      if (legacy && typeof value === 'number' && !Number.isFinite(value) && /^[+-]?\.(?:nan|inf)$/iu.test(scalar)) {
+        const marker = Object.freeze({});
+        legacy.set(marker, value);
+        return marker;
+      }
       assertNumericReadFidelity(scalar, value, integer);
       return value;
     },
@@ -67,4 +72,38 @@ export function assertJsonNumericReadFidelity(json: string): void {
   const outsideStrings = json.replace(/"(?:\\.|[^"\\])*"/gu, '""');
   const numbers = outsideStrings.matchAll(/-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/gu);
   for (const [token] of numbers) assertNumericReadFidelity(token, Number(token));
+}
+
+/** A legacy scalar is admissible only once, at an exact memory configuration path. */
+export function restoreStoredNumbers(root: Record<string, unknown>, markers: Map<object, number>): void {
+  const seen = new Set<object>();
+  const fields = root.metadata ?? root;
+  const policy = (fields as Record<string, unknown>).retention_policy;
+  const extensions = root.extensions;
+  function visit(node: object): void {
+    if (seen.has(node)) refuse();
+    seen.add(node);
+    for (const [key, value] of Object.entries(node)) {
+      if (!value || typeof value !== 'object') continue;
+      if (seen.has(value)) refuse();
+      if (!markers.has(value)) {
+        visit(value);
+        continue;
+      }
+      const allowed = (node === fields && ['maxEntries','retentionDays','priority'].includes(key)) ||
+        (node === policy && key === 'default') ||
+        (node === extensions && ['maxEntries','retentionDays'].includes(key));
+      if (!allowed) refuse();
+      seen.add(value);
+      (node as Record<string, unknown>)[key] = markers.get(value);
+      markers.delete(value);
+    }
+  }
+  visit(root);
+  if (markers.size) refuse();
+  if (extensions && typeof extensions === 'object') {
+    for (const [key, value] of Object.entries(extensions)) {
+      if (typeof value === 'number' && !Number.isFinite(value) && !Object.is(value, (fields as Record<string, unknown>)[key])) refuse();
+    }
+  }
 }

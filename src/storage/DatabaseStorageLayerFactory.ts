@@ -95,8 +95,8 @@ export class DatabaseStorageLayerFactory implements IStorageLayerFactory {
     const manager = new MemoryManager({ ...deps, storageLayerFactory: {
       createForElement: (type, options) => type === ElementType.MEMORY ? layer : this.createForElement(type, options),
     } }, adapter);
-    if (getAttribution) layer.bindGuardedReadFidelity((content, locator, name) =>
-      manager.assertGuardedReadFidelity(content, locator, name));
+    if (getAttribution) layer.bindGuardedReadFidelity((content, locator, name, stored) =>
+      manager.assertGuardedReadFidelity(content, locator, name, stored));
     return {
       manager,
       close: () => boot.close(),

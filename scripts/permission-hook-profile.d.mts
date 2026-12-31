@@ -16,6 +16,7 @@ export function validateHookInstallationId(value: unknown): string;
 export function validateHookProfile(value: unknown): HookTargetProfile;
 export function validateRemoteHookEndpoint(value: unknown): string;
 export function readHookProfile(runDir: string, platform?: string): Promise<HookTargetProfile | null>;
+export function claimCompactRecovery(runDir: string, sessionKey: string, boundary: string, revision: string): Promise<boolean>;
 export function ensureHookProfile(runDir: string, platform?: string): Promise<HookTargetProfile>;
 export function localHookCurlConfig(profile: HookTargetProfile): string;
 export function updateHookProfile(runDir: string, platform: string, update: (current: HookTargetProfile) => HookTargetProfile): Promise<HookTargetProfile>;

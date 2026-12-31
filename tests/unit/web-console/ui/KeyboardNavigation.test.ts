@@ -3,7 +3,7 @@ import { JSDOM } from 'jsdom';
 
 import { bindDialogKeys, nextIndex, shortcutAllowed } from '../../../../src/web-console/ui/keyboard-nav.js';
 import { init as initLogs } from '../../../../src/web-console/ui/logs.js';
-import { init as initPortfolio } from '../../../../src/web-console/ui/portfolio.js';
+import { createPortfolioAuthoring } from '../../../../src/web-console/ui/portfolio-authoring.js';
 
 const CURRENT_LOG = '.log-entry[tabindex="0"]';
 const CURRENT_CARD = '.element-card[tabindex="0"]';
@@ -162,41 +162,79 @@ describe('console keyboard navigation', () => {
     expect(element(CURRENT_LOG).dataset.entryId).toBe('new');
   });
 
-  it('preserves card identity across hydration, detail paging and editing, without hijacking actions', async () => {
-    const elements = ['Alpha', 'Beta', 'Gamma'].map(name => ({ type: 'skills', name, tags: [] }));
-    let finishHydration!: () => void;
-    const hydration = new Promise<void>(resolve => { finishHydration = resolve; });
-    let reads = 0;
-    jest.spyOn(globalThis, 'fetch').mockImplementation(async url => {
-      if (String(url).endsWith('/elements')) return Response.json({ elements });
-      if (++reads <= elements.length) await hydration;
-      return Response.json({ metadata: { description: 'Loaded' }, content: 'Text' }, { headers: { etag: '"v1"' } });
+  it('preserves card identity across list refresh, detail paging, editing and search without hijacking actions', async () => {
+    // Capture the real refresh callback while keeping the editor and its focus handling intact.
+    let refresh!: () => Promise<void>;
+    const captureRefresh: typeof createPortfolioAuthoring = options => {
+      refresh = options.refresh;
+      return createPortfolioAuthoring(options);
+    };
+    jest.unstable_mockModule('../../../../src/web-console/ui/portfolio-authoring.js', () => ({
+      createPortfolioAuthoring: captureRefresh,
+    }));
+    const { init: initPortfolio } = await import('../../../../src/web-console/ui/portfolio.js');
+
+    const list = '/api/v1/me/portfolio/elements';
+    const skill = (name: string) => ({ type: 'skills', name, description: `${name} summary`, tags: [] });
+    const elements = ['Alpha', 'Beta', 'Gamma'].map(skill);
+    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+      if (url === list) return Response.json({ elements });
+      return Response.json({ metadata: { description: 'Details' }, content: 'Text' }, { headers: { etag: '"v1"' } });
     });
+    const requests = () => fetch.mock.calls.map(([url]) => url);
+
     await initPortfolio(element('main'), { hasRoute: (method: string) => method === 'PATCH' });
+    expect(requests()).toEqual([list]);
+    expect(Array.from(doc.querySelectorAll('.card-description'), node => node.textContent))
+      .toEqual(['Alpha summary', 'Beta summary', 'Gamma summary']);
     element(CURRENT_CARD).focus();
     press('j');
-    expect(element(CURRENT_CARD).dataset.name).toBe('Beta');
-    finishHydration();
-    await new Promise(resolve => setTimeout(resolve, 0));
     const opener = element(CURRENT_CARD);
-    expect(opener.textContent).toContain('Loaded');
+    expect(opener.dataset.name).toBe('Beta');
     expect(doc.activeElement).toBe(opener);
-    press('Enter');
+
+    const blur = jest.fn();
+    opener.addEventListener('blur', blur);
+    elements[1].description = 'Loaded';
+    elements.unshift(skill('Aardvark'));
+    await refresh();
+    expect(requests()).toEqual([list, list]);
+    expect(doc.querySelectorAll('.element-card')[2]).toBe(opener);
+    expect(element(CURRENT_CARD)).toBe(opener);
+    expect(opener.textContent).toContain('Loaded');
+    expect(blur).not.toHaveBeenCalled();
+    expect(doc.activeElement).toBe(opener);
+
+    expect(press('Enter')).toBe(true);
+    expect(element('#pf-modal-title').textContent).toBe('Beta');
+    expect(doc.activeElement).toBe(element('#pf-modal-body'));
     element('[data-act="next"]').click();
+    expect(element('#pf-modal-title').textContent).toBe('Gamma');
+    expect(doc.activeElement).toBe(element('#pf-modal-body'));
+    expect(requests()).toEqual([list, list, `${list}/skills/Beta`, `${list}/skills/Gamma`]);
     element('#pf-modal').dispatchEvent(new dom.window.Event('cancel', { cancelable: true }));
+    expect(element('#pf-modal').hasAttribute('open')).toBe(false);
+    expect(element(CURRENT_CARD)).toBe(opener);
     expect(doc.activeElement).toBe(opener);
     expect(doc.body.classList.contains('modal-open')).toBe(false);
+
     const edit = element(`${CURRENT_CARD} [data-action="edit"]`);
     edit.focus();
     expect(press('Enter')).toBe(false);
+    expect(press(' ')).toBe(false);
     edit.click();
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(element('[data-portfolio-authoring]').hidden).toBe(false);
+    expect(doc.activeElement).toBe(element('[data-portfolio-authoring] [name="name"]'));
     press('Escape');
+    expect(element('[data-portfolio-authoring]').hidden).toBe(true);
+    expect(element(CURRENT_CARD)).toBe(opener);
     expect(doc.activeElement).toBe(edit);
+
     press('/');
     expect(doc.activeElement).toBe(element(SEARCH));
     press('Escape');
+    expect(element(CURRENT_CARD)).toBe(opener);
     expect(doc.activeElement).toBe(edit);
   });
 });

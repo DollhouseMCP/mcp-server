@@ -15,7 +15,8 @@ import { ElementCreateConflict } from './ElementCreateConflict.js';
 import { createHash } from 'node:crypto';
 import { eq, and, gt, lt, sql, desc, inArray, arrayOverlaps } from 'drizzle-orm';
 import type { DatabaseInstance } from '../database/connection.js';
-import { withUserContext, withUserRead } from '../database/rls.js';
+import { withUserContext } from '../database/rls.js';
+import { withElementRead } from './PolicyReadTransaction.js';
 import { requireDatabaseMemoryWriteAuthority, requireDatabaseMemoryCommittedWriteAuthority, type DatabaseMemoryWriteAuthority } from './DatabaseMemoryAdmissionGate.js';
 import { elements } from '../database/schema/elements.js';
 import { memoryEntries } from '../database/schema/memories.js';
@@ -25,7 +26,7 @@ import { MemoryMetadataExtractor, MemoryMetadataExtractionError } from './Memory
 import { SecureYamlParser } from '../security/secureYamlParser.js';
 import { DEFAULT_MEMORY_NAME, MEMORY_CONSTANTS } from '../elements/memories/constants.js';
 import { validateMemoryControlFields } from '../elements/memories/memoryYamlValidation.js';
-import { AbstractDatabaseStorageLayer } from './AbstractDatabaseStorageLayer.js';
+import { AbstractDatabaseStorageLayer, type DatabaseSummaryRow } from './AbstractDatabaseStorageLayer.js';
 import { logger } from '../utils/logger.js';
 import type { ElementIndexEntry } from './types.js';
 import { importDateColumns } from './importDates.js';
@@ -52,6 +53,7 @@ const ENTRY_FIELD_LIMITS = [
 const CANDIDATE_VALUE_SQLSTATES = new Set(['22001', '22007', '22008', '22021', '22P05']);
 
 interface ExpectedHeadWrite {
+  readonly content?: string;
   readonly token: MemoryHeadToken;
   readonly revision: bigint;
 }
@@ -98,7 +100,7 @@ export interface PreparedDatabaseMemoryHeadWrite {
 }
 
 export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer implements IMemoryHeadStore {
-  private guardedReadCheck?: (content: string, locator: string, name: string) => Promise<void>;
+  private guardedReadCheck?: (content: string, locator: string, name: string, stored?: boolean) => Promise<void>;
   constructor(db: DatabaseInstance, getCurrentUserId: UserIdResolver,
     private readonly legacyMutationGuard?: DatabaseMemoryLegacyMutationGuard,
     private readonly writeAdmission: ElementWriteAdmissionProvider = NOOP_ELEMENT_WRITE_ADMISSION_PROVIDER) {
@@ -111,7 +113,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
   }
 
   /** Actual durable factory installs this once, before exposing its manager. */
-  bindGuardedReadFidelity(check: (content: string, locator: string, name: string) => Promise<void>): void {
+  bindGuardedReadFidelity(check: (content: string, locator: string, name: string, stored?: boolean) => Promise<void>): void {
     if (this.guardedReadCheck || typeof check !== 'function') throw new Error('Guarded read predicate binding is invalid');
     this.guardedReadCheck = check;
   }
@@ -121,22 +123,13 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     await this.guardedReadCheck(content, locator, name);
   }
 
-  /**
-   * Override to add totalEntries count from memory_entries table.
-   */
+  protected override validateSummarySource(content: string, reference: string): void {
+    MemoryMetadataExtractor.extractMetadata(content, reference, DEFAULT_MEMORY_NAME, true);
+  }
+
+  /** Override to add totalEntries count from memory_entries table. */
   protected override async mapRowsToSummaries(
-    rows: Array<{
-      id: string;
-      name: string;
-      description: string | null;
-      version: string | null;
-      author: string | null;
-      updatedAt: Date;
-      byteSize: number;
-      autoLoad: boolean | null;
-      priority: number | null;
-      memoryType: string | null;
-    }>,
+    rows: DatabaseSummaryRow[],
     tagsByElementId: Map<string, string[]>,
     tx: DrizzleTx,
   ): Promise<ElementIndexEntry[]> {
@@ -149,7 +142,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
             count: sql<number>`count(*)::int`,
           })
           .from(memoryEntries)
-          .where(inArray(memoryEntries.memoryId, elementIds))
+          .where(and(eq(memoryEntries.userId, this.userId), inArray(memoryEntries.memoryId, elementIds)))
           .groupBy(memoryEntries.memoryId)
       : [];
 
@@ -158,20 +151,9 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
       countByMemoryId.set(c.memoryId, c.count);
     }
 
-    return rows.map((row): ElementIndexEntry => ({
-      filePath: row.id,
-      name: row.name,
-      description: row.description ?? '',
-      version: row.version ?? '1.0.0',
-      author: row.author ?? '',
-      tags: tagsByElementId.get(row.id) ?? [],
-      mtimeMs: row.updatedAt.getTime(),
-      sizeBytes: row.byteSize,
-      autoLoad: row.autoLoad ?? undefined,
-      priority: row.priority ?? undefined,
-      memoryType: row.memoryType ?? undefined,
-      totalEntries: countByMemoryId.get(row.id) ?? 0,
-    }));
+    const summaries = await super.mapRowsToSummaries(rows, tagsByElementId, tx);
+    for (const summary of summaries) summary.totalEntries = countByMemoryId.get(summary.filePath) ?? 0;
+    return summaries;
   }
 
   // ── IWritableStorageLayer ─────────────────────────────────────────
@@ -186,7 +168,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     // Content and token come from one row in one RLS-scoped SELECT. A later
     // identity probe would allow the content and revision to describe different
     // writes, which is unsafe for a conditional whole-head save.
-    const rows = await withUserRead(this.db, userId, tx => tx
+    const rows = await withElementRead(this.db, userId, tx => tx
       .select({
         id: elements.id,
         name: elements.name,
@@ -275,7 +257,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
   async prepareHeadWriteInAdmission(
     authority: DatabaseMemoryWriteAuthority, expected: MemoryHeadToken, nextName: string,
     content: string, metadata: ElementWriteMetadata,
-    admission: PreparedElementWriteAdmission | null,
+    admission: PreparedElementWriteAdmission | null, capturedContent?: string,
   ): Promise<PreparedDatabaseMemoryHeadWrite> {
     const userId = this.userId;
     const tx = requireDatabaseMemoryWriteAuthority(authority, this, userId);
@@ -286,7 +268,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
       throw this.createInvalidHeadError('Memory head YAML must be non-empty');
     }
     const inputMetadata = { ...metadata, tags: [...metadata.tags] };
-    const expectedHead = { token, revision };
+    const expectedHead = { token, revision, content: capturedContent };
     let prepared: ReturnType<DatabaseMemoryStorageLayer['prepareMemoryContent']>;
     let saved: { id: string; revision?: bigint };
     try {
@@ -341,6 +323,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     const admission = await this.runPreWriteCheck(options, () => this.writeAdmission().prepare(userId));
     const prepared = this.prepareMemoryContent(userId, name, content, metadata, options, expectedHead, admission);
     const saved = await this.withLegacyMutation(userId, prepared.write);
+    this.checkSummarySource(userId, saved.id, content, prepared.contentHash);
     this.publishMemoryContent(userId, prepared.elementName, saved, expectedHead);
     return saved;
   }
@@ -389,6 +372,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
         autoLoad: extracted.autoLoad ?? null,
         priority: extracted.priority ?? null,
       };
+      if (expectedHead?.content !== undefined) await this.verifyCapturedHead(tx, expectedHead, userId);
       const rows = await this.writeElementRow(tx, values, options, userId, expectedHead);
 
       const row = rows.at(0);
@@ -428,7 +412,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
       }
       return { id: row.id, revision };
     };
-    return { elementName, write };
+    return { elementName, contentHash, write };
   }
 
   private publishMemoryContent(userId: string, elementName: string,
@@ -443,6 +427,26 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
       `Memory persisted to database: ${elementName}`,
       { elementId: saved.id, name: elementName });
 
+  }
+
+  /** Acquire the owner lock only after principal quota admission. */
+  private async verifyCapturedHead(tx: DrizzleTx, expected: ExpectedHeadWrite, userId: string): Promise<void> {
+    const {token, revision, content} = expected;
+    const [row] = await tx.select({raw: elements.rawContent}).from(elements).where(and(
+      eq(elements.userId, userId), eq(elements.id, token.ownerId), eq(elements.elementType, 'memories'),
+      eq(elements.name, token.name), eq(elements.storageRevision, revision),
+    )).for('update');
+    if (!row || row.raw !== content) throw this.createStaleWriteError(token.name, token.ownerId);
+    if (!this.guardedReadCheck) return;
+    const checkpoint = () => {
+      if (userId !== this.userId) throw this.createInvalidHeadError('Memory owner changed');
+    };
+    const observed = await new DatabaseMemoryReconciliationInspector(this.db, () => this.userId)
+      .inspectGuardedReadInTransaction(tx, {userId, memoryId: token.ownerId}, checkpoint, true);
+    if (observed.inspection.status !== 'equivalent' || observed.inspection.diagnosticsTruncated ||
+        observed.rawContent !== content) throw this.createInvalidHeadError('Stored memory read fidelity refused');
+    await this.guardedReadCheck(row.raw, token.ownerId, token.name, true);
+    checkpoint();
   }
 
   private async writeElementRow(
@@ -633,7 +637,7 @@ export class DatabaseMemoryStorageLayer extends AbstractDatabaseStorageLayer imp
     memoryElementId: string,
     options?: MemoryEntryQueryOptions,
   ): Promise<MemoryEntryData[]> {
-    return withUserRead(this.db, this.userId, async (tx) => {
+    return withElementRead(this.db, this.userId, async (tx) => {
       // Defense-in-depth: include userId in WHERE even though RLS enforces it,
       // so the query is correct under any misconfigured session context.
       const conditions = [

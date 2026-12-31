@@ -11,6 +11,7 @@
  */
 
 import { Template } from '../elements/templates/Template.js';
+import { VARIABLE_PATTERN } from '../elements/templates/templateLints.js';
 import { TemplateManager } from '../elements/templates/TemplateManager.js';
 import { logger } from '../utils/logger.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
@@ -215,7 +216,7 @@ export class TemplateRenderer {
    * (#1896)
    */
   private detectUnsubstituted(templateName: string, rendered: string): string[] | undefined {
-    const unsubstituted = [...rendered.matchAll(/\{\{\s*([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*\}\}/g)]
+    const unsubstituted = [...rendered.matchAll(VARIABLE_PATTERN)]
       .map(m => m[1]);
     if (unsubstituted.length === 0) return undefined;
     const msg = `${unsubstituted.length} placeholder(s) were not substituted: ${unsubstituted.join(', ')}`;

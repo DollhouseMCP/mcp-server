@@ -42,10 +42,12 @@ export function bootstrapHostedHooks(options: {
   const registry = options.container.hasRegistration('SessionContainerRegistry')
     ? options.container.resolve<SessionContainerRegistry>('SessionContainerRegistry') : undefined;
   const policy = new CanonicalHostedHookPolicyReader({ ...options,
+    storageDb: options.container.hasRegistration('DatabaseInstance')
+      ? options.container.resolve<DatabaseInstance>('DatabaseInstance') : options.db,
     withContext: (userId, sessionId, work) => {
       const tracker = options.container.resolve<ContextTracker>('ContextTracker');
       return tracker.runAsync(tracker.createSessionContext('llm-request', {
-      userId, sessionId, tenantId: userId, transport: 'http', createdAt: Date.now(), roles: [],
+        userId, sessionId, tenantId: userId, transport: 'http', createdAt: Date.now(), roles: [],
       }, { source: 'hosted-hook' }), work);
     },
     livePolicy: async (userId, sessionId) => {

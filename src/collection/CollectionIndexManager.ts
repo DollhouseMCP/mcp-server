@@ -11,7 +11,7 @@
  */
 
 import * as path from 'path';
-import { CollectionIndex } from '../types/collection';
+import type { CollectionIndex } from '../types/collection.js';
 import { logger } from '../utils/logger.js';
 import { IFileOperationsService } from '../services/FileOperationsService.js';
 import { resolveDataDirectory } from '../paths/resolveDataDirectory.js';

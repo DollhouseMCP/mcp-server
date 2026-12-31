@@ -231,8 +231,9 @@ function element(type: string, name: string, content: string): PortfolioElement 
 }
 
 function summary(item: PortfolioElement) {
-  const { metadata: _metadata, content: _content, ...value } = item;
-  return value;
+  const { metadata, content: _content, ...value } = item;
+  return { ...value, description: metadata.description, author: metadata.author, category: metadata.category,
+    element_version: metadata.version };
 }
 
 function counts(elements: PortfolioElement[]) {

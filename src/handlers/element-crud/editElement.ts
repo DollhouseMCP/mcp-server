@@ -11,14 +11,15 @@ import { requestRepresentations, suppliedRequestFieldValue } from '../../service
 import { elementUpdateErrorMessage, findElementUpdateTarget } from './elementUpdateErrors.js';
 import type { BaseElementManager, ElementUpdateTarget } from '../../elements/base/BaseElementManager.js';
 import { ElementType } from '../../portfolio/PortfolioManager.js';
+import { Memory } from '../../elements/memories/Memory.js';
 import { Ensemble } from '../../elements/ensembles/Ensemble.js';
 import { ENSEMBLE_PATTERNS } from '../../elements/ensembles/constants.js';
 import type { EnsembleElementInput } from '../../elements/ensembles/types.js';
 import { rewriteMemberDependencies } from '../../utils/elementTypeResolver.js';
 import { visitSequentially } from '../../utils/visitSequentially.js';
 import type { ElementCrudContext } from './types.js';
+import { appendMemoryPriorityWarning, earlyMemoryWarning, deferMemorySettings, withoutMemorySettings, overlayMemoryRequest, assertMemoryValues, editedMemoryMirrors, memoryRequestPatch } from '../../elements/memories/memoryValues.js';
 import { generateMemoryId } from '../../elements/memories/utils.js';
-import { MEMORY_CONSTANTS } from '../../elements/memories/constants.js';
 import { logger } from '../../utils/logger.js';
 import { BaseElement, normalizeVersion } from '../../elements/BaseElement.js';
 import { ValidationService, type ValidationFieldType } from '../../services/validation/ValidationService.js';
@@ -136,8 +137,6 @@ const FIELD_TYPE_RULES: Partial<Record<string, {
   autonomy: { expected: 'object', check: (v) => typeof v === 'object' && v !== null && !Array.isArray(v), elementTypes: [ElementType.AGENT] },
   resilience: { expected: 'object', check: (v) => typeof v === 'object' && v !== null && !Array.isArray(v), elementTypes: [ElementType.AGENT] },
   gatekeeper: { expected: 'object', check: (v) => typeof v === 'object' && v !== null && !Array.isArray(v) },
-  retentionPolicy: { expected: 'object', check: (v) => typeof v === 'object' && v !== null && !Array.isArray(v), elementTypes: [ElementType.MEMORY] },
-  retention_policy: { expected: 'object', check: (v) => typeof v === 'object' && v !== null && !Array.isArray(v), elementTypes: [ElementType.MEMORY] },
 
   // String fields
   // Issue #724: systemPrompt was missing from field type rules.
@@ -155,9 +154,8 @@ const FIELD_TYPE_RULES: Partial<Record<string, {
   tone: { expected: 'string', check: (v) => typeof v === 'string' },
 
   // Number fields
-  maxEntries: { expected: 'number', check: (v) => typeof v === 'number', elementTypes: [ElementType.MEMORY] },
-  max_entries: { expected: 'number', check: (v) => typeof v === 'number', elementTypes: [ElementType.MEMORY] },
-  priority: { expected: 'number', check: (v) => typeof v === 'number' },
+  priority: { expected: 'number', check: (v) => typeof v === 'number',
+    elementTypes: Object.values(ElementType).filter(type => type !== ElementType.MEMORY) },
 };
 
 function getFieldTypeRule(key: string) {
@@ -663,7 +661,6 @@ function validateEditInput(input: Record<string, unknown>, normalizedType: Eleme
         `Memory content cannot be modified via edit_element. Memory uses an append-only architecture. ` +
         `Use the 'addEntry' operation to add new entries to this memory.`);
     }
-    validateMemoryOnFullEditInput(input);
   }
   refuseEditIssues(records.flatMap(({record, prefix}) => validateFieldTypes(record, normalizedType, prefix)), 'Field type validation failed:');
   for (const {record, prefix} of records) {
@@ -689,17 +686,8 @@ function validateEditStringFields(input: Record<string, unknown>, validator: Val
   }
 }
 
-function validateMemoryOnFullEditInput(input: Record<string, unknown>): void {
-  const allowed = MEMORY_CONSTANTS.ON_FULL_POLICIES as readonly string[];
-  for (const {record, prefix} of editInputRecords(input)) {
-    if (Object.hasOwn(record, 'on_full')) refuseEdit(`${prefix}on_full`,
-      "Use 'onFull' when editing a memory policy; choose 'error' or 'evict_oldest'.");
-    if (Object.hasOwn(record, 'onFull') && !allowed.includes(record.onFull as string)) refuseEdit(`${prefix}onFull`,
-      "Invalid onFull policy: use 'error' or 'evict_oldest'.");
-  }
-}
-
 interface EditUpdatePlan {
+  memoryPatch?: Record<string, unknown>;
   updateObject: Record<string, unknown>;
   unrecognizedFieldWarnings: string[];
   collectionWarnings: string[];
@@ -900,17 +888,29 @@ async function prepareEditTarget(
 
 async function prepareEditPlan(candidate: any, input: Record<string, unknown>, normalizedType: ElementType, name: string,
   context: ElementCrudContext, manager: ElementManagerWithPersistence<any>, {warnings, reference}: {warnings: string[]; reference: string}): Promise<{error?: string; plan?: EditUpdatePlan}> {
+  if (normalizedType === ElementType.MEMORY) input = structuredClone(input);
   await validateEditRequestInput(manager, candidate, input, normalizedType, context, warnings);
+  const patch = normalizedType === ElementType.MEMORY ? memoryRequestPatch(
+    ...editInputRecords(input).map(({record: fields, prefix}) => ({fields, prefix, before: candidate.metadata}))) : undefined;
   const textIssues: {path: string; message: string}[] = [];
   const textError = normalizeEditText(input, normalizedType, textIssues);
   if (textError) throw new ElementRequestValidationError([textError], textIssues);
 
   const plan = await buildElementUpdate(input, normalizedType, name, candidate, context);
+  if (patch) {
+    const metadata = withoutMemorySettings(ensureUpdateMetadata(plan.updateObject));
+    overlayMemoryRequest(metadata, patch);
+    plan.updateObject.metadata = metadata;
+    plan.memoryPatch = patch;
+  }
   if (plan.error) return { error: plan.error };
   const planError = validateEditPlan(candidate, plan, input, normalizedType);
   if (planError) return { error: planError };
   const prepared = await prepareEditCandidate(candidate, plan, input, normalizedType, context);
   await preflightPreparedFields(candidate, prepared, plan, input, manager, reference);
+  if (patch && editInputRecords(input).some(({record}) => Object.hasOwn(record, 'autoLoad') || Object.hasOwn(record, 'priority'))) {
+    appendMemoryPriorityWarning(prepared.metadata, warnings);
+  }
   return {plan};
 }
 
@@ -964,7 +964,7 @@ function detachedEditCandidate(element: any) {
 async function prepareEditCandidate(element: any, plan: EditUpdatePlan, input: Record<string, unknown>,
   type: ElementType, context: ElementCrudContext) {
   const candidate = detachedEditCandidate(element);
-  applyMergedElementUpdate(candidate, plan.updateObject, type);
+  applyMergedElementUpdate(candidate, plan.updateObject, type, plan.memoryPatch);
   if (!(element instanceof Ensemble) || !hasEnsembleElementsUpdate(input)) return candidate;
   // Resolve storage-backed references separately from the pure member parser.
   if (Array.isArray(candidate.metadata.elements)) {
@@ -1005,14 +1005,17 @@ async function validateEditRequestInput(
     // Only the explicit MCP version is stringified by applyEditVersion at publication.
     const storedChanges = typeof input.version === 'number' && changes.version === input.version
       ? {...changes, version: String(input.version)} : changes;
-    const validation = prepareEditFields
-      ? await manager.validateEditRequest(element, storedChanges, {prepareEditFields})
+    const project = type === ElementType.MEMORY ? deferMemorySettings : prepareEditFields;
+    const validation = project
+      ? await manager.validateEditRequest(element, storedChanges, {prepareEditFields: project})
       : await manager.validateEditRequest(element, storedChanges);
     if (!validation.isValid) {
       const issues = validation.issues?.flatMap(issue => suppliedEditIssuePaths(issue.path, changes, topLevel, nested).map(path => ({...issue, path})));
       throw new ElementRequestValidationError(validation.errors, issues);
     }
-    warnings.push(...validation.warnings.filter(message => !warnings.includes(message)));
+    // Each representation can pair a change with an echo. Check this dependency on the prepared edit.
+    warnings.push(...validation.warnings.filter(message =>
+      !(type === ElementType.MEMORY && message === earlyMemoryWarning) && !warnings.includes(message)));
   });
 }
 
@@ -1035,10 +1038,17 @@ function validateEditPlan(element: any, plan: EditUpdatePlan, input: Record<stri
   return undefined;
 }
 
+function updateEditedMemoryState(element: unknown, patch: Record<string, unknown>): void {
+  if (!(element instanceof BaseElement)) return;
+  if (element instanceof Memory) element.applyEditedConfiguration(patch);
+  const authored = element.persistedExtensionFields().extensions;
+  if (authored) element.importDefinitionExtensions(editedMemoryMirrors(authored, patch));
+}
+
 function applyMergedElementUpdate(
   element: any,
   updateObject: Record<string, unknown>,
-  type: ElementType,
+  type: ElementType, memoryPatch?: Record<string, unknown>,
 ): string | undefined {
   const mergedData = mergeElementChanges(element, updateObject);
   for (const [key, value] of Object.entries(mergedData)) {
@@ -1058,8 +1068,41 @@ function applyMergedElementUpdate(
       mergedData.metadata as Record<string, unknown>
     );
   }
+  const patch = updateObject.metadata as Record<string, unknown> | undefined;
+  if (memoryPatch) {
+    assertMemoryValues(memoryPatch, 'edit');
+    overlayMemoryRequest(element.metadata, memoryPatch);
+    updateEditedMemoryState(element, memoryPatch);
+  }
+  if (patch && type === ElementType.ENSEMBLE) repairEnsembleLimits(element.metadata, patch);
   syncEditedDefinitionState(element, updateObject, type);
   return undefined;
+}
+
+function singleLimit(key: string, values: unknown[]): unknown {
+  const supplied = values.filter(value => value !== undefined);
+  if (supplied.some(value => !Object.is(value, supplied[0]))) refuseEdit(key, 'Conflicting values for ' + key);
+  return supplied[0];
+}
+
+function repairEnsembleLimits(metadata: Record<string, unknown>, patch: Record<string, unknown>): void {
+  const depth = singleLimit('maxNestingDepth', [patch.maxNestingDepth, patch.max_nesting_depth]);
+  if (depth !== undefined) {
+    metadata.maxNestingDepth = depth;
+    delete metadata.max_nesting_depth;
+  }
+  const sources = [patch.resourceLimits, patch.resource_limits].filter(
+    (value): value is Record<string, unknown> => !!value && typeof value === 'object');
+  if (!sources.length) return;
+  const merged: Record<string, unknown> = Object.assign({}, metadata.resourceLimits, ...sources);
+  for (const [alias, key] of [['max_memory_mb','maxMemoryMb'], ['max_execution_time_ms','maxExecutionTimeMs']]) {
+    const supplied = singleLimit('resourceLimits.' + key, sources.flatMap(source => [source[alias], source[key]]));
+    if (supplied !== undefined) merged[key] = supplied;
+    delete merged[alias];
+  }
+  delete metadata.resource_limits;
+  metadata.resourceLimits = merged;
+  patch.resourceLimits = merged;
 }
 
 function syncEditedDefinitionState(element: any, updateObject: Record<string, unknown>, type: ElementType): void {
@@ -1206,7 +1249,7 @@ export async function editElement(
   logUnknownEditProperties(normalizedType, name, unknownPropertyWarnings);
 
   if (!updatePlan) throw new Error('Edit plan missing after successful admission');
-  applyMergedElementUpdate(element, updatePlan.updateObject, normalizedType);
+  applyMergedElementUpdate(element, updatePlan.updateObject, normalizedType, updatePlan.memoryPatch);
 
   // Sync ensemble elements from metadata (extracted for clarity)
   // Issue #466: Resolve element_type via portfolio lookup before sync, surface warnings

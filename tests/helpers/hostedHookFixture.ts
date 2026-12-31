@@ -1,4 +1,4 @@
-import { usableHookApproval, type HookApprovalGrant } from '../../src/web-console/modules/hooks/HookApprovalGrant.js';
+import { currentHookPolicies, usableHookApproval, type HookApprovalGrant, type HookPolicyCheck } from '../../src/web-console/modules/hooks/HookApprovalGrant.js';
 import type { IConfirmationStore } from '../../src/state/IConfirmationStore.js';
 import { visitSequentially } from '../../src/utils/visitSequentially.js';
 import { randomUUID } from 'node:crypto';
@@ -65,11 +65,12 @@ export class FixtureHookStore implements HookStore {
   async audit(input: HookDecisionAudit) { this.audits.push(structuredClone(input)); }
   async decisions(userId: string) { return this.audits.filter(a => a.userId === userId); }
   confirmationStore!: (user: string, session: string) => IConfirmationStore;
-  async claimApprovals(c: HookCredential, grants: HookApprovalGrant[], audit?: HookDecisionAudit) {
+  async claimApprovals(c: HookCredential, grants: HookApprovalGrant[], policy: HookPolicyCheck, audit?: HookDecisionAudit) {
     const opened = await Promise.all(grants.map(async g => {
       const store = this.confirmationStore(c.userId, g.sessionId); await store.initialize();
       const record = store.getCliApproval(g.approvalId); return { g, store, record };
     }));
+    if (!await currentHookPolicies(c.userId, grants, policy)) return false;
     if (opened.some(({ g, record }) => !record || !usableHookApproval(record, g.inputHash) || this.claims.has(c.userId + ':' + g.approvalId))) return false;
     for (const { g } of opened) this.claims.add(c.userId + ':' + g.approvalId);
     try { if (audit) await this.audit(audit); }

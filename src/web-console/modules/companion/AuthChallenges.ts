@@ -1,4 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import type { IAuthStorageLayer } from '../../../auth/embedded-as/storage/IAuthStorageLayer.js';
+import type { IConsoleOpaqueValueService } from '../../security/ConsoleOpaqueValues.js';
 import { env } from '../../../config/env.js';
 import { SecurityMonitor } from '../../../security/securityMonitor.js';
 import { isUniqueViolation } from '../../stores/ConsoleStoreValidation.js';
@@ -18,7 +20,14 @@ export interface Decision {
   idempotencyKey: string;
 }
 
-type Result = { status: number; body: Record<string, unknown>; changed?: boolean };
+const QR_APPROVAL = 'CompanionQrApproval';
+const TTL_SECONDS = 90;
+export interface BrowserBinding {
+  storage: IAuthStorageLayer;
+  opaqueValues: IConsoleOpaqueValueService;
+}
+
+type Result = { status: number; body: Record<string, unknown>; changed?: boolean; qrApproved?: boolean };
 function failure(status: number, code: string): Result {
   return { status, body: { code } };
 }
@@ -85,7 +94,8 @@ async function decideLocked(tx: MobileTransaction, userId: string, origin: strin
   const error = await validateProof(tx, row, input);
   if (error) return error;
   if (changed && !await tx.resolve(fields)) return failure(410, 'challenge_expired');
-  return { status: 200, body: { challenge_id: row.challengeId, status: fields.status }, changed };
+  return { status: 200, body: { challenge_id: row.challengeId, status: fields.status }, changed,
+    qrApproved: changed && row.kind === 'qr_login' && fields.status === 'approved' };
 }
 
 function audit(userId: string, id: string, details: string, reported = false) {
@@ -99,7 +109,8 @@ export class AuthChallenges {
   readonly origin: string;
 
   constructor(private readonly store: ChallengeStore, baseUrl: string,
-    private readonly windows: CompanionAuthOptions['windows'], private readonly push: Pick<ApnsPushDispatcher, 'dispatch'>) {
+    private readonly windows: CompanionAuthOptions['windows'], private readonly push: Pick<ApnsPushDispatcher, 'dispatch'>,
+    private readonly browser?: BrowserBinding) {
     const url = new URL(baseUrl);
     if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Companion requires an HTTPS origin');
     this.origin = url.origin;
@@ -110,15 +121,22 @@ export class AuthChallenges {
     return {
       challengeId: randomBytes(24).toString('base64url'), kind, status: 'pending', userId: null,
       origin: this.origin, requesterSummary, approximateLocation: coarseLocation(approximateLocation), createdAt,
-      expiresAt: new Date(createdAt.getTime() + 90_000), resolvedAt: null,
+      expiresAt: new Date(createdAt.getTime() + TTL_SECONDS * 1000), resolvedAt: null,
       approvedByDeviceId: null, approvedByKeyId: null, confirmationMethod: null, reportUnrecognized: false,
       pollTokenHash: null, expectedNumber: null, numberChoices: null, idempotencyKey: null,
     };
   }
 
-  async createQr(summary: string, location = 'Unknown') {
-    const token = randomBytes(32).toString('base64url');
+  // A hosted poll can be reproduced only by the AS for this exact interaction
+  // and challenge. Neither the QR image nor the form contains the poll secret.
+  private browserToken(uid: string, id: string): string {
+    if (!this.browser) throw new Error('Companion browser login unavailable');
+    return this.browser.opaqueValues.hashOpaqueValue(JSON.stringify(['companion-qr', this.origin, uid, id])).toString('base64url');
+  }
+
+  async createQr(summary: string, location = 'Unknown', uid?: string) {
     const row = this.create('qr_login', summary, location);
+    const token = uid ? this.browserToken(uid, row.challengeId) : randomBytes(32).toString('base64url');
     await this.store.insert({ ...row, pollTokenHash: pollDigest(token).toString('hex') });
     return { challenge_id: row.challengeId, qr_url: this.origin + '/qr-login?challenge=' + row.challengeId + '&v=1',
       poll_token: token, expires_at: row.expiresAt.toISOString() };
@@ -161,7 +179,7 @@ export class AuthChallenges {
     } };
   }
 
-  async decide(userId: string, id: string, input: Decision): Promise<Result> {
+  async decide(userId: string, id: string, input: Decision, authenticatedSub?: string): Promise<Result> {
     try {
       const result = await this.store.decide(userId, id, tx => decideLocked(tx, userId, this.origin, input));
       const code = result.body.code;
@@ -172,6 +190,11 @@ export class AuthChallenges {
         });
       }
       if (result.changed) audit(userId, id, 'Companion challenge ' + result.body.status, input.report_unrecognized);
+      // Only the winning decision can bind a subject. A second linked account
+      // replaying the same device receipt must never replace the original one.
+      if (result.qrApproved && authenticatedSub && this.browser) {
+        await this.browser.storage.genericSet(QR_APPROVAL, id, { accountId: authenticatedSub, userId }, TTL_SECONDS);
+      }
       return result;
     } catch (error) {
       if (isUniqueViolation(error)) return failure(409, 'already_resolved');
@@ -179,7 +202,8 @@ export class AuthChallenges {
     }
   }
 
-  async poll(id: string, token: string): Promise<Result> {
+  async poll(id: string, proof: string | { uid: string }): Promise<Result & { accountId?: string }> {
+    const token = typeof proof === 'string' ? proof : this.browserToken(proof.uid, id);
     const row = await this.store.findQr(id);
     if (row?.origin !== this.origin || !row.pollTokenHash
       || !timingSafeEqual(pollDigest(token), Buffer.from(row.pollTokenHash, 'hex'))) {
@@ -189,9 +213,19 @@ export class AuthChallenges {
     const body = { challenge_id: id, expires_at: row.expiresAt.toISOString() };
     if (expired(row)) return { status: 200, body: { ...body, status: 'expired' } };
     if (row.status !== 'approved') return { status: 200, body: { ...body, status: row.status } };
+    let accountId: string | undefined;
+    if (typeof proof !== 'string') {
+      const approval = await this.browser?.storage.genericGet(QR_APPROVAL, id) as
+        { accountId: string; userId: string } | null;
+      // The mobile transaction may have just committed. Wait for the verified
+      // subject before consuming, never guess among the owner's linked logins.
+      if (!approval) return { status: 200, body: { ...body, status: 'pending' } };
+      if (!approval.accountId || approval.userId !== row.userId) return failure(403, 'account_unavailable');
+      accountId = approval.accountId;
+    }
     const userId = await this.store.consumeQr(id, row.pollTokenHash);
-    if (!userId) return failure(409, 'already_resolved');
+    if (!userId || userId !== row.userId) return failure(409, 'already_resolved');
     audit(userId, id, 'QR login consumed');
-    return { status: 200, body: { ...body, status: 'consumed', user_id: userId } };
+    return { status: 200, body: { ...body, status: 'consumed', user_id: userId }, accountId };
   }
 }

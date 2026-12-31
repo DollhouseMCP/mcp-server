@@ -1,3 +1,4 @@
+import { assertMemoryValues } from '../../elements/memories/memoryValues.js';
 /**
  * upgradeElement - Upgrade element from v1 single-body to v2 dual-field format
  *
@@ -171,6 +172,7 @@ export async function upgradeElement(
   }
 
   // Apply upgrade
+  if (normalizedType === ElementType.MEMORY) assertMemoryValues(element.metadata);
   (element as any).instructions = next.instructions;
   // For Memory, content is a getter — skip direct assignment
   if (normalizedType !== ElementType.MEMORY) {

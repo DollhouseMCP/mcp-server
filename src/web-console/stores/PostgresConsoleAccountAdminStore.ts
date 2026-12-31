@@ -554,7 +554,7 @@ export async function deleteConsolePrincipalWithTx(
 
   // Attempt the true delete inside a savepoint. A RESTRICT reference from the
   // tamper-evident audit chain (or a role this user granted to someone else)
-  // raises 23503; we roll back just the DELETE and anonymize-tombstone instead.
+  // raises 23503 or 23001. Roll back just the DELETE and anonymize the retained row.
   try {
     await tx.transaction(async sp => {
       await sp.delete(users).where(eq(users.id, input.userId));

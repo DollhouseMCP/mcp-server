@@ -249,8 +249,8 @@ export const KNOWN_METADATA_PROPERTIES: Record<ElementType, Set<string>> = {
     // Gatekeeper policy (all element types)
     'gatekeeper',
     // Memory-specific
-    'id', 'entries', 'instructions', 'retentionPolicy', 'retention_policy', 'maxEntries', 'onFull', 'on_full',
-    'max_entries', 'category', 'scope'
+    'id', 'entries', 'instructions', 'retentionPolicy', 'retention_policy', 'retentionDays', 'privacyLevel', 'maxEntries', 'onFull', 'on_full',
+    'max_entries', 'storageBackend', 'storage_backend', 'privacy_level', 'retention_days', 'autoLoad', 'priority', 'category', 'scope'
   ]),
   [ElementType.ENSEMBLE]: new Set([
     // Common metadata

@@ -132,7 +132,7 @@ it('skips unsafe persisted paths in both indexed entries and blocked identities'
   const good = path.posix.join('system', 'good.yaml'); const keys = [good, ...invalid];
   const entries = Object.fromEntries(keys.map(filePath => [filePath, { filePath, name: 'Name', mtimeMs: 1 }]));
   const blocked = Object.fromEntries(keys.map(key => [key, { nameKey: 'name', mtimeMs: 1 }]));
-  jest.spyOn(ops, 'readFile').mockResolvedValue(JSON.stringify({ version: 2, entryCount: keys.length, entries, blocked }));
+  jest.spyOn(ops, 'readFile').mockResolvedValue(JSON.stringify({ version: 3, entryCount: keys.length, entries, blocked }));
   const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
   const result = await file.read();
   expect(Object.keys(result!.entries)).toEqual([good]); expect(Object.keys(result!.blocked!)).toEqual([good]);

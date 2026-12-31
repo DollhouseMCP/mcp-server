@@ -1130,8 +1130,18 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
 
     it('ingests all 5 lifecycle events idempotently without session/CSRF and updates entitlements + security audit events', async () => {
       await store.ensureBillingCustomerRecord(userId, 'cus_webhook_1');
+      const getUserPortfolioUsage = jest.fn<PostgresBillingConsoleStore['getUserPortfolioUsage']>()
+        .mockResolvedValue({ elementCount: 5, storageBytes: 1024 });
+      Object.assign(store, { getUserPortfolioUsage });
       const app = await buildApp();
       const nowSec = Math.floor(clockMs / 1000);
+
+      // Warm the entitlement snapshot before the first signed event, then read
+      // again at the same clock time to catch stale response caches.
+      const initial = await request(app).get('/api/v1/me/billing').set(readHeaders());
+      expect(initial.body).toMatchObject({ effectiveTier: 'free', usage: { elements: 5, storageBytes: 1024 } });
+      expect(getUserPortfolioUsage).toHaveBeenCalledWith(userId);
+      expect(stripe.retrieveSubscription).not.toHaveBeenCalled();
 
       const sendSignedEvent = async (event: Record<string, unknown>) => {
         // Deliberately include non-canonical whitespace to verify exact raw bytes are signed.
@@ -1229,6 +1239,9 @@ describe('Billing Console Module & Stripe Webhooks (#3380)', () => {
       const afterCanceled = await request(app).get('/api/v1/me/billing').set(readHeaders());
       expect(afterCanceled.body.effectiveTier).toBe('free');
       expect(afterCanceled.body.subscriptionStatus).toBeNull();
+      expect(afterCanceled.body.usage).toMatchObject({ elements: 5, storageBytes: 1024 });
+      expect(getUserPortfolioUsage).toHaveBeenCalledTimes(5);
+      expect(stripe.retrieveSubscription).toHaveBeenCalledTimes(5);
 
       // Unhandled Stripe event -> recorded as ignored
       const ignored = await sendSignedEvent({

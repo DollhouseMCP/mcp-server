@@ -45,6 +45,49 @@ describe('ManagerBackedPortfolioElementStore', () => {
   });
 
 
+  it.each([false, true])('uses corrected memory bytes for import but refuses identical manual input, portable=%s', async portable => {
+    const {store, memoryManager} = createRealStoreWithMemoryManager(cleanupDirs);
+    const metadata = {description: 'Notes for import', maxEntries: 0, privacyLevel: 'unknown'};
+    const input = elementInput('memories', 'legacy', 'extra: 9007199254740993\nmaxEntries: 0\nentries: []', metadata);
+    await expect(store.create(input)).rejects.toThrow();
+    const write = jest.spyOn(memoryManager, 'prepareDefinitionImport');
+    const prepared = await store.prepareImport(input, null, portable);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(await memoryManager.findForUpdate('legacy')).toBeUndefined();
+    metadata.description = 'Drift after preview';
+    const result = await prepared.publish();
+    memoryManager.clearCache();
+    const target = await memoryManager.findForUpdate('legacy');
+    expect(target?.content).toContain('maxEntries: 1000');
+    expect(target?.content).toContain('privacyLevel: private');
+    expect(target?.content).toContain('Notes for import');
+    expect(target?.content).not.toContain('Drift after preview');
+    expect(Buffer.byteLength(target!.content)).toBe(prepared.storageBytes);
+    const fresh = await store.findByName(USER_ID, 'memories', 'legacy');
+    expect(result?.contentHash).toBe(fresh?.contentHash);
+    expect(result?.content).toBe(fresh?.content);
+  });
+
+  it('charges the corrected memory size before admitting an import', async () => {
+    const {store, memoryManager} = createRealStoreWithMemoryManager(cleanupDirs);
+    const request = {mode: 'commit' as const, onConflict: 'skip' as const, portable: false,
+      items: [{name: 'capacity', type: 'memories', metadata: {description: 'Quota probe', maxEntries: 0}, content: 'entries: []'}]};
+    const preview = jest.spyOn(store, 'prepareImport');
+    const run = (maxStorageBytes: number) => importPortfolio(store, USER_ID, request, NOW,
+      async () => ({usage: {elementCount: 0, storageBytes: 0}, maxElements: 10, maxStorageBytes}));
+    const limited = await run(1);
+    expect(limited.body).toMatchObject({items: [{code: 'quota_exceeded'}]});
+    const prepared = await preview.mock.results[0].value;
+    const tight = await run(prepared.storageBytes - 1);
+    expect(tight.body).toMatchObject({items: [{code: 'quota_exceeded'}]});
+    expect(await memoryManager.findForUpdate('capacity')).toBeUndefined();
+    const accepted = await run(prepared.storageBytes + 100);
+    expect(accepted.body).toMatchObject({totals: {created: 1}});
+    const target = await memoryManager.findForUpdate('capacity');
+    expect(target?.content).toContain('maxEntries: 1000');
+    expect(Buffer.byteLength(target!.content)).toBe((await preview.mock.results[2].value).storageBytes);
+  });
+
   it('writes distinct multilingual filenames from the display spelling', async () => {
     const store = createRealStore(cleanupDirs);
     await expect(store.create(elementInput('skills', 'Аdmin', 'Follow these instructions', { description: 'Mixed script' })))

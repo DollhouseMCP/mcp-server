@@ -38,6 +38,7 @@ export interface OverrideAction {
 }
 
 interface OverrideRule {
+  readonly kind: 'discretionary_local_read';
   readonly element: string;
   readonly elementKind: string;
   readonly policies: unknown;
@@ -47,7 +48,7 @@ export function isLocalOverrideOperation(operation: string): boolean {
   return LOCAL_QUERY_OPERATIONS.has(operation);
 }
 
-function hasReviewableQuery(action: OverrideAction): boolean {
+function hasReviewableQuery(action: Omit<OverrideAction, 'portfolio'>): boolean {
   const { elementType, operation, params } = action;
   if (!elementType || !LOCAL_ELEMENT_TYPES.has(elementType) || Array.isArray(params)) return false;
   if (operation === 'search_elements' &&
@@ -72,7 +73,7 @@ function hasReviewableQuery(action: OverrideAction): boolean {
 
 /** Resolve only a single explicit denial, with every remaining policy still enforced. */
 export function resolveOverrideRule(
-  action: OverrideAction,
+  action: Omit<OverrideAction, 'portfolio'>,
   elements: ActiveElement[],
   operations: OperationRegistry,
 ): OverrideRule | undefined {
@@ -85,12 +86,13 @@ export function resolveOverrideRule(
   const denying = elements.filter(element => element.metadata.gatekeeper?.deny?.includes(action.operation));
   const source = denying[0];
   // Executing agents can have synthesized denies from their tools allowlist.
-  if (denying.length !== 1 || !DISCRETIONARY_POLICY_SOURCES.has(source.type)) return undefined;
+  if (denying.length !== 1 || source.executionIdentity || !DISCRETIONARY_POLICY_SOURCES.has(source.type)) return undefined;
   const remaining = elements.map(element => element === source ? withoutDeny(element, action.operation) : element);
   if (resolveElementPolicy(action.operation, remaining, action.elementType, operations).permissionLevel !== PermissionLevel.AUTO_APPROVE) {
     return undefined;
   }
   return {
+    kind: 'discretionary_local_read',
     element: source.name,
     elementKind: source.type,
     policies: elements.map(element => [element.type, element.name, element.executionIdentity, element.metadata.gatekeeper]),

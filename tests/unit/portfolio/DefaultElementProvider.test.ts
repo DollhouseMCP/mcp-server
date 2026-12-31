@@ -194,6 +194,30 @@ describe('DefaultElementProvider', () => {
     });
   });
   
+  it.each(['valid', 'correct', 'refuse', 'imprecise'])('admits the exact default memory bytes for %s input', async mode => {
+    const source = path.join(tempDir, 'source.yaml');
+    const dest = path.join(tempDir, 'installed.yaml');
+    const limits = {valid: '15', correct: '0', refuse: '-5', imprecise: '0\nextra: 9007199254740993'};
+    const limit = limits[mode as keyof typeof limits];
+    const raw = 'name: Example\ndescription: Default notes\nmaxEntries: ' + limit + ' # capacity\nentries: []\n';
+    await fs.writeFile(source, raw);
+    const admit = jest.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const copy = new DefaultElementProvider({admitDefinition: admit});
+    const run = copy['copyFileWithVerification'](source, dest, ElementType.MEMORY, 'installed.yaml');
+    if (mode === 'refuse') {
+      await expect(run).rejects.toThrow('maxEntries');
+      expect(admit).not.toHaveBeenCalled();
+      await expect(fs.access(dest)).rejects.toMatchObject({code: 'ENOENT'});
+      return;
+    }
+    await run;
+    const stored = await fs.readFile(dest, 'utf8');
+    expect(admit).toHaveBeenCalledWith(ElementType.MEMORY, stored, 'installed.yaml', {}, true);
+    expect(await fs.readFile(source, 'utf8')).toBe(raw);
+    if (mode === 'valid' || mode === 'imprecise') expect(stored).toBe(raw);
+    else expect(stored).toContain('maxEntries: 1000');
+  });
+
   describe('copyFileWithVerification', () => {
     it.each([true, false])('preserves the copy audit for service-backed writes only, service=%s', async service => {
       const source = path.join(tempDir, 'audit-source.md');
@@ -453,7 +477,7 @@ describe('DefaultElementProvider', () => {
       for (const type of elementTypes) {
         const dir = path.join(dataDir, type);
         await fs.mkdir(dir, { recursive: true });
-        await fs.writeFile(path.join(dir, `${type}-sample.md`), `Sample ${type}`);
+        await fs.writeFile(path.join(dir, `${type}-sample.md`), type === 'memories' ? 'name: Sample\nentries: []' : `Sample ${type}`);
       }
       
       // Create provider with test paths

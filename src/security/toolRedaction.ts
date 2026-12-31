@@ -1,8 +1,14 @@
+import {
+  COMMAND_OPTION, INLINE_ASSIGNMENT, PEM_HEADER_PATTERN, REVIEW_SECRET_PATTERNS,
+  containsSecretValue, isReviewSecretKey, isSecretKeyName,
+} from './secretDetection.js';
 import { isIntegrationRequestEnvelope, integrationRequestParams, normalizeMcpToolName } from './IntegrationRequestEnvelope.js';
 import { createHmac } from 'node:crypto';
 import { formatCompleteDisplayText, formatDisplayPreview } from './validators/displayText.js';
 
 import type { AuditHmacKeyMaterial } from './auditHmacKey.js';
+
+export { containsSecretValue };
 
 /**
  * Resolver contract. Implementations live in `src/security/auditHmacKey.ts`
@@ -36,59 +42,7 @@ export const TOOL_REDACTION: Partial<Record<string, ToolRedactionSpec>> = {
 const MAX_FIELD_CHARS = 256;
 const MAX_DIGEST_BYTES = 4096;
 const TRUNC_SUFFIX = (original: number) => `...[truncated, ${original} chars original]`;
-/**
- * Deny-list keywords for field NAMES. Substring match against a
- * normalized form (lower-case, separator-stripped) so `accessToken`,
- * `client-id`, `Private_Key`, and `clientsecret` all match without
- * needing a complex alternation regex.
- */
-const SECRET_KEY_KEYWORDS = [
-  'password', 'token', 'secret', 'apikey', 'auth', 'credential',
-  'cookie', 'bearer', 'signature', 'sig', 'nonce', 'privatekey',
-  'clientid', 'clientsecret',
-];
-
-function isSecretKeyName(name: string): boolean {
-  const normalized = name.toLowerCase().replaceAll(/[_-]/g, '');
-  return SECRET_KEY_KEYWORDS.some((kw) => normalized.includes(kw));
-}
-/**
- * Specific-format secret detectors. Ordered most-specific to least.
- * Add new detectors here as concrete prefix-anchored formats, never as
- * length-only heuristics — those produce too many false positives on
- * identifiers, hashes, and content-addressed names.
- */
-const PEM_HEADER_PATTERN = /-----BEGIN [A-Z ]+-----/;
-const SECRET_VALUE_PATTERNS = [
-  /dhk_[a-f0-9-]{36}\.[a-z0-9_-]{43}/i,             // Hosted permission-hook token
-  // Cloud providers
-  /AKIA[0-9A-Z]{16}/,                              // AWS access key id
-  /AIza[\w-]{35}/,                                 // Google API key
-  // Version-control hosts
-  /ghp_[A-Za-z0-9]{36}/,                           // GitHub classic PAT
-  /github_pat_\w{82}/,                             // GitHub fine-grained PAT
-  /glpat-[\w-]{20}/,                               // GitLab PAT
-  // AI providers
-  /sk-ant-[\w-]{20,}/,                             // Anthropic API key (must precede generic sk-)
-  /sk-[A-Za-z0-9]{32,}/,                           // OpenAI API key
-  // Payments / chat / package managers
-  /sk_(live|test)_[A-Za-z0-9]{24,}/,               // Stripe secret key
-  /xox[abprs]-[\w-]{10,}/,                         // Slack tokens (bot / user / app / refresh / etc.)
-  /npm_[A-Za-z0-9]{36,}/,                          // npm automation token
-  /discord(?:app)?\.com\/api\/webhooks\/\d+\/[\w-]+/i, // Discord webhook URL
-  // Standard formats
-  /eyJ[\w-]+\.[\w-]+\.[\w-]+/,                     // JWT (base64url header.payload.signature)
-  /Bearer\s+[\w.+/=-]{20,}/i,                      // Bearer-prefixed token
-  PEM_HEADER_PATTERN,                             // PEM block header (private keys, certs)
-  /\b[a-f0-9]{32,}\b/i,                            // Long hex (last-resort)
-];
-const REVIEW_SECRET_PATTERNS = SECRET_VALUE_PATTERNS
-  .filter(pattern => pattern !== PEM_HEADER_PATTERN)
-  .map(pattern => new RegExp(pattern, `${pattern.flags}g`));
-const REVIEW_SECRET_KEYS = SECRET_KEY_KEYWORDS.filter(keyword => keyword !== 'sig' && keyword !== 'auth');
 const SECRET_HEADER = /\b((?:proxy-)?authorization|cookie)\b([ \t]*:[ \t]*)[^\r\n'"]+/gi;
-const INLINE_ASSIGNMENT = /\b([\w-]{1,128})['"]?[ \t]*[:=][ \t]*/gu;
-const COMMAND_OPTION = /(--[\w-]{1,128})[ \t]+/gu;
 const BARE_VALUE_END = /[\s'";&|]/u;
 const SENSITIVE_QUERY_PARAMS = new Set([
   'access_token',
@@ -155,12 +109,6 @@ function redactReviewValue(value: unknown): unknown {
     scrubReviewSecrets(key),
     isReviewSecretKey(key) ? '[REDACTED]' : redactReviewValue(field),
   ]));
-}
-
-function isReviewSecretKey(key: string): boolean {
-  const name = key.toLowerCase().replaceAll('-', '').replaceAll('_', '');
-  return name === 'auth' || name === 'sig' || name.includes('authorization') || name.includes('passwd') ||
-    REVIEW_SECRET_KEYS.some(keyword => name.includes(keyword));
 }
 
 function scrubReviewSecrets(value: string): string {
@@ -397,10 +345,6 @@ function genericRedactValue(key: string, value: unknown, depth = 0): unknown {
     return genericRedact(value as Record<string, unknown>, depth + 1);
   }
   return value;
-}
-
-export function containsSecretValue(value: string): boolean {
-  return SECRET_VALUE_PATTERNS.some(pattern => pattern.test(value));
 }
 
 function redactString(value: string): string {

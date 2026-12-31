@@ -1,5 +1,6 @@
 import { canonicalizePortfolioName as canonicalizePortfolioElementName } from '../../utils/portfolioName.js';
 import type { CollectionReport } from '../../elements/base/CollectionReport.js';
+import { elementDescription } from '../../storage/elementDescription.js';
 import {
   ConsoleStoreValidationError,
   assertDisplayString,
@@ -23,6 +24,11 @@ export interface ConsolePortfolioElementSummaryRecord {
   readonly name: string;
   readonly canonicalName: string;
   readonly displayName: string | null;
+  readonly description?: string;
+  readonly author?: string;
+  readonly category?: string;
+  /** Authored version for display, independent of the numeric revision below. */
+  readonly elementVersion?: string;
   /**
    * Legacy mirror-store revision retained only for older in-memory tests and
    * DTO compatibility. Manager-backed portfolio concurrency is defined by
@@ -35,7 +41,11 @@ export interface ConsolePortfolioElementSummaryRecord {
   readonly tags: readonly string[];
 }
 
+// Local comparison evidence only. Never serialize this as part of a portfolio.
+export const impreciseMemory = Symbol('impreciseMemory');
+
 export interface ConsolePortfolioElementDetailRecord extends ConsolePortfolioElementSummaryRecord {
+  readonly [impreciseMemory]?: true;
   readonly metadata: Readonly<Record<string, unknown>>;
   readonly content: string;
   /** Exact persisted bytes when supplied by a manager-backed store. */
@@ -51,7 +61,12 @@ export interface IPortfolioElementStore {
   /** Trusted internal caller composition; never an input/request supplied store. */
   bindForOperation?(userId: string): Promise<IPortfolioElementStore>;
   assertOperationBinding?(): void;
-  summarizeByUser(userId: string): Promise<CollectionReport<ConsolePortfolioElementSummaryRecord>>;
+  /** Indexed discovery for browsing and counts. Does not validate definition bodies. */
+  summarizeByUser(
+    userId: string,
+    filters?: ConsolePortfolioListFilters,
+  ): Promise<CollectionReport<ConsolePortfolioElementSummaryRecord>>;
+  /** Validated discovery for consumers such as integration status, sync and export. */
   listByUser(
     userId: string,
     filters?: ConsolePortfolioListFilters,
@@ -235,11 +250,29 @@ export function clonePortfolioElementSummaryRecord(
   };
 }
 
+/** Select only card text, never arbitrary metadata or a fallback from private content. */
+export function portfolioCardFields(source: {
+  readonly description?: unknown;
+  readonly metadata?: unknown;
+  readonly author?: unknown;
+  readonly category?: unknown;
+  readonly version?: unknown;
+}, type: ConsolePortfolioElementType) {
+  const text = (value: unknown) => typeof value === 'string' ? value.trim().replaceAll(/\s+/gu, ' ') : '';
+  return {
+    description: text(elementDescription(source, type === 'memories')),
+    author: text(source.author),
+    category: text(source.category),
+    elementVersion: text(source.version),
+  };
+}
+
 export function clonePortfolioElementDetailRecord(
   record: ConsolePortfolioElementDetailRecord,
 ): ConsolePortfolioElementDetailRecord {
   return {
     ...clonePortfolioElementSummaryRecord(record),
+    ...(record[impreciseMemory] ? {[impreciseMemory]: true as const} : {}),
     metadata: structuredClone(record.metadata) as Record<string, unknown>,
     content: record.content,
     ...(record.storageBytes === undefined ? {} : { storageBytes: record.storageBytes }),

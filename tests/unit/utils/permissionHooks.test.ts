@@ -31,6 +31,7 @@ import {
   getVsCodeUserSettingsPath,
   getWindsurfHookSettingsPath,
   installPermissionHook,
+  uninstallClaudeCodePermissionHook,
   repairPermissionHooksOnStartup,
 } from '../../../src/utils/permissionHooks.js';
 
@@ -275,6 +276,66 @@ describe('permissionHooks', () => {
   });
 
   describe('installPermissionHook', () => {
+    it('upgrades a managed Claude install once and preserves mixed user hooks through removal', async () => {
+      const settings = join(tempHome, '.claude', 'settings.json');
+      const user = { type: 'command', command: 'echo user', timeout: 10 };
+      const original = { theme: 'dark', hooks: {
+        PreToolUse: [{ matcher: '*', hooks: [user] }],
+        SessionStart: [{ hooks: [user] }, { matcher: 'resume|startup', hooks: [user] }, { matcher: 'compact', hooks: [user] }],
+        UserPromptSubmit: [{ hooks: [user] }],
+      } };
+      await mkdir(join(tempHome, '.claude'));
+      await writeFile(settings, JSON.stringify(original));
+      const options = { homeDir: tempHome };
+      await installPermissionHook('claude-code', options);
+      const installed = await readFile(settings, 'utf8');
+      const parsed = JSON.parse(installed);
+      const managed = parsed.hooks.SessionStart.pop();
+      expect(managed).toMatchObject({ matcher: 'compact', hooks: [{ type: 'command', command: expect.stringContaining('permission-compact.mjs') }] });
+      expect(parsed.hooks.SessionStart).toEqual(original.hooks.SessionStart);
+      expect((await installPermissionHook('claude-code', options)).backupPath).toBeUndefined();
+      expect(await readFile(settings, 'utf8')).toBe(installed);
+
+      // Simulate an older PreToolUse-only installation, then a duplicate registration.
+      await writeFile(settings, JSON.stringify(parsed));
+      const script = join(tempHome, '.dollhouse', 'hooks', 'permission-compact.mjs');
+      await writeFile(script, 'outdated');
+      await repairPermissionHooksOnStartup(tempHome);
+      expect(await readFile(script, 'utf8')).toBe(await readFile(join(process.cwd(), 'scripts', 'permission-compact.mjs'), 'utf8'));
+      expect(await readFile(settings, 'utf8')).toBe(installed);
+      parsed.hooks.SessionStart[0].hooks.push(...managed.hooks);
+      parsed.hooks.SessionStart.push(managed);
+      await writeFile(settings, JSON.stringify(parsed));
+      await installPermissionHook('claude-code', options);
+      expect(await readFile(settings, 'utf8')).toBe(installed);
+      expect((await uninstallClaudeCodePermissionHook(options)).removed).toBe(true);
+      expect((await uninstallClaudeCodePermissionHook(options)).removed).toBe(false);
+      await repairPermissionHooksOnStartup(tempHome);
+      expect(JSON.parse(await readFile(settings, 'utf8'))).toEqual(original);
+      expect(getPermissionHookStatus(tempHome, 'claude-code').installed).toBe(false);
+    });
+
+    it('uninstalls Claude hooks and preserves a corrupt legacy marker', async () => {
+      const options = { homeDir: tempHome };
+      const { settingsPath, markerPath } = await installPermissionHook('claude-code', options);
+      const legacy = getPermissionHookMarkerPath(tempHome);
+      await writeFile(legacy, '{"host":');
+
+      await expect(uninstallClaudeCodePermissionHook(options)).resolves.toEqual({ removed: true, settingsPath });
+      expect(JSON.parse(await readFile(settingsPath!, 'utf8')).hooks).toEqual({});
+      await expect(stat(markerPath!)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await readFile(legacy, 'utf8')).toBe('{"host":');
+    });
+
+    it('leaves unsupported Claude hook structures untouched', async () => {
+      const settings = join(tempHome, '.claude', 'settings.json');
+      const original = JSON.stringify({ hooks: { SessionStart: { command: 'custom' } } });
+      await mkdir(join(tempHome, '.claude'));
+      await writeFile(settings, original);
+      await expect(installPermissionHook('claude-code', { homeDir: tempHome })).rejects.toThrow('SessionStart');
+      expect(await readFile(settings, 'utf8')).toBe(original);
+    });
+
     it('installs the Claude Code hook script, updates settings, and writes a marker', async () => {
       const sourceScript = join(tempHome, 'pretooluse-dollhouse.sh');
       await writeFile(sourceScript, '#!/bin/bash\necho ok\n', 'utf-8');

@@ -555,6 +555,16 @@ export class ElementCRUDHandler {
     }
   }
 
+  async getRecoveryManifest(options: InstructionOptions) {
+    const bound = this.memoryProvider ? await this.bindMemoryOperation() : this;
+    bound.operationCheck?.();
+    const recovery = new InstructionRecovery(bound.managerLookup, bound.ensembleManager, options);
+    const result = await recovery.activeManifest(() =>
+      bound.getSessionActivationStore()?.getActivations(ElementType.TEMPLATE) ?? []);
+    bound.operationCheck?.();
+    return result;
+  }
+
   async getActiveElements(type?: string, instructions?: InstructionOptions) {
     if (!this.memoryProvider) {
       this.operationCheck?.();

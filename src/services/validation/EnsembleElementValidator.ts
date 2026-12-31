@@ -1,3 +1,4 @@
+import { resourceLimitErrors } from '../../elements/base/definitionFields.js';
 /**
  * EnsembleElementValidator - Specialized validator for Ensemble elements
  *
@@ -385,28 +386,12 @@ export class EnsembleElementValidator extends GenericElementValidator {
     const limitsObj = limits as Record<string, unknown>;
     const warnings: string[] = [];
 
-    const memoryResult = this.validateMemoryLimit(limitsObj, warnings);
-    if (memoryResult) return memoryResult;
-
-    // Validate execution time
-    if (limitsObj.executionTimeMs !== undefined) {
-      if (typeof limitsObj.executionTimeMs !== 'number' || limitsObj.executionTimeMs <= 0) {
-        return ValidatorHelpers.fail(['Execution time limit must be a positive number']);
-      }
-      if (limitsObj.executionTimeMs > 60000) {
-        warnings.push(`Long execution time limit (${limitsObj.executionTimeMs}ms) may cause timeouts`);
-      }
-    }
-
-    // Validate concurrent activations
-    if (limitsObj.maxConcurrent !== undefined) {
-      if (typeof limitsObj.maxConcurrent !== 'number' || limitsObj.maxConcurrent <= 0) {
-        return ValidatorHelpers.fail(['Max concurrent must be a positive number']);
-      }
-      if (limitsObj.maxConcurrent > 10) {
-        warnings.push(`High concurrent limit (${limitsObj.maxConcurrent}) may cause resource contention`);
-      }
-    }
+    const errors = resourceLimitErrors(limitsObj);
+    if (errors.length) return ValidatorHelpers.fail(errors.map(issue => issue.message));
+    const {memoryMB, executionTimeMs, maxConcurrent} = limitsObj;
+    if (typeof memoryMB === 'number' && memoryMB > 1024) warnings.push(`High memory limit (${memoryMB}MB) may impact performance`);
+    if (typeof executionTimeMs === 'number' && executionTimeMs > 60000) warnings.push(`Long execution time limit (${executionTimeMs}ms) may cause timeouts`);
+    if (typeof maxConcurrent === 'number' && maxConcurrent > 10) warnings.push(`High concurrent limit (${maxConcurrent}) may cause resource contention`);
 
     return {
       isValid: true,
@@ -493,19 +478,5 @@ export class EnsembleElementValidator extends GenericElementValidator {
     this.validateMemberType(elem, context, reject);
     this.validateMemberActivation(elem, elemName, context, index, reject);
     this.validateMemberDependencies(elem, elemName, context, index, reject);
-  }
-
-  private validateMemoryLimit(limitsObj: Record<string, unknown>, warnings: string[]): ValidationResult | undefined {
-    // Validate memory limit
-    if (limitsObj.memoryMB !== undefined) {
-      if (typeof limitsObj.memoryMB !== 'number' || limitsObj.memoryMB <= 0) {
-        return ValidatorHelpers.fail(['Memory limit must be a positive number']);
-      }
-      if (limitsObj.memoryMB > 1024) {
-        warnings.push(`High memory limit (${limitsObj.memoryMB}MB) may impact performance`);
-      }
-    }
-
-    return undefined;
   }
 }

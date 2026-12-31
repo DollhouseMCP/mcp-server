@@ -24,6 +24,10 @@ After saving the members, run MCP-AQL `validate_element` on each template and sk
 
 Use `conflictResolution: priority` when higher priorities should win. Activate a second persona conditionally or in a separate session. Review any member the current session could not check. Validate nested ensembles separately.
 
-For a template, check the saved variable declarations and supply an example with sample variables or output in `metadata.examples`. Review the instructions returned by `get_element`. Render a realistic example, including any multiline variables, and check the resulting table. Supply entire rows on a separate line when values can span multiple lines.
+Check the instructions returned by `get_element`. An explicitly blank persona `instructions` field triggers a warning even if the body contains reference material.
+
+For a template, check the saved variable declarations. In `metadata.examples`, provide sample output or nonblank values for at least one referenced input and every required input without a default. Zero and false are valid samples.
+
+Run `render` with realistic data. The server checks the assembled output for injection, including text split across variables. Review the resulting Markdown table. A multiline value can break a cell even when the placeholder has a label or formatting. Supply complete rows on a separate line.
 
 A partial `list_elements` result includes `complete: false` and per-file `failures`. Inspect the listed references and correct rejected files individually. Deleting unrelated files is unnecessary.

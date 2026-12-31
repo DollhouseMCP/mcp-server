@@ -1,3 +1,4 @@
+import { parameterTypes, validParameterType, validGoalCount, validRisk } from '../../elements/base/definitionFields.js';
 /**
  * AgentElementValidator - Specialized validator for Agent elements
  *
@@ -27,7 +28,6 @@ import {
   AGENT_LIMITS,
   isOneOf,
   DecisionFramework,
-  RiskTolerance
 } from '../../elements/agents/constants.js';
 import { findPatternConflicts } from '../../utils/patternMatcher.js';
 import { parseElementPolicy } from '../../handlers/mcp-aql/policies/ElementPolicies.js';
@@ -36,8 +36,8 @@ import { SECURITY_LIMITS } from '../../security/constants.js';
 /**
  * Valid parameter types for goal templates
  */
-const VALID_PARAMETER_TYPES = ['string', 'number', 'boolean'] as const;
-type ParameterType = typeof VALID_PARAMETER_TYPES[number];
+const VALID_PARAMETER_TYPES = parameterTypes.agent;
+
 
 /**
  * Valid element types for activates configuration
@@ -649,7 +649,7 @@ export class AgentElementValidator extends GenericElementValidator {
       ]);
     }
 
-    if (!RISK_TOLERANCE_LEVELS.includes(riskTolerance as RiskTolerance)) {
+    if (!validRisk(riskTolerance, RISK_TOLERANCE_LEVELS)) {
       return ValidatorHelpers.fail([
         `Invalid risk tolerance '${riskTolerance}'. Valid options: ${RISK_TOLERANCE_LEVELS.join(', ')}`
       ]);
@@ -670,7 +670,7 @@ export class AgentElementValidator extends GenericElementValidator {
       return ValidatorHelpers.fail(['Max concurrent goals must be an integer']);
     }
 
-    if (maxConcurrentGoals < 1 || maxConcurrentGoals > AGENT_LIMITS.MAX_GOALS) {
+    if (!validGoalCount(maxConcurrentGoals)) {
       return ValidatorHelpers.fail([`Max concurrent goals must be between 1 and ${AGENT_LIMITS.MAX_GOALS}`]);
     }
 
@@ -841,7 +841,7 @@ export class AgentElementValidator extends GenericElementValidator {
       errors.push(`Parameter '${paramName}' is missing required 'type' field`);
     } else if (typeof paramObj.type !== 'string') {
       errors.push(`Parameter '${paramName}' type must be a string`);
-    } else if (!VALID_PARAMETER_TYPES.includes(paramObj.type as ParameterType)) {
+    } else if (!validParameterType('agent', paramObj.type)) {
       errors.push(
         `Parameter '${paramName}' has invalid type '${paramObj.type}'. Valid types: ${VALID_PARAMETER_TYPES.join(', ')}`
       );

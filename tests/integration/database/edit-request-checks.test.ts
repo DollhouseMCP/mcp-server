@@ -730,22 +730,22 @@ describe.each(['file', 'database'])('%s edit request boundary', backend => {
     const manager = lookup.managerFor(ElementType.MEMORY);
     const validate = jest.spyOn(manager, 'validateCreateRequest');
     const created = await store.create({userId: '11111111-1111-4111-8111-111111111111', type: 'memories',
-      name: 'compatible-memory', displayName: null, metadata: {description: 'Compatible memory', maxEntries: '2',
-        storageBackend: 'ignored-invalid', storage_backend: 'file', retention_policy: {default: '7 days'}},
+      name: 'compatible-memory', displayName: null, metadata: {description: 'Compatible memory', maxEntries: 2,
+        storage_backend: 'file', retention_policy: {default: '7 days'}},
       content: 'Remember compatible configuration', tags: [], now: new Date()});
     expect(validate.mock.calls.at(-1)?.[0]).toEqual(expect.objectContaining({maxEntries: 2, storageBackend: 'file', retentionDays: 7}));
     expect(created.metadata).toMatchObject({maxEntries: 2, storageBackend: 'file', retentionDays: 7});
     const validateEdit = jest.spyOn(manager, 'validateEditRequest');
     const updated = await store.update({userId: created.userId, type: 'memories', canonicalName: created.canonicalName,
       expectedVersion: created.version, expectedContentHash: created.contentHash,
-      content: yaml.dump({metadata: {...created.metadata, maxEntries: '3'}, entries: []}), now: new Date()});
+      content: yaml.dump({metadata: {...created.metadata, maxEntries: 3}, entries: []}), now: new Date()});
     expect(updated!.metadata.maxEntries).toBe(3);
     expect(validateEdit.mock.calls.at(-1)?.[1]).toEqual(expect.objectContaining({maxEntries: 3}));
   });
   it('accepts manager-compatible memory fields through MCP create/edit', async () => {
     const memoryName = 'compatible-mcp-memory';
     const created = await createElement(context, {name: memoryName, type: ElementType.MEMORY, description: 'Compatible memory',
-      content: 'Remember these configuration values', metadata: {retention_policy: {default: '7 days'}, maxEntries: '2'}});
+      content: 'Remember these configuration values', metadata: {retention_policy: {default: '7 days'}, maxEntries: 2}});
     expect(created.content[0].text).toContain('✅');
     const manager = lookup.managerFor(ElementType.MEMORY);
     expect((await manager.findForUpdate(memoryName))!.element.metadata).toMatchObject({retentionDays: 7, maxEntries: 2});
@@ -754,9 +754,9 @@ describe.each(['file', 'database'])('%s edit request boundary', backend => {
     const numericName = 'numeric-mcp-memory';
     expect((await createElement(context, {name: numericName, type: ElementType.MEMORY, description: 'Numeric configuration',
       metadata: {retentionDays: '7'}})).content[0].text).toContain('✅');
-    expect((await manager.findForUpdate(numericName))!.element.metadata.retentionDays).toBe('7');
+    expect((await manager.findForUpdate(numericName))!.element.metadata.retentionDays).toBe(7);
     expect((await editElement(context, {name: numericName, type: ElementType.MEMORY, input: {retentionDays: '7'}})).content[0].text).toContain('✅');
-    expect((await manager.findForUpdate(numericName))!.element.metadata.retentionDays).toBe('7');
+    expect((await manager.findForUpdate(numericName))!.element.metadata.retentionDays).toBe(7);
     expect((await editElement(context, {name: numericName, type: ElementType.MEMORY,
       input: {description: null, triggers: null, gatekeeper: null}})).content[0].text).toContain('✅');
     expect((await manager.findForUpdate(numericName))!.element.metadata).toMatchObject({description: '', triggers: []});

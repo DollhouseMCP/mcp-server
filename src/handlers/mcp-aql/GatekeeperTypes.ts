@@ -1,4 +1,5 @@
 import type { IntegrationEntryPoint } from '../../security/IntegrationEntryPoint.js';
+import type { ApprovalContextEnvelope } from '../../security/contextEnvelope.js';
 /**
  * Gatekeeper Type Definitions
  *
@@ -74,6 +75,8 @@ export enum GatekeeperErrorCode {
  * Indicates whether an operation is allowed and what actions are needed.
  */
 export interface GatekeeperDecision {
+  /** Policy eligibility only. A discretionary denial still requires local operator review. */
+  denialKind?: 'hard' | 'discretionary_local_read';
   /** Whether the operation is allowed to proceed */
   allowed: boolean;
   /** Permission level determined for this operation */
@@ -135,11 +138,10 @@ export interface ElementGatekeeperPolicy {
     /** Patterns to deny for external tool operations */
     denyPatterns?: string[];
     /** Patterns requiring human approval before execution (Issue #1660).
-     *  Evaluated after denyPatterns, before allowPatterns.
-     *  Deny always takes precedence over confirm. */
+     *  Explicit denies and required allowlist misses always take precedence. */
     confirmPatterns?: string[];
-    /** When defined, only tools matching at least one pattern are permitted (allowlist mode).
-     *  Deny always takes precedence over allow. Across elements, allows are unioned. */
+    /** Allows are unioned across elements. Without an allow match, each element with
+     *  an allowlist must itself match a confirmation pattern to permit review. */
     allowPatterns?: string[];
     /** Approval policy for CLI tool operations (Issue #625 Phase 3) */
     approvalPolicy?: CliApprovalPolicy;
@@ -176,6 +178,8 @@ export interface CliApprovalPolicy {
  * approval-policy fields doesn't require breaking every call site.
  */
 export interface CreateCliApprovalArgs {
+  /** Untrusted display text, independent of the action and its authorization. */
+  context?: ApprovalContextEnvelope;
   entry_point?: IntegrationEntryPoint;
   toolName: string;
   toolInput: Record<string, unknown>;
@@ -196,6 +200,7 @@ export interface CreateCliApprovalArgs {
  * Created when permission_prompt encounters a tool that requires approval.
  */
 export interface CliApprovalRecord {
+  context?: ApprovalContextEnvelope;
   entry_point?: IntegrationEntryPoint;
   /** Unique request identifier (format: cli-<UUIDv4>) */
   requestId: string;
@@ -233,7 +238,7 @@ export interface CliApprovalRecord {
   denyReason: string;
   /** Which policy source triggered the approval requirement */
   policySource?: string;
-  /** Per-record TTL in milliseconds (overrides default 300s) */
+  /** Duration in milliseconds for the pending request from requestedAt and the grant from approvedAt. */
   ttlMs?: number;
 }
 

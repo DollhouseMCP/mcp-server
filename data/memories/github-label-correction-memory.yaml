@@ -14,8 +14,9 @@ tags:
 
 # Memory Configuration
 storage_backend: file
-retention_policy: permanent
-privacy_level: project-internal
+retention_policy:
+  default: permanent
+privacy_level: private
 searchable: true
 memory_type: corrective
 

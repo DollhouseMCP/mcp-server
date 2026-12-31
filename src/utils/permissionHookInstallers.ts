@@ -1,5 +1,6 @@
 import { antigravityHookCommand, ensureAntigravityPreToolUseHook, hasAntigravityHook, removeAntigravityHook } from './antigravityHooks.js';
 import { dirname } from 'node:path';
+import { hookScriptCommand } from './hookScriptCommand.js';
 import { homedir } from 'node:os';
 import { mkdir, writeFile, rm } from 'node:fs/promises';
 import {
@@ -11,6 +12,7 @@ import {
   getPermissionHookMarkerPath,
   getPrimaryHookScriptPath,
   getInstalledHookCommand,
+  getClaudeCompactCommand,
   getClaudeHookSettingsPath,
   getCodexConfigPath,
   getCodexHookSettingsPath,
@@ -126,25 +128,108 @@ export function ensureWindsurfHooks(
   return { changed, parsed };
 }
 
-async function mergeClaudeSettings(settingsPath: string, command: string): Promise<{ changed: boolean; backupPath?: string }> {
-  await mkdir(dirname(settingsPath), { recursive: true });
+type HookEntry = Record<string, unknown>;
+
+function isEntry(value: unknown): value is HookEntry {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function claudeEntries(root: Record<string, unknown[]>, event: string): HookEntry[] {
+  const entries = root[event] ?? [];
+  if (!Array.isArray(entries) || !entries.every(isEntry)) throw new Error(`Invalid Claude ${event} hook settings`);
+  return entries;
+}
+
+/** Never merge compact into a matcher-less SessionStart group. Only touch
+ * exact managed commands, even when a group also contains user hooks. */
+function removeCommands(root: Record<string, unknown[]>, event: string, commands: Set<string>): boolean {
+  const entries = claudeEntries(root, event);
+  let changed = false;
+  const remaining = entries.filter(entry => {
+    if (!Array.isArray(entry.hooks)) return true;
+    const kept = entry.hooks.filter(hook => hook?.type !== 'command' || !commands.has(hook.command));
+    if (kept.length === entry.hooks.length) return true;
+    changed = true;
+    entry.hooks = kept;
+    return kept.length > 0;
+  });
+  if (changed && remaining.length) root[event] = remaining;
+  else if (changed) delete root[event];
+  return changed;
+}
+
+export function ensureClaudeCompactHook(parsed: HookEntry, command: string): boolean {
+  const root = normalizeHooksRoot(parsed);
+  const entries = claudeEntries(root, 'SessionStart');
+  const matches = entries.flatMap(entry => Array.isArray(entry.hooks)
+    ? entry.hooks.filter(hook => hook?.type === 'command' && hook.command === command)
+      .map(hook => entry.matcher === 'compact' && !hook.async)
+    : []);
+  if (matches.length === 1 && matches[0]) return false;
+  removeCommands(root, 'SessionStart', new Set([command]));
+  root.SessionStart ??= [];
+  root.SessionStart.push({ matcher: 'compact', hooks: [{ type: 'command', command, timeout: 6 }] });
+  return true;
+}
+
+type ClaudeAction = 'install' | 'upgrade' | 'uninstall';
+
+async function updateClaudeHooks(parsed: HookEntry, home: string, action: ClaudeAction): Promise<boolean> {
+  if (!isEntry(parsed) || (parsed.hooks !== undefined && !isEntry(parsed.hooks))) throw new Error('Invalid Claude settings');
+  const root = normalizeHooksRoot(parsed);
+  claudeEntries(root, 'PreToolUse');
+  const compact = getClaudeCompactCommand(home);
+  const script = getPrimaryHookScriptPath('claude-code', home);
+  if (action === 'uninstall') {
+    const removed = removeCommands(root, 'PreToolUse', new Set([script, hookScriptCommand(script, 'bash'), hookScriptCommand(script, 'quoted-bash')]));
+    return removeCommands(root, 'SessionStart', new Set([compact])) || removed;
+  }
+  const preTool = ensureClaudePreToolUseHook(parsed, await getInstalledHookCommand('claude-code', home, script));
+  if (action === 'upgrade' && preTool.changed) return false;
+  return ensureClaudeCompactHook(parsed, compact) || preTool.changed;
+}
+
+async function mergeClaudeSettings(home: string, action: ClaudeAction): Promise<{ changed: boolean; backupPath?: string }> {
+  const settingsPath = getClaudeHookSettingsPath(home);
+  if (action === 'install') await mkdir(dirname(settingsPath), { recursive: true });
 
   const raw = await readOptionalUtf8(settingsPath, '{}\n');
 
   const indent = detectIndent(raw);
   const parsed = raw.trim().length === 0 ? {} : JSON.parse(raw) as Record<string, unknown>;
-  const { changed, parsed: updated } = ensureClaudePreToolUseHook(parsed, command);
-  if (!changed) {
+  if (!await updateClaudeHooks(parsed, home, action)) {
     return { changed: false };
   }
 
   const backupPath = await writeBackupIfPresent(settingsPath, raw);
 
-  await writeFile(settingsPath, JSON.stringify(updated, null, indent) + '\n', 'utf-8');
+  await writeFile(settingsPath, JSON.stringify(parsed, null, indent) + '\n', 'utf-8');
   return { changed: true, backupPath };
 }
 
-async function mergeVsCodeHookSettings(settingsPath: string, command: string): Promise<{ changed: boolean; backupPath?: string }> {
+export async function repairClaudeHookRegistration(home: string): Promise<boolean> {
+  return (await mergeClaudeSettings(home, 'upgrade')).changed;
+}
+
+export async function uninstallClaudeCodePermissionHook(options: InstallPermissionHookOptions = {}) {
+  const home = options.homeDir ?? homedir();
+  const settingsPath = getClaudeHookSettingsPath(home);
+  const { changed } = await mergeClaudeSettings(home, 'uninstall');
+  await rm(getPermissionHookMarkerPath(home, 'claude-code'), { force: true });
+  const legacy = getPermissionHookMarkerPath(home);
+  const raw = await readOptionalUtf8(legacy, '{}');
+  let marker: unknown;
+  try {
+    marker = JSON.parse(raw);
+  } catch {
+    // Keep a corrupt marker since we cannot verify which installation owns it.
+    return { removed: changed, settingsPath };
+  }
+  if (isEntry(marker) && marker.host === 'claude-code' && marker.settingsPath === settingsPath) await rm(legacy, { force: true });
+  return { removed: changed, settingsPath };
+}
+
+async function mergePreToolUseSettings(settingsPath: string, command: string): Promise<{ changed: boolean; backupPath?: string }> {
   await mkdir(dirname(settingsPath), { recursive: true });
 
   const raw = await readOptionalUtf8(settingsPath, '{}\n');
@@ -422,7 +507,7 @@ async function installClaudeCodePermissionHook(
   const host = 'claude-code';
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getClaudeHookSettingsPath(homeDir);
-  const settingsResult = await mergeClaudeSettings(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
+  const settingsResult = await mergeClaudeSettings(homeDir, 'install');
   const markerPath = await writeHookMarker(homeDir, {
     host,
     scriptPath,
@@ -455,7 +540,7 @@ async function installVsCodePermissionHook(
   const { scriptPath } = await installHookAssetsForHost(host, homeDir, sourceScriptPath);
   const settingsPath = getVsCodeHookSettingsPath(homeDir);
   const userSettingsPath = getVsCodeUserSettingsPath(homeDir);
-  const hookResult = await mergeVsCodeHookSettings(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
+  const hookResult = await mergePreToolUseSettings(settingsPath, await getInstalledHookCommand(host, homeDir, scriptPath));
   const userSettingsResult = await mergeVsCodeUserSettings(userSettingsPath);
   const markerPath = await writeHookMarker(homeDir, {
     host,
@@ -526,7 +611,7 @@ async function installCursorPermissionHook(
   let additionalPaths: string[] | undefined;
   if (hasGrokHome(homeDir)) {
     const grokSettings = getGrokHookSettingsPath(homeDir);
-    await mergeClaudeSettings(grokSettings, getGrokHookCommand(homeDir));
+    await mergePreToolUseSettings(grokSettings, getGrokHookCommand(homeDir));
     additionalPaths = [grokSettings];
   }
   const markerPath = await writeHookMarker(homeDir, {

@@ -1,3 +1,4 @@
+import { correctStoredMemory } from './memoryValues.js';
 import { parseMemoryRetentionDays, resolveMemoryStorageBackend } from './memoryConfiguration.js';
 import { Memory, type MemoryMetadata } from './Memory.js';
 import type { ElementManagerDeps } from '../base/BaseElementManager.js';
@@ -65,6 +66,7 @@ export class MemoryDefinitionReader {
       this.reportOversizedLegacyMemory(parsed.data as Record<string, unknown>, content.length);
     }
 
+    if (stored) correctStoredMemory(parsed.data as Record<string, unknown>);
     return { data: parsed.data as Record<string, unknown>, content: parsed.content };
   }
 
@@ -130,6 +132,8 @@ export class MemoryDefinitionReader {
 
     const entries = parsedData.data.entries;
     if (Array.isArray(entries) && entries.length > 0) {
+      const nonfinite = Object.entries(memory.metadata).filter(([, value]) =>
+        typeof value === 'number' && !Number.isFinite(value));
       memory.deserializeRuntimeState(JSON.stringify({
         id: memory.id,
         type: memory.type,
@@ -138,6 +142,7 @@ export class MemoryDefinitionReader {
         extensions: memory.extensions,
         entries,
       }), memory, options);
+      Object.assign(memory.metadata, Object.fromEntries(nonfinite));
     }
 
     if (parsedData.content.trim()) {
@@ -174,9 +179,9 @@ export class MemoryDefinitionReader {
     const result = this.validationService.validateAndSanitizeInput(input, {
       maxLength: SECURITY_LIMITS.MAX_NAME_LENGTH, allowSpaces: true,
     });
-    return result.isValid && result.sanitizedValue !== undefined
-      ? { name: result.sanitizedValue }
-      : { refusal: new Error(`Invalid memory name: ${result.errors?.join(', ')}`) };
+    if (result.isValid && result.sanitizedValue !== undefined) return { name: result.sanitizedValue };
+    const error = new Error(`Invalid memory name: ${result.errors?.join(', ')}`);
+    return { refusal: markContentRejection(error, 'name', undefined, loadIssue('name has an invalid field value')) };
   }
 
   private parseMemoryFile(parsed: ParsedMemoryData): { metadata: MemoryMetadata; content: string } {
@@ -188,7 +193,7 @@ export class MemoryDefinitionReader {
     // Validate original fields before sanitizing so normalization cannot mask invalid input.
     const nameInput = metadataSource.name || DEFAULT_MEMORY_NAME;
     const checkedName = this.validateMemoryName(nameInput);
-    if ('refusal' in checkedName) throw markContentRejection(checkedName.refusal, 'name', undefined, loadIssue('name has an invalid field value'));
+    if ('refusal' in checkedName) throw checkedName.refusal;
     const sanitizedName = checkedName.name;
 
     let sanitizedDescription = '';
@@ -220,12 +225,14 @@ export class MemoryDefinitionReader {
         [],
       triggers: [],
       storageBackend: resolveMemoryStorageBackend<MemoryMetadata['storageBackend']>(metadataSource),
+      ...(metadataSource.retention_policy === undefined ? {} : {retention_policy: metadataSource.retention_policy}),
       retentionDays: metadataSource.retention_policy?.default ?
         this.parseRetentionDays(metadataSource.retention_policy.default) :
-        (metadataSource.retentionDays || MEMORY_CONSTANTS.DEFAULT_RETENTION_DAYS),
+        (metadataSource.retentionDays ?? MEMORY_CONSTANTS.DEFAULT_RETENTION_DAYS),
       privacyLevel: metadataSource.privacy_level || metadataSource.privacyLevel || MEMORY_CONSTANTS.DEFAULT_PRIVACY_LEVEL,
       searchable: metadataSource.searchable !== false,
-      maxEntries: metadataSource.maxEntries || MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT,
+      ...(metadataSource.retentionPolicy === undefined ? {} : {retentionPolicy: metadataSource.retentionPolicy}),
+      maxEntries: metadataSource.maxEntries ?? MEMORY_CONSTANTS.MAX_ENTRIES_DEFAULT,
       // Even an invalid or null camelCase value must win over the alias and eviction default.
       onFull: Object.hasOwn(metadataSource, 'onFull')
         ? metadataSource.onFull

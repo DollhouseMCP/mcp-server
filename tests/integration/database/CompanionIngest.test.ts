@@ -28,9 +28,9 @@ describePg('Companion producer credentials under PostgreSQL RLS', () => {
   const foreign = { Authorization: 'Bearer other' };
   const dispatch = jest.fn<ApnsPushDispatcher['dispatch']>(async () => 1);
   const dispatchEncrypted = jest.fn<ApnsPushDispatcher['dispatchEncrypted']>(async () => 1);
-  const post = (token: string) => request(app).post('/api/v1/companion/events/ingest')
-    .auth(token, { type: 'bearer' }).send({ source: 'agent', event_id: 'task', title: 'Task', body: 'private content' });
-  const mint = () => request(app).post(path).set(mobile).send({ label: ' Cafe\u0301 ', source_scope: 'agent' }).expect(201);
+  const post = (token: string, source = 'agent') => request(app).post('/api/v1/companion/events/ingest')
+    .auth(token, { type: 'bearer' }).send({ source, event_id: 'task', title: 'Task', body: 'private content' });
+  const mint = (source_scope = 'agent') => request(app).post(path).set(mobile).send({ label: ' Cafe\u0301 ', source_scope }).expect(201);
   let other: string;
 
   beforeAll(async () => {
@@ -64,15 +64,30 @@ describePg('Companion producer credentials under PostgreSQL RLS', () => {
   });
   afterAll(closeTestDb);
 
-  it('delivers a mobile reply only to an authorized producer and keeps the receipt after revocation', async () => {
+  it('keeps Dollhouse and Zulip credentials isolated through storage, authentication and dispatch', async () => {
+    const dollhouse = (await mint('dollhouse')).body;
+    const zulip = (await mint('zulip')).body;
+    const mismatch = { code: 'source_scope_mismatch' };
+    await post(zulip.token, 'dollhouse').expect(403, mismatch);
+    await post(dollhouse.token, 'zulip').expect(403, mismatch);
+    expect(dispatch).not.toHaveBeenCalled();
+    for (const { token, source_scope } of [zulip, dollhouse]) {
+      await post(token, source_scope).expect(200);
+    }
+    expect(alerts.list(owner).map(alert => alert.source)).toEqual(['dollhouse', 'zulip']);
+    const list = await request(app).get(path).set(mobile).expect(200);
+    expect(list.body.tokens).toContainEqual(expect.objectContaining({ token_id: dollhouse.token_id, source_scope: 'dollhouse' }));
+  });
+
+  it.each(['agent', 'dollhouse'])('delivers a %s reply only to an authorized producer and keeps the receipt after revocation', async source => {
     const client = request(app);
     const alertId = randomUUID();
     const alert = '/api/v1/companion/alerts/' + alertId;
     const poll = '/api/v1/companion/events/replies';
     const { device_id: reply_id, ...encrypted } = envelope(randomUUID(), pushKey());
-    const input = { ...encrypted, reply_id, source: 'agent' };
-    const { token, token_id } = (await mint()).body;
-    const scoped = await client.post(path).set(mobile).send({ label: 'Chat', source_scope: 'zulip' }).expect(201);
+    const input = { ...encrypted, reply_id, source };
+    const { token, token_id } = (await mint(source)).body;
+    const scoped = await mint('zulip');
     const ack = (bearer: string) => client.post(poll + '/' + reply_id + '/ack').auth(bearer, { type: 'bearer' });
     const pending = (bearer: string) => client.get(poll).auth(bearer, { type: 'bearer' }).expect('Cache-Control', 'no-store');
     const submitted = await client.post(alert + '/reply').set(mobile).send(input).expect(202);
@@ -109,15 +124,15 @@ describePg('Companion producer credentials under PostgreSQL RLS', () => {
     }
   });
 
-  it('discovers only current owner keys and filters foreign, legacy, rotated and revoked recipients', async () => {
+  it.each(['agent', 'dollhouse'] as const)('filters foreign, legacy, rotated and revoked recipients for encrypted %s events', async source => {
     const audit = jest.spyOn(SecurityMonitor, 'logSecurityEvent').mockImplementation(() => {});
     const client = request(app);
     const api = '/api/v1/companion';
     const devices = api + '/devices';
-    const { token } = (await mint()).body;
+    const { token } = (await mint(source)).body;
     const lookup = () => client.get(api + '/events/push-keys').auth(token, { type: 'bearer' }).expect('Cache-Control', 'no-store');
     const send = (encrypted_payloads: ReturnType<typeof envelope>[]) => client.post(api + '/events/ingest')
-      .auth(token, { type: 'bearer' }).send({ event_id: 'one', source: 'agent', encrypted_payloads });
+      .auth(token, { type: 'bearer' }).send({ event_id: 'one', source, encrypted_payloads });
     const registration = { bundle_id: 'org.example.app', apns_environment: 'sandbox', apns_token: randomBytes(32).toString('hex') };
     const key = pushKey();
     const current = pushKey();
@@ -140,7 +155,7 @@ describePg('Companion producer credentials under PostgreSQL RLS', () => {
       expect(dispatchEncrypted).not.toHaveBeenCalled();
       const item = envelope(device_id, current);
       const result = await send([...excluded, item]).expect(200);
-      const alert = { alert_id: result.body.alert_id, created_at: expect.any(String), source: 'agent' as const,
+      const alert = { alert_id: result.body.alert_id, created_at: expect.any(String), source,
         encrypted: true as const, encrypted_payloads: [item] };
       expect(dispatchEncrypted).toHaveBeenCalledWith(owner, alert);
       expect(dispatch).not.toHaveBeenCalled();

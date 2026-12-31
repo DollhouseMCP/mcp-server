@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { compactSessionKey, hookPresenceRoot, listPresenceNames, readPeerPresence, requestHookPeer } from '../../../scripts/permission-hook-peer.mjs';
 import { logger } from '../../../src/utils/logger.js';
 import { BuildInfoService } from '../../../src/services/BuildInfoService.js';
 import type { IFileOperationsService } from '../../../src/services/FileOperationsService.js';
@@ -43,6 +45,40 @@ describe('permission hook connection lifecycle', () => {
     ready?.();
     expect(await directory.list('claude_code')).toEqual([]);
   });
+  it('binds signed recovery to the initialized Claude session without evaluating a permission', async () => {
+    const id = randomUUID();
+    jest.replaceProperty(process, 'env', { ...process.env, CLAUDE_CODE_SESSION_ID: id });
+    const tracker = new ContextTracker();
+    const session = createStdioSession();
+    const server = { getClientVersion: () => ({ name: 'claude-code' }), oninitialized: () => {} };
+    const recoverAfterCompaction = jest.fn(async () => {
+      expect(tracker.getContext()?.session).toEqual(session);
+      return { policyRevision: 'test', additionalContext: 'verified' };
+    });
+    const handleRead = jest.fn();
+    dispose = attachPermissionHookConnection({ server, runDir, tracker, session,
+      handler: { recoverAfterCompaction, handleRead } as unknown as MCPAQLHandler, whenReady: start => start() });
+    server.oninitialized();
+    const root = hookPresenceRoot(runDir);
+    let names = await listPresenceNames(root);
+    for (let attempt = 0; !names.length && attempt < 100; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      names = await listPresenceNames(root);
+    }
+    expect(names).toHaveLength(1);
+    const peer = await readPeerPresence(root, names[0]);
+    expect(peer.compactSession).toBe(compactSessionKey(id));
+    const request = (body: unknown, key = peer.key) => requestHookPeer(peer.port, key, '/compact', body, undefined, 2000);
+    const body = { compactSession: peer.compactSession };
+    await expect(request(body, 'wrong-key')).rejects.toThrow('unavailable');
+    await expect(request({ compactSession: compactSessionKey(randomUUID()) })).rejects.toThrow('unavailable');
+    await expect(request({ ...body, tool_name: 'Bash' })).rejects.toThrow('unavailable');
+    expect(recoverAfterCompaction).not.toHaveBeenCalled();
+    await expect(request(body)).resolves.toMatchObject({ additionalContext: 'verified' });
+    expect(recoverAfterCompaction).toHaveBeenCalledTimes(1);
+    expect(handleRead).not.toHaveBeenCalled();
+  });
+
   it('never guesses an unknown initialized host from a session id or ambient terminal', async () => {
     const warning = jest.spyOn(logger, 'warn');
     const server = { getClientVersion: () => ({ name: 'unrecognized-client' }), oninitialized: () => {} };

@@ -1,57 +1,21 @@
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-export interface HookStartup {
-  hostPlatform: string;
-  connectionId: string;
-  pid: number;
-}
-export interface HookPresence extends HookStartup {
-  version: 1;
-  id: string;
-  expiresAt: number;
-  port: number;
-  key: string;
-}
-const NAME = /^session-[a-f0-9-]{36}\.json$/u;
-function privateEntry(state: Awaited<ReturnType<typeof lstat>>, directory = false): boolean {
-  return (directory ? state.isDirectory() : state.isFile() && state.nlink === 1) &&
-    (typeof process.getuid !== 'function' || (Number(state.uid) === process.getuid() && (Number(state.mode) & 0o7777) === (directory ? 0o700 : 0o600)));
-}
-export function hookPresenceRoot(runDir: string): string { return join(runDir, 'hook-sessions'); }
+import {
+  PRESENCE_NAME, privateEntry, readPresence, type HookPresence, type HookStartup,
+} from '../../scripts/permission-hook-peer.mjs';
+export {
+  hookPresenceRoot, listPresenceNames, readPresence, type HookPresence, type HookStartup,
+} from '../../scripts/permission-hook-peer.mjs';
+
 export async function ensurePresenceRoot(root: string): Promise<void> {
   await mkdir(root, { recursive: true, mode: 0o700 });
   if (!privateEntry(await lstat(root), true)) throw new Error('Unsafe hook presence directory');
 }
-export async function readPresence(root: string, name: string): Promise<unknown> {
-  if (!NAME.test(name) || !privateEntry(await lstat(root), true)) throw new Error('Unsafe hook presence path');
-  const path = join(root, name);
-  const entry = await lstat(path);
-  if (!privateEntry(entry) || entry.size > 8192) throw new Error('Unsafe hook presence file');
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const state = await file.stat();
-    if (!privateEntry(state) || state.dev !== entry.dev || state.ino !== entry.ino) throw new Error('Hook presence changed');
-    const data = Buffer.alloc(8193);
-    const { bytesRead } = await file.read(data, 0, data.length, 0);
-    if (bytesRead > 8192) throw new Error('Oversized hook presence');
-    return JSON.parse(data.subarray(0, bytesRead).toString('utf8')) as unknown;
-  } finally { await file.close(); }
-}
-export async function listPresenceNames(root: string): Promise<string[]> {
-  try {
-    if (!privateEntry(await lstat(root), true)) throw new Error('Unsafe hook presence directory');
-    const entries = await readdir(root);
-    return entries.filter(name => NAME.test(name)).sort((a, b) => a.localeCompare(b));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
-}
 export async function writePresence(root: string, name: string, record: HookPresence | HookStartup): Promise<void> {
-  if (!NAME.test(name)) throw new Error('Invalid hook presence identity');
+  if (!PRESENCE_NAME.test(name)) throw new Error('Invalid hook presence identity');
   await ensurePresenceRoot(root);
   const pending = join(root, `.pending-${randomUUID()}`);
   const file = await open(pending, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);

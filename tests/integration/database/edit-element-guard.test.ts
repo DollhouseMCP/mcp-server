@@ -56,7 +56,17 @@ describe.each(['file', 'database'])('%s edited object guard', backend => {
       await memories.replaceEditedElement(current.element, current);
       return {forked: false};
     });
-    await expect(editElement(context, {name: 'fork-dependency', type: 'memories', input: {priority: 999}})).rejects.toMatchObject({code: 'element_request_invalid'});
+    await expect(editElement(context, {name: 'fork-dependency', type: 'memories', input: {priority: 999}}))
+      .rejects.toMatchObject({code: 'element_request_invalid'});
+    expect(context.forkOnEditStrategy.evaluateAndFork).not.toHaveBeenCalled();
+    const check = memories.validateEditRequest.bind(memories);
+    jest.spyOn(memories, 'validateEditRequest').mockImplementation(async (element, changes, options) => {
+      if (element.metadata.autoLoad) return {isValid: false, errors: ['Changed auto-load configuration'], warnings: []};
+      return check(element, changes, options);
+    });
+    await expect(editElement(context, {name: 'fork-dependency', type: 'memories', input: {priority: 8}}))
+      .rejects.toMatchObject({code: 'element_request_invalid'});
+    expect(context.forkOnEditStrategy.evaluateAndFork).toHaveBeenCalledTimes(1);
     expect((await memories.findForUpdate('fork-dependency'))!.element.metadata).toMatchObject({autoLoad: true, priority: 5});
   });
 

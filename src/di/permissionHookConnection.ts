@@ -39,11 +39,16 @@ export function attachPermissionHookConnection(options: {
   };
   const publish = (hostPlatform: string) => {
     if (closed || pending) return;
-    pending = publishLocalHookSession({ runDir: options.runDir, hostPlatform, evaluate: input => {
-      if (closed) return Promise.resolve({ status: 'outage', code: 'session_unavailable' });
+    const inSession = async <T>(read: () => Promise<T>) => {
+      if (closed) throw new Error('Hook connection closed');
       const context = options.tracker.createSessionContext('llm-request', options.session, { source: 'permission-hook' });
-      return options.tracker.runAsync(context, () => evaluateConnectionHookPolicy(options.handler, input));
-    } });
+      return options.tracker.runAsync(context, read);
+    };
+    pending = publishLocalHookSession({
+      runDir: options.runDir, hostPlatform,
+      evaluate: input => inSession(() => evaluateConnectionHookPolicy(options.handler, input)),
+      recover: () => inSession(() => options.handler.recoverAfterCompaction()),
+    });
     // Keep the unready marker until an authenticated policy peer is discoverable.
     void pending.then(async () => {
       await clearStartup();

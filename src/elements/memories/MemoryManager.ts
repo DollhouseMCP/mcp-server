@@ -31,7 +31,7 @@ import { BaseElementManager, type MemberActivationFence, type ActivationPublicat
 import {
   STORAGE_LAYER_CONFIG
 } from '../../config/performance-constants.js';
-import { isWritableStorageLayer, type ElementSaveOptions, type SaveAttemptWitness, type UnindexedEntry } from '../../storage/IStorageLayer.js';
+import { isWritableStorageLayer, type ElementSaveOptions, type SaveAttemptWitness, type StorageCollectionOptions, type UnindexedEntry } from '../../storage/IStorageLayer.js';
 import { ELEMENT_FILE_EXTENSIONS, acceptedExtensions, canonicalElementName } from '../../storage/ElementNameKeys.js';
 import { markContentRejection } from '../../security/contentRejection.js';
 import { callerNamesOf, certifyNamedCandidate } from '../base/ElementNameEvidence.js';
@@ -43,7 +43,7 @@ const _packageLocator = new PackageResourceLocator();
 // override's return-type annotation if needed in future.
 import { isAbsentPathError } from '../../services/FileOperationsService.js';
 import { sanitizeStorageError } from '../../storage/StorageScanError.js';
-import { collectionReportNotice, requireCompleteCollection, type CollectionReport } from '../base/CollectionReport.js';
+import { collectionReportNotice, collectionSurvivors, requireCompleteCollection, type CollectionReport } from '../base/CollectionReport.js';
 import { ElementIndeterminateError, ElementMissingError, ElementReadError, callerReadFailure, elementReadFailure, isRejectedDefinition } from '../base/ElementReadError.js';
 import { ValidationError } from '../../security/errors.js';
 import { BoundedDiagnosticMap } from '../../utils/BoundedDiagnosticMap.js';
@@ -53,6 +53,8 @@ import { SecurityMonitor, type SecurityEvent } from '../../security/securityMoni
 import { logger } from '../../utils/logger.js';
 import { SecureYamlParser, hasFrontmatterFraming, matchFrontmatterFrame } from '../../security/secureYamlParser.js';
 import { MEMORY_CONSTANTS, MEMORY_SECURITY_EVENTS, SEED_MEMORY_FILENAME } from './constants.js';
+import { prepareStoredMemory } from './storedMemoryValues.js';
+import { dropMemoryRequestKeys, memoryRequestPatch, overlayMemoryRequest, applyMemoryValues, assertMemoryValues, checkMemoryMirrors, correctStoredMemory, memoryMirrorsForWrite } from './memoryValues.js';
 import { validateMemoryControlFields } from './memoryYamlValidation.js';
 import { MemoryType } from './types.js';
 import type { SerializationService } from '../../services/SerializationService.js';
@@ -411,12 +413,24 @@ export class MemoryManager extends BaseElementManager<Memory> {
    *
    * This is the INPUT counterpart to serializeElement() (OUTPUT).
    */
+  protected override prepareStoredSource(content: string): string {
+    return prepareStoredMemory(content);
+  }
+
   protected override sourceDefinitionName(data: Record<string, unknown>): unknown {
     const metadata = data.metadata && typeof data.metadata === 'object' ? data.metadata as Record<string, unknown> : data;
     return metadata.name;
   }
 
-  protected override validateSourceMetadata(raw: Record<string, unknown>): void {
+  protected override storedRequestFields(fields: Record<string, unknown>): Record<string, unknown> {
+    const stored = structuredClone(fields);
+    correctStoredMemory(stored);
+    return stored;
+  }
+
+  protected override validateSourceMetadata(raw: Record<string, unknown>, stored = false): void {
+    if (stored) correctStoredMemory(raw);
+    assertMemoryValues((raw.metadata ?? raw) as object);
     if (!validateMemoryControlFields(raw)) throw markContentRejection(new Error('Invalid memory source control fields'), 'metadata', {sourceReason: 'memory_controls'});
   }
 
@@ -755,7 +769,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     const write = () => this.saveMemoryKnown(element, filePath, options, attempt, verifyUnacknowledgedSource, source);
     if (!this.memoryUpgrade) return write();
     // Quiet candidates still normalize; the repair audit waits for live publication.
-    if (!this.guardedUpdateAdapter && !source) this.repairLegacySaveName(element, !unacknowledgedAppend);
+    if (!this.guardedUpdateAdapter && !source) this.repairLegacySaveName(element, witness, !unacknowledgedAppend);
     // A definite pure validation refusal is not a started/unknown write.
     this.validateSaveValues(element, options?.saveAttempt);
     // Capture owner/root before the preflight await.
@@ -924,11 +938,12 @@ export class MemoryManager extends BaseElementManager<Memory> {
   }
 
   /** Existing legacy repair must precede the frozen retry target and payload. */
-  private repairLegacySaveName(element: Memory, emitAudit = true): void {
+  private repairLegacySaveName(element: Memory, attempt: SaveAttemptWitness = {}, emitAudit = true): void {
     // Issue #39: Auto-repair corrupted backup names before saving
     const memoryName = element.metadata.name;
     const originalName = legacySaveName(memoryName);
     if (originalName !== undefined) {
+      checkDefinition(element, attempt);
       logger.warn(
         `[MemoryManager] Issue #39: Detected corrupted backup name '${memoryName}', ` +
         `auto-repairing to '${originalName}'`
@@ -960,7 +975,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
       if (attempt) attempt.phase = 'known-committed';
       return;
     }
-    if (!source) this.repairLegacySaveName(element);
+    if (!source) this.repairLegacySaveName(element, options?.saveAttempt);
 
     this.validateSaveValues(element, options?.saveAttempt);
 
@@ -1067,14 +1082,17 @@ export class MemoryManager extends BaseElementManager<Memory> {
   }
 
   /** Internal captured-byte comparison; never loads storage, binds a token or publishes a cache. */
-  async assertGuardedReadFidelity(content: string, locator: string, logicalName: string): Promise<void> {
+  async assertGuardedReadFidelity(content: string, locator: string, logicalName: string, stored = false): Promise<void> {
     const raw = SecureYamlParser.parseRawYaml(content, {
-      maxSize: MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE, contentPolicy: 'structure-only', numericPolicy: 'read-fidelity',
+      maxSize: MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE, contentPolicy: 'structure-only', numericPolicy: stored ? 'stored-memory-fidelity' : 'read-fidelity',
     });
     if (!validateMemoryControlFields(raw)) throw new Error('Invalid memory control fields');
+    if (stored) correctStoredMemory(raw);
+    else assertMemoryValues((raw.metadata ?? raw) as object);
     const decoded = await this.parseMetadata(structuredClone(raw));
+    if (!stored) checkMemoryMirrors(raw.extensions, decoded);
     const memory = await this.hydrateDefinitionFromContent(content, locator,
-      { suppressLoadPolicy: true, quietMemory: true });
+      { stored, suppressLoadPolicy: true, quietMemory: true });
     if (memory.metadata.name !== logicalName) throw new Error('Memory read owner name mismatch');
     assertHydratedMemoryReadFidelity(raw, memory, decoded.retentionDays);
   }
@@ -1394,7 +1412,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     const yamlContent = await this.serializeElement(element);
     checkSerialized(attempt, () => this.validateSerializedContent(yamlContent));
     const prospective = options?.rawName === undefined ? options?.source ?? yamlContent : this.serializeMemoryDefinition(element, options.rawName);
-    await admitRead(this, prospective, reference ?? await this.resolveMemorySavePath(element), attempt);
+    await admitRead(this, prospective, reference ?? await this.resolveMemorySavePath(element), attempt, options?.source !== undefined);
     options?.admitted?.(prospective);
   }
 
@@ -1506,6 +1524,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
         'Malicious YAML content detected in memory metadata, instructions, or auxiliary entry fields'
       ));
     }
+    assertMemoryValues((parsedYaml.metadata ?? parsedYaml) as object);
     const validationMs = Date.now() - validationStart;
     if (validationMs > 50) {
       logger.warn(`[MemoryManager] Write-path YAML validation took ${validationMs}ms for ${yamlContent.length} bytes`);
@@ -1592,10 +1611,29 @@ export class MemoryManager extends BaseElementManager<Memory> {
     return this.readMemoryReport(options);
   }
 
-  override summaryReport(options?: { includePublic?: boolean }): Promise<CollectionReport<ElementIndexEntry>> {
+  override async summaryReport(options?: StorageCollectionOptions): Promise<CollectionReport<ElementIndexEntry>> {
     this.assertReportOptions(options);
-    // The storage snapshot supplies the same newest-owner shadowsSurvivors verdict as listReport.
-    return super.summaryReport(options);
+    const report = await super.summaryReport(options);
+    if (!options?.verifySources) return report;
+
+    // Use the loader's name for LIST, keeping the original spelling for display.
+    // Guarded lookups and sync still need the unmodified storage entries.
+    const items: ElementIndexEntry[] = [];
+    const failures = [...report.failures];
+    for (const entry of report.items) {
+      const checked = this.reader.validateMemoryName(entry.name);
+      if ('refusal' in checked) {
+        const error = elementReadFailure(checked.refusal, entry.filePath);
+        if (!(error instanceof ElementReadError)) throw error;
+        failures.push({ reference: entry.filePath, elementName: entry.name, error });
+      } else {
+        items.push({ ...entry, name: checked.name, displayName: entry.name });
+      }
+    }
+    if (!failures.length) return { ...report, items };
+    // A failed newer copy may shadow a survivor under its logical name.
+    const normalized = { ...report, items, failures, complete: false };
+    return { ...normalized, items: collectionSurvivors(normalized, entry => entry.name) };
   }
 
   private assertReportOptions(options?: { includePublic?: boolean }): void {
@@ -1782,7 +1820,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
           const filePath = memory.getFilePath() || 'unknown';
 
           try {
-            // Update the name
+            checkDefinition(memory);
             memory.assignName(repairedName);
 
             // Save the repaired memory
@@ -2407,6 +2445,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
       const message = 'Memory create does not support metadata.entries; supply content or author a structured memory definition';
       throw new ElementRequestValidationError([message], [{path: 'entries', message}]);
     }
+    const patch = memoryRequestPatch({fields: metadata, prefix: ''});
     // Use specialized validator for input validation
     const validationResult = await this.validateAuthoredCreate({...metadata, entries: metadata.content === undefined ? [] : [{content: metadata.content}]}, {
       name: metadata.name,
@@ -2428,6 +2467,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
       // Separate content and instructions from metadata fields
       // Creation always assigns a fresh identity; only loading restores one.
       const { content, instructions, ...metadataFields } = metadata;
+      overlayMemoryRequest(metadataFields, patch);
       delete metadataFields.unique_id;
       metadataFields.name = name;
 
@@ -2498,6 +2538,8 @@ export class MemoryManager extends BaseElementManager<Memory> {
     // 2. Saved memory files: nested under 'metadata' key
     // This matches main's parseMemoryFile logic: yamlData.metadata || yamlData
     const metadata = parsed.metadata || parsed;
+    assertMemoryValues(metadata);
+    applyMemoryValues(metadata, metadata);
     const entries = parsed.entries || parsed.data?.entries;
 
     // Validate required fields
@@ -2584,6 +2626,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
         }
       }
 
+      correctStoredMemory(parsed);
       return await this.createMemoryFromParsed(parsed, markdownContent, events);
 
     } catch (error) {
@@ -2593,6 +2636,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
         source: 'MemoryManager.importElement',
         details: `Failed to import memory: ${error}`
       });
+      if (error instanceof ElementRequestValidationError) throw error;
       throw new Error(`Failed to import memory: ${error}`);
     }
   }
@@ -2645,7 +2689,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
   /** Preserve entry identities in request projections instead of the human-readable content view. */
   override definitionRequestFields(element: Memory): Record<string, unknown> {
     const entries = element.getAllEntries();
-    const content = this.serializeMemoryDefinition(element);
+    const content = this.serializeMemoryDefinition(element, undefined, true);
     return {...super.definitionRequestFields(element), entries, content, serializedDefinitionSize: content.length};
   }
 
@@ -2657,10 +2701,13 @@ export class MemoryManager extends BaseElementManager<Memory> {
     }
   }
 
-  private serializeMemoryDefinition(element: Memory, rawName = this.consoleSerializationNames.get(element)): string {
+  private serializeMemoryDefinition(element: Memory, rawName = this.consoleSerializationNames.get(element), baseline = false): string {
     const stats = element.getStats();
     // Issue #755: Serialize type as singular and persist unique_id
-    const metadata = { ...element.metadata };
+    const metadata = {...structuredClone(element.metadata)};
+    dropMemoryRequestKeys(metadata);
+    if (!baseline) assertMemoryValues(metadata);
+    applyMemoryValues(metadata, metadata);
     if (rawName !== undefined) metadata.name = rawName;
     metadata.type = toSingularLabel(ElementType.MEMORY) as any;
     (metadata as any).format_version = 'v2';  // Fix #912/#918: Explicit format marker
@@ -2668,7 +2715,7 @@ export class MemoryManager extends BaseElementManager<Memory> {
     const payload: Record<string, unknown> = {
       metadata,
       ...(element.instructions ? { instructions: element.instructions } : {}),
-      extensions: element.definitionExtensionsForWrite(),
+      extensions: element.persistedExtensionFields().extensions ?? memoryMirrorsForWrite(element.extensions ?? {}, metadata),
       stats: {
         totalEntries: stats.totalEntries,
         totalSize: stats.totalSize,

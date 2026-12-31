@@ -9,6 +9,7 @@
  * @module MemoryRetentionStrategy
  */
 
+import { retentionBlocked } from '../../../elements/memories/memoryValues.js';
 import { ElementType } from '../../../portfolio/types.js';
 import type { MemoryEntry } from '../../../elements/memories/types.js';
 import type { Memory } from '../../../elements/memories/Memory.js';
@@ -45,6 +46,7 @@ export class MemoryRetentionStrategy implements IRetentionStrategy<RetainableMem
   getRetainableItems(element: unknown): Map<string, RetainableMemoryEntry> {
     const memory = element as Memory;
     const items = new Map<string, RetainableMemoryEntry>();
+    if (retentionBlocked(memory.metadata ?? {})) return items;
 
     // Memory exposes entries through its public interface
     // We need to access the entries - check if memory has a method or property

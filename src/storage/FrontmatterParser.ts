@@ -11,10 +11,12 @@ import { SecureYamlParser } from '../security/secureYamlParser.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { elementContentContext } from '../security/elementContentContext.js';
 import { storedElementName } from './ElementNameKeys.js';
+import { elementDescription } from './elementDescription.js';
 
 export interface FrontmatterData {
   name: string;
   description: string;
+  category?: string;
   version: string;
   author: string;
   tags: string[];
@@ -36,7 +38,7 @@ export class FrontmatterParser {
       contentContext: elementContentContext(elementType),
     });
 
-    const data = parsed.data;
+    const { category, ...data } = parsed.data;
 
     // The index holds the stored name (canonical, or the type's one default), the same one the hydrated element carries.
     // A nameless definition is named by its filename stem, as the loader names it.
@@ -44,15 +46,13 @@ export class FrontmatterParser {
     const blank = typeof data.name !== 'string' || !data.name.trim();
     const sourceName = importName !== undefined && blank ? importName : data.name;
     const normalizedName = storedElementName(sourceName, elementType, stem);
-    const normalizedDescription = typeof data.description === 'string'
-      ? UnicodeValidator.normalizeProse(data.description)
-      : '';
     const normalizedVersion = typeof data.version === 'string'
       ? FrontmatterParser.normalizeText(data.version)
       : '';
     const normalizedAuthor = typeof data.author === 'string'
       ? FrontmatterParser.normalizeText(data.author)
       : '';
+    const normalizedCategory = typeof category === 'string' ? FrontmatterParser.normalizeText(category) : '';
     const normalizedTags = Array.isArray(data.tags) && data.tags.every((t: unknown) => typeof t === 'string')
       ? (data.tags as string[])
         .map(tag => FrontmatterParser.normalizeText(tag))
@@ -62,9 +62,8 @@ export class FrontmatterParser {
     return {
       ...data,
       name: normalizedName,
-      description: normalizedDescription.length > 0
-        ? normalizedDescription
-        : '',
+      description: UnicodeValidator.normalizeProse(elementDescription(data)),
+      ...(normalizedCategory.trim() ? { category: normalizedCategory } : {}),
       version: normalizedVersion.length > 0
         ? normalizedVersion
         : '1.0.0',

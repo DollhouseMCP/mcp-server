@@ -15,6 +15,7 @@ import { validateMemoryControlFields } from '../elements/memories/memoryYamlVali
 import type { ElementIndexEntry } from './types.js';
 import { isContentRejection, loadIssue, markContentRejection } from '../security/contentRejection.js';
 import { SecurityError } from '../errors/SecurityError.js';
+import { elementDescription } from './elementDescription.js';
 
 /** Metadata rejected by parsing or validation must not be indexed with defaults. */
 export class MemoryMetadataExtractionError extends Error {
@@ -56,10 +57,12 @@ export class MemoryMetadataExtractor {
       || MemoryMetadataExtractor.inferMemoryType(relativePath);
 
     const name = MemoryMetadataExtractor.normalizedString(metadataSource.name);
+    const category = MemoryMetadataExtractor.normalizedString(metadataSource.category);
     const entry: Partial<ElementIndexEntry> = {
       filePath: relativePath,
       name: name.trim() ? name : missingName,
-      description: typeof metadataSource.description === 'string' ? UnicodeValidator.normalizeProse(metadataSource.description) : '',
+      description: UnicodeValidator.normalizeProse(elementDescription(yamlData, true)),
+      ...(category.trim() ? { category } : {}),
       version: MemoryMetadataExtractor.normalizedString(metadataSource.version) || '1.0.0',
       author: MemoryMetadataExtractor.normalizedString(metadataSource.author),
       tags: MemoryMetadataExtractor.normalizedTags(metadataSource.tags),

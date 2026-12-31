@@ -26,6 +26,23 @@ export function isConditionLength(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
+type Fields = Record<string, unknown>;
+
+/** Mirror the loader's historical falsy fallbacks and discard request-only limits. */
+export function storedEnsembleFields(fields: Fields): Fields {
+  const raw = fields.resource_limits || fields.resourceLimits;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return fields;
+  const limits = {...raw} as Fields;
+  const memory = limits.max_memory_mb || limits.maxMemoryMb;
+  const execution = limits.max_execution_time_ms || limits.maxExecutionTimeMs;
+  for (const key of ['memoryMB', 'executionTimeMs', 'maxConcurrent', 'max_memory_mb', 'max_execution_time_ms',
+    'maxMemoryMb', 'maxExecutionTimeMs']) delete limits[key];
+  if (memory !== undefined) limits.maxMemoryMb = memory;
+  if (execution) limits.maxExecutionTimeMs = execution;
+  const {resource_limits: _legacy, ...rest} = fields;
+  return {...rest, resourceLimits: limits};
+}
+
 /** Persist the same condition limit that request validation resolved from either spelling. */
 export function authoredResourceLimits(metadata: Record<string, unknown>): ResourceLimits | undefined {
   const raw = (metadata.resourceLimits ?? metadata.resource_limits) as

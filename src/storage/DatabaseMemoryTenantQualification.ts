@@ -1,3 +1,4 @@
+import { visitSequentially } from '../utils/visitSequentially.js';
 /** Trusted read-only boot census. No provisioning, repair, replay or maintenance authority. */
 import { sql } from 'drizzle-orm';
 import type { DatabaseInstance } from '../database/connection.js';
@@ -64,25 +65,27 @@ export async function qualifyDatabaseMemoryTenant(deps: GuardedMemoryTenantQuali
     const inspector = new DatabaseMemoryReconciliationInspector(deps.appDb, () => deps.tenant);
     let last: string | null = null;
     let owners = 0;
-    for (;;) {
+    const inspectPage = async (): Promise<void> => {
       const page = await checked(deps.checkpoint, () => tx.execute(sql`SELECT id::text AS id FROM public.elements
         WHERE user_id=${deps.tenant}::uuid AND element_type='memories'
           AND (${last}::uuid IS NULL OR id > ${last}::uuid) ORDER BY id LIMIT ${PAGE_SIZE}`));
-      if (!page.length) break; // Explicit EOF in this same snapshot, not a short-page assumption.
+      if (!page.length) return; // Explicit EOF in this same snapshot, not a short-page assumption.
       if (page.length > PAGE_SIZE) throw new Error('Invalid memory census page');
-      for (const row of page) {
+      await visitSequentially(page.values(), async row => {
         const ownerId = requireCensusKey(row, last);
         const observed = await checked(deps.checkpoint, () => inspector.inspectGuardedReadInTransaction(tx,
-          { userId: deps.tenant, memoryId: ownerId }, deps.checkpoint));
+          { userId: deps.tenant, memoryId: ownerId }, deps.checkpoint, true));
         requireReadObservation(observed);
         await checked(deps.checkpoint, () => deps.manager.assertGuardedReadFidelity(observed.rawContent!,
-          ownerId, observed.inspection.name));
+          ownerId, observed.inspection.name, true));
         last = ownerId;
         owners += 1;
         if (!Number.isSafeInteger(owners)) throw new Error('Memory census count is unrepresentable');
         // No payload/Memory escapes this iteration; only count and key remain.
-      }
-    }
+      });
+      return inspectPage();
+    };
+    await inspectPage();
     deps.checkpoint();
     return { owners, system };
   });

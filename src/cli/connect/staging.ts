@@ -9,7 +9,8 @@ import { applyEdits, visit, type Edit, type JSONPath } from 'jsonc-parser';
 import { antigravityHookCommand } from '../../utils/antigravityHooks.js';
 import { clientTarget, hookHost, mergeClientConfig, type ClientTarget, type ConnectClient } from './clients.js';
 import { beneath, readLocalFile, type LocalFile } from './files.js';
-import { getPrimaryHookScriptPath, quotedHookCommand, getManagedHookAssets, getClaudeHookSettingsPath, getVsCodeHookSettingsPath, getVsCodeUserSettingsPath,
+import { getPrimaryHookScriptPath, quotedHookCommand, getManagedHookAssets, getClaudeCompactCommand,
+  getClaudeHookSettingsPath, getVsCodeHookSettingsPath, getVsCodeUserSettingsPath,
   getAntigravityHookSettingsPath, getGeminiHookSettingsPath, getCursorHookSettingsPath, getCodexHookSettingsPath,
   getCodexConfigPath, getWindsurfHookSettingsPaths } from '../../utils/permissionHookShared.js';
 import type { HookTargetProfile } from '../../../scripts/permission-hook-profile.mjs';
@@ -30,26 +31,30 @@ function hookFiles(host: string, home: string): string[] {
   return [...extra, ...getManagedHookAssets(host, home).map(asset => asset.targetPath),
     join(home, '.dollhouse/run', `hook-config-${host}.json`), join(home, '.dollhouse/run', `hook-installed-${host}.json`)].map(path => relative(home, path));
 }
-function isPermissionCommand(path: JSONPath, host: string): boolean {
+function isPermissionCommand(path: JSONPath, host: string, event = host === 'gemini-cli' ? 'BeforeTool' : 'PreToolUse'): boolean {
   const root = host === 'antigravity' ? 'dollhouse-gatekeeper' : 'hooks';
   if (path[0] !== root || path.at(-1) !== 'command' || typeof path[2] !== 'number') return false;
   if (host === 'cursor') return path.length === 4 && path[1] === 'preToolUse';
   if (host === 'windsurf') return path.length === 4 && (path[1] === 'pre_run_command' || path[1] === 'pre_mcp_tool_use');
-  const event = host === 'gemini-cli' ? 'BeforeTool' : 'PreToolUse';
   return path.length === 6 && path[1] === event && path[3] === 'hooks' && typeof path[4] === 'number';
 }
 
 // Installers deduplicate by exact command. Translate only this host's literal
-// wrapper registrations, preserving matchers, user commands and unrelated text.
+// registrations, preserving matchers, user commands and unrelated text.
 function rebaseHookCommands(raw: string, host: string, from: string, to: string): string {
   const script = getPrimaryHookScriptPath(host, from);
   const quote = host === 'antigravity' ? antigravityHookCommand : quotedHookCommand;
   const managed = new Set([script, 'bash ' + script, quote(script)]);
   const content = JSON.stringify(quote(getPrimaryHookScriptPath(host, to)));
+  // SessionStart invokes the script directly. Rebuild the quoted command before substituting raw paths.
+  const compact = host === 'claude-code' ? getClaudeCompactCommand(from) : undefined;
   const edits: Edit[] = [];
   visit(raw, {
     onLiteralValue(value, offset, length, _line, _column, location) {
       if (managed.has(value) && isPermissionCommand(location(), host)) edits.push({ offset, length, content });
+      if (compact && value === compact && isPermissionCommand(location(), host, 'SessionStart')) {
+        edits.push({ offset, length, content: JSON.stringify(getClaudeCompactCommand(to)) });
+      }
     },
   });
   return applyEdits(raw, edits);

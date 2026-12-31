@@ -96,7 +96,7 @@ function makeIndexData(
     };
   }
   return {
-    version: 2,
+    version: 3,
     generatedAt: new Date().toISOString(),
     entryCount: Object.keys(record).length,
     entries: record,
@@ -262,7 +262,7 @@ describe('MemoryStorageLayer', () => {
       expect(fileOps.writeFile).toHaveBeenCalled();
       const writtenContent = (fileOps.writeFile as jest.Mock<any>).mock.calls[0][1] as string;
       const parsed = JSON.parse(writtenContent) as MemoryIndexData;
-      expect(parsed.version).toBe(2);
+      expect(parsed.version).toBe(3);
       expect(parsed.entryCount).toBe(1);
     });
   });

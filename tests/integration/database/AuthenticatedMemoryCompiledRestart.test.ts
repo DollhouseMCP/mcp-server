@@ -1,6 +1,6 @@
 /** Actual compiled HTTP dispatch, verified ES256 middleware and fresh-process boot. */
 import { describe, expect, it } from '@jest/globals';
-import { ownedAuthenticated, read, text } from './fixtures/authenticated-memory-runtime.js';
+import { waitingForMemoryOwner, ownedAuthenticated, read, text } from './fixtures/authenticated-memory-runtime.js';
 import { decodeMemoryCandidate, encodeMemoryCandidate } from '../../../src/storage/DatabaseMemoryCandidateEnvelope.js';
 import { DatabaseMemoryReconciliationInspector } from '../../../src/storage/DatabaseMemoryReconciliationInspector.js';
 import type { MemoryUpdateCandidate } from '../../../src/storage/MemoryHeadUpdateAdapter.js';
@@ -123,10 +123,7 @@ required('authenticated compiled guarded memory runtime', () => {
         let ownerWait = false;
         while (Date.now() < deadline) {
           prepared = await f.maintenance`SELECT envelope,digest,status,committed_token FROM public.memory_candidate_handoffs`;
-          const waits = await f.maintenance`SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks l
-            JOIN pg_catalog.pg_stat_activity a USING(pid) WHERE a.datname=current_database()
-              AND NOT l.granted AND l.locktype='transactionid' AND a.query ILIKE '%update%elements%') AS owner_wait`;
-          ownerWait = waits[0].owner_wait;
+          ownerWait = await waitingForMemoryOwner(f);
           if (prepared.length === 2 && ownerWait) break;
           await new Promise(resolve => setTimeout(resolve, 20));
         }
@@ -223,10 +220,7 @@ required('authenticated compiled guarded memory runtime', () => {
         let ownerWait = false;
         while (Date.now() < deadline) {
           prepared = await f.maintenance`SELECT envelope,digest,status,committed_token FROM public.memory_candidate_handoffs`;
-          const waiting = await f.maintenance`SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks l
-            JOIN pg_catalog.pg_stat_activity a USING(pid) WHERE a.datname=current_database()
-              AND NOT l.granted AND l.locktype='transactionid' AND a.query ILIKE '%update%elements%') AS owner_wait`;
-          ownerWait = waiting[0].owner_wait;
+          ownerWait = await waitingForMemoryOwner(f);
           if (prepared.length === 2 && ownerWait) break;
           await new Promise(resolve => setTimeout(resolve, 20));
         }

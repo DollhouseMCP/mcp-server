@@ -1,12 +1,12 @@
 import { describe, expect, it } from '@jest/globals';
-import { createHook } from 'node:async_hooks';
+import { AsyncLocalStorage, createHook } from 'node:async_hooks';
 import { MemoryManager } from '../../../../src/elements/memories/MemoryManager.js';
 
-function drainFixture() {
+function drainFixture(onRead?: () => void) {
   const pending = new Set<Promise<void>>();
   const completed: number[] = [];
   const host = {
-    upgradeSaveOperations: pending,
+    get upgradeSaveOperations() { onRead?.(); return pending; },
     hasRetainedMemoryWork: () => false,
     flushPendingSaves: MemoryManager.prototype.flushPendingSaves,
   } as unknown as MemoryManager;
@@ -39,22 +39,34 @@ describe('MemoryManager pending save drain', () => {
   });
 
   it('keeps unsettled promises bounded across continuously arriving batches', async () => {
-    const fixture = drainFixture();
+    expect(await measurePeak(false)).toBeLessThan(40);
+    expect(await measurePeak(true)).toBeGreaterThanOrEqual(40);
+  });
+
+  async function measurePeak(leak: boolean) {
+    const release: Array<() => void> = [];
+    const fixture = drainFixture(() => {
+      if (leak) void new Promise<void>(resolve => { release.push(resolve); });
+    });
+    const scope = new AsyncLocalStorage<boolean>();
     const live = new Set<number>();
     let peak = 0;
     const hook = createHook({
       init(id, type) {
-        if (type === 'PROMISE') {
+        if (type === 'PROMISE' && scope.getStore()) {
           live.add(id);
           peak = Math.max(peak, live.size);
         }
       },
       promiseResolve(id) { live.delete(id); },
     });
+    const finishNeighbour: Array<() => void> = [];
     let finish = fixture.enqueue(0);
     hook.enable();
     try {
-      const drain = fixture.flush();
+      const drain = scope.run(true, fixture.flush);
+      // Concurrent unrelated work in this worker must not inflate the drain peak.
+      const neighbours = Array.from({length: 60}, () => new Promise<void>(resolve => { finishNeighbour.push(resolve); }));
       const batches = new Promise<void>(resolve => {
         const step = (id: number): void => {
           const previous = finish;
@@ -67,10 +79,14 @@ describe('MemoryManager pending save drain', () => {
       });
       await batches;
       await drain;
+      finishNeighbour.forEach(resolve => resolve());
+      await Promise.all(neighbours);
     } finally {
+      release.forEach(resolve => resolve());
+      scope.disable();
       hook.disable();
     }
     expect(fixture.completed).toHaveLength(500);
-    expect(peak).toBeLessThan(40);
-  });
+    return peak;
+  }
 });

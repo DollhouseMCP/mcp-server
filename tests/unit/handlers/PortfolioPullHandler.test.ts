@@ -48,6 +48,7 @@ describe('PortfolioPullHandler', () => {
         resolveDeletionTarget: jest.fn(async (name: string) => ({ kind: 'element', storageIdentity: `${name}.md`, element: { metadata: { name } } })),
         deleteResolved: jest.fn(async () => undefined),
         findForUpdate: jest.fn(async () => undefined),
+        matchesStoredSource: jest.fn(() => false),
         writeDefinitionContent: jest.fn(async () => undefined),
       })) },
       portfolioRepoManager: {
@@ -84,6 +85,26 @@ describe('PortfolioPullHandler', () => {
 
   afterEach(() => {
     jest.clearAllMocks();
+  });
+
+  it.each(['executeBoundSyncActions', 'executeSyncActions'])('counts a corrected memory as skipped in %s', async method => {
+    const manager = mockDeps.managerLookup.managerFor();
+    mockDeps.managerLookup.managerFor.mockReturnValue(manager);
+    const content = '---\nname: Example\nmaxEntries: 0\n---\nNotes';
+    mockDeps.downloader.downloadFromGitHub.mockResolvedValue({content});
+    const stored = content.replace('maxEntries: 0', 'maxEntries: 1000');
+    manager.findForUpdate.mockResolvedValue({content: stored});
+    manager.matchesStoredSource.mockReturnValue(true);
+    const action = {type: ElementType.MEMORY, name: 'Example', path: 'example.md', action: 'update'};
+    const actions = {toAdd: [], toUpdate: [action], toSkip: [], toDelete: []};
+    const execute = () => (handler as any)[method](actions, 'owner', 'repo', [], 'token');
+    await expect(execute()).resolves.toMatchObject({updated: 0, skipped: 1, refused: 0});
+    expect(manager.matchesStoredSource).toHaveBeenCalledWith(content, stored);
+    actions.toUpdate.push({...action, name: 'Missing'});
+    manager.findForUpdate.mockResolvedValueOnce({content: stored}).mockResolvedValueOnce(undefined);
+    if (method === 'executeBoundSyncActions') await expect(execute()).rejects.toMatchObject({committed: {update: []}});
+    else await expect(execute()).resolves.toMatchObject({updated: 0, skipped: 1, refused: 1});
+    expect(manager.writeDefinitionContent).not.toHaveBeenCalled();
   });
 
   it.each(['bound', 'unbound'])('keeps private identities out of all %s pull details', async mode => {

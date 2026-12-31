@@ -151,13 +151,13 @@ export class DatabaseMemoryReconciliationInspector {
 
   /** Non-destructive raw-reader qualification. Ordinary RLS visibility stays ordinary. */
   async inspectGuardedReadInTransaction(tx: DrizzleTx, captured: MemoryInspectionOwner,
-    checkpoint: () => void): Promise<{ inspection: MemoryReconciliationInspection; rawContent?: string }> {
+    checkpoint: () => void, stored = false): Promise<{ inspection: MemoryReconciliationInspection; rawContent?: string }> {
     if (!UUID.test(captured.userId) || !UUID.test(captured.memoryId)) throw new TypeError('Memory inspection requires UUIDs');
-    return this.readProjection(tx, captured, checkpoint, true);
+    return this.readProjection(tx, captured, checkpoint, true, stored);
   }
 
   private async readProjection(tx: DrizzleTx, captured: MemoryInspectionOwner, checkpoint: () => void,
-    guardedRead: boolean): Promise<{ inspection: MemoryReconciliationInspection; rawContent?: string }> {
+    guardedRead: boolean, stored = false): Promise<{ inspection: MemoryReconciliationInspection; rawContent?: string }> {
       const parentBounds = await checked(checkpoint, () => tx.select({
         rawBytes: sql<number>`octet_length(${elements.rawContent})`,
         metadataBytes: sql<number>`octet_length(${elements.metadata}::text)`,
@@ -245,7 +245,7 @@ export class DatabaseMemoryReconciliationInspector {
           }
         }
       }
-      return { inspection: this.classify(captured, parent, children, tags.map(row => row.tag), volumes, guardedRead),
+      return { inspection: this.classify(captured, parent, children, tags.map(row => row.tag), volumes, guardedRead, stored),
         ...(guardedRead ? { rawContent: parent.rawContent } : {}) };
   }
 
@@ -291,7 +291,7 @@ export class DatabaseMemoryReconciliationInspector {
   /** @internal Test-only barrier for deterministic concurrent-writer checks. */
   protected afterParentRead(): Promise<void> { return Promise.resolve(); }
 
-  private classify(owner: MemoryInspectionOwner, parent: Parent, children: ChildSnapshot[], tags: string[], volumes: Volume[], guardedRead = false): MemoryReconciliationInspection {
+  private classify(owner: MemoryInspectionOwner, parent: Parent, children: ChildSnapshot[], tags: string[], volumes: Volume[], guardedRead = false, stored = false): MemoryReconciliationInspection {
     const findings: MemoryInspectionDiagnostic[] = [];
     let findingCount = 0;
     const add = (code: string, path: string) => {
@@ -312,7 +312,7 @@ export class DatabaseMemoryReconciliationInspector {
     try {
       raw = SecureYamlParser.parseRawYaml(parent.rawContent, {
         maxSize: MEMORY_CONSTANTS.LEGACY_MAX_YAML_SIZE, contentPolicy: 'structure-only',
-        ...(guardedRead ? { numericPolicy: 'read-fidelity' as const } : {}),
+        numericPolicy: inspectionPolicy(guardedRead, stored),
       });
       if (!validateMemoryControlFields(raw)) throw new Error('Invalid memory control fields');
     } catch {
@@ -324,7 +324,8 @@ export class DatabaseMemoryReconciliationInspector {
       add('invalid_raw_entries', 'entries');
       return report('ineligible', null);
     }
-    const ambiguous = this.checkMetadata(raw, parent, tags, volumes, add, guardedRead);
+    const projection = stored ? storedProjection(raw) : raw;
+    const ambiguous = this.checkMetadata(projection, parent, tags, volumes, add, guardedRead);
     const entryStatus = this.checkEntries(rawEntries, children, add, guardedRead);
     if (guardedRead && (parent.memoryEntriesOutOfSync || parent.storageRevision <= 0n || volumes.length !== 0)) {
       add('unsupported_guarded_head', 'head');
@@ -503,7 +504,7 @@ export class DatabaseMemoryReconciliationInspector {
       ['author', extracted.author || '', parent.author],
       ['memoryType', extracted.memoryType ?? null, parent.memoryType],
       ['autoLoad', extracted.autoLoad ?? null, parent.autoLoad],
-      ['priority', extracted.priority ?? null, parent.priority],
+      ['priority', indexedPriority(extracted.priority, guardedRead), parent.priority],
       ['visibility', source.visibility ?? 'private', parent.visibility],
     ];
     for (const [field, expected, actual] of comparisons) {
@@ -566,4 +567,34 @@ export class DatabaseMemoryReconciliationInspector {
       raw.entryCount !== volume.entryCount || dates[0] !== dates[3] ||
       dates[1] !== dates[4] || dates[2] !== dates[5];
   }
+}
+
+function inspectionPolicy(guarded: boolean, stored: boolean) {
+  if (stored) return 'stored-memory-fidelity' as const;
+  return guarded ? 'read-fidelity' as const : undefined;
+}
+
+function storedProjection(raw: Record<string, unknown>): Record<string, unknown> {
+  // The parser has already proved the exact paths. Leave non-mapping
+  // values untouched so a malformed shape cannot turn into a valid object.
+  const copy = projectNumbers(raw);
+  if (Object.hasOwn(copy, 'metadata')) copy.metadata = projectMapping(copy.metadata);
+  if (Object.hasOwn(copy, 'extensions')) copy.extensions = projectMapping(copy.extensions);
+  const fields = (copy.metadata ?? copy) as Record<string, unknown>;
+  if (Object.hasOwn(fields, 'retention_policy')) fields.retention_policy = projectMapping(fields.retention_policy);
+  return copy;
+}
+
+function projectMapping(value: unknown): unknown {
+  return value && typeof value === 'object' && !Array.isArray(value) ? projectNumbers(value) : value;
+}
+
+function projectNumbers(fields: object): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(fields).map(([key, value]) =>
+    [key, typeof value === 'number' && !Number.isFinite(value) ? null : value]));
+}
+
+function indexedPriority(value: number | undefined, guarded: boolean) {
+  if (guarded && !Number.isFinite(value)) return null;
+  return value ?? null;
 }

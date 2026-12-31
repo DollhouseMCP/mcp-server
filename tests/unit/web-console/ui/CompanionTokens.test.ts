@@ -1,6 +1,9 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createDecipheriv, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { JSDOM } from 'jsdom';
+import { COMPANION_SOURCES } from '../../../../src/constants/companionSources.js';
+import { encryptedPayloads, type EncryptedPayload } from '../../../../src/web-console/modules/companion/PushEncryption.js';
+import { pushKey } from '../../../helpers/web-console/companionPush.js';
 
 type Http = (path: string, options?: { body?: unknown; signal?: AbortSignal }) => Promise<{ status: number; body?: unknown }>;
 const get = jest.fn<Http>();
@@ -10,6 +13,9 @@ const copy = jest.fn(async (_text: string) => {});
 jest.unstable_mockModule('../../../../src/web-console/ui/api.js', () => ({ get, post, del, put: jest.fn(), patch: jest.fn() }));
 const integrations = await import('../../../../src/web-console/ui/integrations.js');
 const path = '/me/companion/ingest-tokens';
+const testPath = '/me/companion/test-notification';
+const keysPath = '/me/companion/push-keys';
+const testLabel = 'Send Test Encrypted Notification';
 const secret = 'dhc_ing_' + randomBytes(32).toString('base64url');
 const first = {
   token_id: randomUUID(), label: '<img src=x>Bridge', source_scope: 'zulip', status: 'active',
@@ -32,13 +38,53 @@ function click(label: string) {
   node.click();
 }
 
-async function mount(tokens = [first], available = true) {
+async function mount(tokens = [first], available = true, testPush = false) {
   get.mockImplementation(async target => ({
     status: 200, body: target === path ? { tokens } : { integrations: [] },
   }));
-  await integrations.init(find('main'), { hasRoute: (_method: string, route: string) => available && route.startsWith(path) });
+  await integrations.init(find('main'), { hasRoute: (_method: string, route: string) =>
+    available && (route.startsWith(path) || (testPush && [keysPath, testPath].includes(route))) });
   if (available) click('Companion');
   await settle();
+}
+
+function recipient() {
+  const pair = generateKeyPairSync('x25519');
+  const public_key = pair.publicKey.export({ format: 'jwk' }).x!;
+  const key = { ...pushKey(), public_key, device_id: randomUUID() };
+  // Independently open the browser's Web Crypto output using the Companion v1 device contract.
+  function open(item: EncryptedPayload, source = 'dollhouse') {
+    const publicKey = createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'X25519', x: item.epk } });
+    const shared = diffieHellman({ privateKey: pair.privateKey, publicKey });
+    const salt = Buffer.concat([item.epk, public_key].map(value => Buffer.from(value, 'base64url')));
+    const context = `${key.device_id}|${key.key_id}|${source}`;
+    const aes = hkdfSync('sha256', shared, salt, 'dollhouse-companion-push-e2ee-v1|' + context, 32);
+    const box = createDecipheriv('aes-256-gcm', Buffer.from(aes), Buffer.from(item.nonce, 'base64url'));
+    const ct = Buffer.from(item.ct, 'base64url');
+    box.setAAD(Buffer.from(`v1|${key.alg}|${context}`));
+    box.setAuthTag(ct.subarray(-16));
+    return JSON.parse(Buffer.concat([box.update(ct.subarray(0, -16)), box.final()]).toString());
+  }
+  return { key, open };
+}
+
+async function testNotification(keys: unknown[]) {
+  await mount([], true, true);
+  get.mockResolvedValueOnce({ status: 200, body: { push_keys: keys } });
+  const status = find('#int-companion p[role=status]');
+  const complete = new Promise<void>(resolve => {
+    const observer = new window.MutationObserver(() => {
+      if (!status.textContent?.startsWith('Preparing')) {
+        observer.disconnect();
+        resolve();
+      }
+    });
+    observer.observe(status, { childList: true });
+  });
+  click(testLabel);
+  click(testLabel);
+  await complete;
+  return status.textContent;
 }
 
 function submit(label = ' Cafe\u0301 ') {
@@ -65,6 +111,60 @@ afterEach(() => {
 });
 
 describe('Integrations → Companion', () => {
+  it('offers the canonical scopes for minting and filtering without requiring test push support', async () => {
+    await mount([first, { ...first, label: 'Core', token_id: randomUUID(), source_scope: 'dollhouse' }]);
+    expect(find('main').textContent).not.toContain(testLabel);
+    const scope = find<HTMLSelectElement>('.int-token-form select');
+    expect([...scope.options].map(option => option.value)).toEqual(COMPANION_SOURCES);
+    scope.value = 'dollhouse';
+    submit();
+    await settle();
+    expect(post).toHaveBeenCalledWith(path, expect.objectContaining({ body: expect.objectContaining({ source_scope: 'dollhouse' }) }));
+    const facet = find<HTMLSelectElement>('select[name=source_scope]:not(.int-token-form select)');
+    facet.value = 'dollhouse';
+    facet.dispatchEvent(new window.Event('change'));
+    await settle();
+    expect(find('tbody').textContent).toContain('Core');
+    expect(find('tbody').textContent).not.toContain(first.label);
+  });
+
+  it('seals one source-bound message per device and posts no plaintext or credentials', async () => {
+    const devices = [recipient(), recipient()];
+    post.mockResolvedValue({ status: 200, body: { apns_accepted: 2 } });
+    expect(await testNotification(devices.map(device => device.key))).toContain('APNs accepted 2 of 2');
+    expect(get).toHaveBeenCalledWith(keysPath, expect.anything());
+    expect(post).toHaveBeenCalledTimes(1);
+    const [target, options] = post.mock.calls[0];
+    expect(target).toBe(testPath);
+    const body = options?.body as { encrypted_payloads: unknown };
+    expect(Object.keys(body)).toEqual(['encrypted_payloads']);
+    const items = encryptedPayloads.parse(body.encrypted_payloads);
+    expect(new Set(items.map(item => item.epk)).size).toBe(2);
+    devices.forEach(({ key, open }, i) => {
+      expect(items[i]).toMatchObject({ device_id: key.device_id, key_id: key.key_id });
+      expect(open(items[i])).toEqual({ v: 1, title: 'Dollhouse encryption test', body: expect.any(String) });
+      expect(() => open(items[i], 'zulip')).toThrow();
+    });
+  });
+
+  it('sends nothing for an empty enrollment or an unusable key', async () => {
+    expect(await testNotification([])).toContain('Enroll');
+    expect(await testNotification([{ ...recipient().key, public_key: 'A'.repeat(43) }])).toContain('Encryption failed');
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: 200, message: 'APNs accepted no notifications' },
+    { status: 403, message: 'Sign in again' },
+    { status: 409, message: 'Device keys changed' },
+    { status: 429, message: 'Too many requests' },
+    { status: 503, message: 'Could not send' },
+  ])('shows a safe message after test push HTTP $status', async ({ status, message }) => {
+    post.mockResolvedValueOnce({ status, body: { apns_accepted: 0, detail: secret } });
+    expect(await testNotification([recipient().key])).toContain(message);
+    expect(find('main').textContent).not.toContain(secret);
+  });
+
   it('omits the panel when the deployment does not advertise management', async () => {
     await mount([], false);
     expect(window.document.querySelector('[data-int-view=companion]')).toBeNull();

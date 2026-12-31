@@ -3,33 +3,13 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { HOOK_PLATFORMS } from '../../scripts/permission-hook-profile.mjs';
 import { normalizeHookPlatform } from './hookPlatforms.js';
 import { visitSequentially } from './visitSequentially.js';
-import { SESSION_ID_PATTERN } from '../services/sessionIdentity.js';
-import { evaluateHookPeer, startHookPeer } from './permissionHookPeer.js';
+import { LEASE_MS, compactSessionKey, processExists, readPeerPresence } from '../../scripts/permission-hook-peer.mjs';
+import { evaluateHookPeer, startHookPeer, type CompactRecovery } from './permissionHookPeer.js';
 import {
   ensurePresenceRoot, hookPresenceRoot, listPresenceNames, pruneDeadPresence, readPresence,
   removePresence, writePresence, type HookPresence, type HookStartup,
 } from './permissionHookPresenceFiles.js';
 import type { HookEvaluationInput, HookPolicyResult, HookSessionDirectory, VerifiedHookPolicySession } from './permissionHookSessions.js';
-
-const LEASE_MS = 15000;
-function validPresence(value: unknown): value is HookPresence {
-  if (!value || typeof value !== 'object') return false;
-  const entry = value as HookPresence;
-  return entry.version === 1 && typeof entry.id === 'string' && SESSION_ID_PATTERN.test(entry.id) &&
-    typeof entry.connectionId === 'string' && /^[a-f0-9-]{36}$/u.test(entry.connectionId) &&
-    Object.hasOwn(HOOK_PLATFORMS, entry.hostPlatform) && Number.isSafeInteger(entry.pid) && entry.pid > 0 &&
-    Number.isSafeInteger(entry.port) && entry.port > 0 && entry.port <= 65535 &&
-    Number.isFinite(entry.expiresAt) && entry.expiresAt > 0 && entry.expiresAt <= Date.now() + LEASE_MS + 1000 &&
-    typeof entry.key === 'string' && /^[A-Za-z0-9_-]{43}$/u.test(entry.key);
-}
-function processExists(pid: number): boolean {
-  try { process.kill(pid, 0); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
-    throw new Error('Hook connection liveness is unknown');
-  }
-  return true;
-}
 
 // Separate owner-private inventory. Startup records have no peer, key, or
 // policy authority and can never be selected by list() as a verified lease.
@@ -63,6 +43,7 @@ export async function publishLocalHookSession(options: {
   runDir: string;
   hostPlatform: string;
   evaluate: (input: HookEvaluationInput) => Promise<HookPolicyResult>;
+  recover?: () => Promise<CompactRecovery>;
 }) {
   if (!Object.hasOwn(HOOK_PLATFORMS, options.hostPlatform)) throw new Error('Unknown verified hook host');
   const connectionId = randomUUID();
@@ -70,10 +51,20 @@ export async function publishLocalHookSession(options: {
   const name = `session-${connectionId}.json`;
   const key = randomBytes(32).toString('base64url');
   let stopped = false;
+  // The host supplies this to its stdio child. Never select by a tool argument,
+  // working directory, most recent session, or a caller-supplied session ID.
+  const compactSession = options.hostPlatform === 'claude_code' && options.recover
+    ? compactSessionKey(process.env.CLAUDE_CODE_SESSION_ID) : undefined;
+  const recover = async (session: string) => {
+    if (stopped || !compactSession || compactSession !== session || !options.recover) throw new Error('Unbound recovery');
+    const result = await options.recover();
+    if (stopped) throw new Error('Session closed');
+    return result;
+  };
   const peer = await startHookPeer(key, input => stopped
-    ? Promise.resolve({ status: 'outage', code: 'session_unavailable' }) : options.evaluate(input));
+    ? Promise.resolve({ status: 'outage', code: 'session_unavailable' }) : options.evaluate(input), recover);
   const entry: HookPresence = { version: 1, id: connectionId, connectionId, hostPlatform: options.hostPlatform,
-    pid: process.pid, port: peer.port, key, expiresAt: Date.now() + LEASE_MS };
+    pid: process.pid, port: peer.port, key, compactSession, expiresAt: Date.now() + LEASE_MS };
   try { await writePresence(root, name, entry); }
   catch { await peer.close(); throw new Error('Verified hook session could not publish presence'); }
   let pending = Promise.resolve();
@@ -114,8 +105,7 @@ export class LocalHookSessionDirectory implements HookSessionDirectory {
 
   private async current(name: string, hostPlatform: string): Promise<HookPresence | null> {
     try {
-      const value = await readPresence(hookPresenceRoot(this.runDir), name);
-      if (!validPresence(value) || value.id !== value.connectionId || name !== `session-${value.connectionId}.json`) throw new Error('Invalid hook presence');
+      const value = await readPeerPresence(hookPresenceRoot(this.runDir), name);
       if (!processExists(value.pid)) {
         await pruneDeadPresence(hookPresenceRoot(this.runDir), name, value);
         return null;

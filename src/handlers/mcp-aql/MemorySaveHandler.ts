@@ -1,4 +1,5 @@
 import { visitSequentially } from '../../utils/visitSequentially.js';
+import { assertMemoryValues } from '../../elements/memories/memoryValues.js';
 import { withIssuePaths, isDefinitionRefusal } from '../../services/validation/ElementRequestValidationError.js';
 import { MemoryDrainRefusedError, MemoryWriteOutcomeError } from '../../lifecycle/MemoryUpgradeLifecycle.js';
 import { MEMORY_SECURITY_EVENTS } from '../../elements/memories/constants.js';
@@ -394,6 +395,13 @@ export class MemorySaveHandler {
   }
 
   /** Write one tracked save during shutdown flush, reporting unrecoverable loss. */
+  private retireRefusedGeneration(key: string, origin: SaveOrigin, error: unknown): void {
+    if (this.pendingSaves.get(key) !== origin || this.failedMemorySaves.get(key)?.error !== error) return;
+    if (isDefinitionRefusal(error) && error.issues.some(issue => issue.reason === 'definition_invalid')) {
+      this.pendingSaves.delete(key);
+    }
+  }
+
   private async flushOne(key: string, memory: Memory, manager: MemoryManager, reason: string, origin: SaveOrigin = {}): Promise<boolean> {
     try {
       // Re-establish the save's originating per-user context. Shutdown runs with
@@ -403,6 +411,7 @@ export class MemorySaveHandler {
       this.debounceMetrics.written++;
       return true;
     } catch (err) {
+      this.retireRefusedGeneration(key, origin, err);
       if (this.handlers.memoryUpgradeLifecycle || this.observeDeferredRefusal(manager) || origin.bindingCheck) throw err;
       const entryCount = typeof memory.getEntries === 'function' ? memory.getEntries().size : 'unknown';
       logger.error(`[MCPAQLHandler] Flush save failed for memory '${key}' on ${reason} (entries: ${entryCount}) — unpersisted entries will be lost if the process exits: ${err}`);
@@ -431,6 +440,7 @@ export class MemorySaveHandler {
   ): Promise<boolean> {
     this.checkOrigin(entry);
     this.requireLegacyDeferred(entry.manager);
+    if (isDefinitionRefusal(entry.error) && entry.error.issues.some(issue => issue.reason === 'definition_invalid')) throw entry.error;
     if (this.handlers.memoryUpgradeLifecycle && entry.error instanceof MemoryWriteOutcomeError &&
       entry.error.outcome !== 'refused-before-write') throw new MemoryDrainRefusedError('Unknown or committed memory outcome cannot be replayed during drain');
     let confirmedDeleted = false;
@@ -644,6 +654,7 @@ export class MemorySaveHandler {
   }
 
   private requireReplayableAppend(failure: FailedSave): void {
+    if (isDefinitionRefusal(failure.error) && failure.error.issues.some(issue => issue.reason === 'definition_invalid')) throw failure.error;
     if (this.handlers.memoryUpgradeLifecycle && failure.error instanceof MemoryWriteOutcomeError &&
       failure.error.outcome !== 'refused-before-write') throw new MemoryDrainRefusedError('Unknown or committed append cannot be replayed');
   }
@@ -712,6 +723,7 @@ export class MemorySaveHandler {
       }
       this.checkOrigin(origin);
       this.requireLegacyDeferred(manager);
+      assertMemoryValues(targetMemory.metadata);
       // Issue #2329: cancel any pending debounced save first — a stale timer
       // firing after the clear would resurrect the pre-clear entries on disk.
       const pendingClear = this.pendingSaves.get(clearKey);
@@ -758,7 +770,7 @@ export class MemorySaveHandler {
         });
         return;
       }
-      void this.flushOne(key, memory, manager, 'debounce timer', origin).then(saved => {
+      void this.flushOne(key, memory, manager, 'debounce timer', queued).then(saved => {
         if (this.pendingSaves.get(key) === queued &&
           (saved || this.failedMemorySaves.get(key)?.memory === memory)) this.pendingSaves.delete(key);
       }).catch(err => {

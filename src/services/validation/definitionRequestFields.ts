@@ -15,6 +15,9 @@ export function authoredDefinitionFields(content: string, memory: boolean, conte
       schema: 'json', contentPolicy: 'structure-only',
     });
     const root = asRecord(parsed);
+    // Persona frontmatter uses null for explicitly blank instructions. Validate
+    // the corresponding empty string without changing the source used for loading.
+    if (contentContext === 'persona' && root.instructions === null) root.instructions = '';
     const nested = asRecord(root.metadata);
     const body = memory ? content : frame?.body ?? content;
     return requestRepresentations(root, nested, body.trim() ? {content: body} : {});

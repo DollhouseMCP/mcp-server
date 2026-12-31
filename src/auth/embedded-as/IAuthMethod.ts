@@ -108,6 +108,7 @@ export type InteractionResult =
  * a mocked router.
  */
 export interface ContributeRoutesDeps {
+  companionLogin?: () => import('./CompanionLogin.js').CompanionLogin | undefined;
   accountLinks?: import('./accountLink.js').AccountLinkRegistry;
   storage: IAuthStorageLayer;
   /**

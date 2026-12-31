@@ -90,6 +90,7 @@ export function createCompanionAuthMiddleware({ auth, identity, windows }: Compa
         return;
       }
       res.locals.companionUserId = principal.userId;
+      res.locals.companionSub = claims.sub;
     } catch {
       rejectRequest(res, 503, 'companion_unavailable');
       return;
