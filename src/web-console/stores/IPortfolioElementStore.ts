@@ -257,10 +257,10 @@ export function portfolioCardFields(source: {
   readonly author?: unknown;
   readonly category?: unknown;
   readonly version?: unknown;
-}, type: ConsolePortfolioElementType) {
+}, type: ConsolePortfolioElementType, fallbackDescription?: string) {
   const text = (value: unknown) => typeof value === 'string' ? value.trim().replaceAll(/\s+/gu, ' ') : '';
   return {
-    description: text(elementDescription(source, type === 'memories')),
+    description: text(elementDescription(source, type === 'memories')) || text(fallbackDescription),
     author: text(source.author),
     category: text(source.category),
     elementVersion: text(source.version),

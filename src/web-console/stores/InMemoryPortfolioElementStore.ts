@@ -41,12 +41,13 @@ export class InMemoryPortfolioElementStore implements IPortfolioElementStore {
     await Promise.resolve();
     assertUuid(userId, 'userId');
     const tag = filters.tag?.toLowerCase();
-    const items = this.sortedRecords()
+    const items = [...this.records.values()]
       .filter(record => record.userId === userId)
       .filter(record => !filters.type || record.type === filters.type)
       .filter(record => !tag || record.tags.some(candidate => candidate.toLowerCase() === tag))
       .map(({ metadata, content: _content, ...summary }) =>
-        clonePortfolioElementSummaryRecord({ ...summary, ...portfolioCardFields(metadata, summary.type) }));
+        clonePortfolioElementSummaryRecord({ ...summary, ...portfolioCardFields(metadata, summary.type, summary.description) }))
+      .sort((left, right) => left.type.localeCompare(right.type) || left.name.localeCompare(right.name));
     return { items, failures: [], complete: true };
   }
 
@@ -108,6 +109,8 @@ export class InMemoryPortfolioElementStore implements IPortfolioElementStore {
     if (input.tags !== undefined) tags = [...input.tags];
     const updated: ConsolePortfolioElementDetailRecord = {
       ...existing,
+      // A metadata replacement can explicitly clear a legacy card description.
+      ...(input.metadata !== undefined && { description: undefined }),
       displayName,
       metadata,
       content,
@@ -147,11 +150,6 @@ export class InMemoryPortfolioElementStore implements IPortfolioElementStore {
     };
     validatePortfolioElementDetailRecord(normalized);
     this.records.set(key(normalized.userId, normalized.type, normalized.canonicalName), clonePortfolioElementDetailRecord(normalized));
-  }
-
-  private sortedRecords(): ConsolePortfolioElementDetailRecord[] {
-    return [...this.records.values()].sort((left, right) =>
-      left.type.localeCompare(right.type) || left.name.localeCompare(right.name));
   }
 }
 

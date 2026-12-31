@@ -179,7 +179,7 @@ describe('console keyboard navigation', () => {
     const elements = ['Alpha', 'Beta', 'Gamma'].map(skill);
     const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async url => {
       if (url === list) return Response.json({ elements });
-      return Response.json({ metadata: { description: 'Details' }, content: 'Text' }, { headers: { etag: '"v1"' } });
+      return Response.json({ metadata: { metadata: { description: 'Imported details' } }, content: 'Text' }, { headers: { etag: '"v1"' } });
     });
     const requests = () => fetch.mock.calls.map(([url]) => url);
 
@@ -225,6 +225,7 @@ describe('console keyboard navigation', () => {
     edit.click();
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(element('[data-portfolio-authoring]').hidden).toBe(false);
+    expect(doc.querySelector<HTMLInputElement>('[data-portfolio-authoring] [name="description"]')?.value).toBe('Imported details');
     expect(doc.activeElement).toBe(element('[data-portfolio-authoring] [name="name"]'));
     press('Escape');
     expect(element('[data-portfolio-authoring]').hidden).toBe(true);

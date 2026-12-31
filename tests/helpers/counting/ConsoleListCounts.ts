@@ -53,15 +53,15 @@ async function measureBrowse(fixture: Awaited<ReturnType<typeof cacheFixture>>, 
     expect(cold.items).toHaveLength(count);
     expect(cold.items.every(item => item.description === 'Counting fixture' && item.elementVersion === '1.0.0')).toBe(true);
     expect(coldCounts.fileReads).toBeLessThanOrEqual(count);
-    // Scan, summary rows, batched tags and (only for memories) grouped entry counts.
-    expect(coldCounts.dataStatements).toBeLessThanOrEqual(4);
+    // The owner-scoped summary rows also populate the index. Tags are one batch.
+    expect(coldCounts.dataStatements).toBeLessThanOrEqual(2);
     expect(coldCounts.rawContentBytes).toBe(0);
 
     fixture.counter.reset();
     expect(await store.summarizeByUser(userId, { type })).toEqual(cold);
     const warmCounts = fixture.counter.snapshot();
     expect(warmCounts).toMatchObject({ fileReads: 0, indexParses: 0, yamlParses: 0, rawContentBytes: 0 });
-    expect(warmCounts.dataStatements).toBeLessThanOrEqual(4);
+    expect(warmCounts.dataStatements).toBeLessThanOrEqual(2);
     expect(summary).toHaveBeenCalledTimes(2);
     expect(fullList).not.toHaveBeenCalled();
     return coldCounts;

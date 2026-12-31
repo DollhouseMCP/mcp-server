@@ -182,22 +182,22 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
           ));
       });
 
-      if (state.scanCompleted) {
-        this.processSubsequentScanRows(state, rows, result, isFullScan);
-      } else {
-        this.processFirstScanRows(state, rows, result);
-      }
-
-      state.lastScanTimestamp = new Date();
-      state.scanCompleted = true;
-
-      return result;
+      return this.publishScan(state, rows, result, isFullScan);
     } catch (cause) {
       state.lastScanTimestamp = null;
       throw cause;
     } finally {
       this.releaseState(state);
     }
+  }
+
+  private publishScan(state: DatabaseIndexState, rows: Array<{ id: string; name: string; updatedAt: Date }>,
+    result: ManifestDiffResult, full: boolean): ManifestDiffResult {
+    if (state.scanCompleted) this.processSubsequentScanRows(state, rows, result, full);
+    else this.processFirstScanRows(state, rows, result);
+    state.lastScanTimestamp = new Date();
+    state.scanCompleted = true;
+    return result;
   }
 
   private processSubsequentScanRows(
@@ -263,9 +263,9 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     return snapshot.entries;
   }
 
-  private async querySummaries(options?: StorageCollectionOptions) {
+  private async querySummaries(options?: StorageCollectionOptions, onInventory?: (rows: DatabaseSummaryRow[]) => void) {
     const userId = this.userId;
-    if (!this.getState(userId).scanCompleted) {
+    if (!onInventory && !this.getState(userId).scanCompleted) {
       await this.scan();
     }
 
@@ -286,6 +286,11 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
       (${JSON.stringify(checked)}::jsonb ->> ${elements.id}::text) = encode(sha256(convert_to(${elements.rawContent}, 'UTF8')), 'hex')
       then null else ${elements.rawContent} end`.as('raw_content') : sql<null>`null`;
 
+    const direct = sql`case when jsonb_typeof(${elements.metadata}->'description') = 'string'
+      then ${elements.metadata}->>'description' end`;
+    const wrapped = sql`case when jsonb_typeof(${elements.metadata}#>'{metadata,description}') = 'string'
+      then ${elements.metadata}#>>'{metadata,description}' end`;
+    const [preferred, fallback] = this.elementType === 'memories' ? [wrapped, direct] : [direct, wrapped];
     return withElementRead(this.db, userId, async (tx) => {
       const rows = await tx
         .select({
@@ -296,10 +301,8 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
           // in the existing batch query, never the metadata document.
           description: sql<string | null>`case
             when ${elements.description} ~ '[^[:space:]]' then ${elements.description}
-            when jsonb_typeof(${elements.metadata}->'description') = 'string'
-              and ${elements.metadata}->>'description' ~ '[^[:space:]]' then ${elements.metadata}->>'description'
-            when jsonb_typeof(${elements.metadata}#>'{metadata,description}') = 'string'
-              then ${elements.metadata}#>>'{metadata,description}'
+            when ${preferred} ~ '[^[:space:]]' then ${preferred}
+            when ${fallback} ~ '[^[:space:]]' then ${fallback}
           end`,
           category: sql<string | null>`case when jsonb_typeof(${elements.metadata}->'category') = 'string'
             then ${elements.metadata}->>'category' end`,
@@ -318,6 +321,8 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
           eq(elements.elementType, this.elementType),
         ));
 
+      // Include refused locators in the identity index, never in the card projection.
+      onInventory?.(rows);
       const unindexed = new Map<string, UnindexedEntry>();
       const sourceHashes = new Map<string, string>();
       const readable = checked ? rows.filter(row => {
@@ -334,7 +339,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
 
       // Only discovery can include public elements and their cross-user tags.
       const tagsByElementId = await this.batchLoadTags(tx, readable.map(r => r.id), options?.includePublic ? undefined : userId);
-      const entries = await this.mapRowsToSummaries(readable, tagsByElementId, tx);
+      const entries = await this.mapRowsToSummaries(readable, tagsByElementId, tx, options?.includeMemoryEntryCounts);
       return { entries, unindexed, ...(checked && { sourceHashes }) };
     });
   }
@@ -400,6 +405,28 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
   }
 
   async readCollection(options?: StorageCollectionOptions) {
+    if (options?.verifySources && !options.includePublic) {
+      // The owner-only summary SELECT already has every column needed by scan().
+      // Keep the same incremental invalidation policy without a second transaction.
+      const userId = this.userId;
+      const state = this.acquireState(userId);
+      const diff: ManifestDiffResult = { added: [], modified: [], removed: [], unchanged: [] };
+      const lastScan = state.lastScanTimestamp;
+      try {
+        const snapshot = await this.querySummaries(options, rows => {
+          if (rows.some(row => row.userId !== userId)) throw new Error('Unexpected portfolio index owner');
+          // PostgreSQL timestamps may have more precision than JS dates.
+          const changed = lastScan ? rows.filter(row => row.updatedAt >= lastScan) : rows;
+          this.publishScan(state, changed, diff, !lastScan);
+        });
+        return { ...snapshot, authoritative: true, complete: snapshot.unindexed.size === 0, includesPublic: false, diff };
+      } catch (cause) {
+        state.lastScanTimestamp = null;
+        throw cause;
+      } finally {
+        this.releaseState(state);
+      }
+    }
     const diff = await this.scan();
     // Browsing needs per-row refusals. Hydration needs every locator, even for
     // unreadable definitions, and a failed inventory must fail the whole read.
@@ -903,6 +930,7 @@ export abstract class AbstractDatabaseStorageLayer implements IWritableStorageLa
     rows: DatabaseSummaryRow[],
     tagsByElementId: Map<string, string[]>,
     _tx: DrizzleTx,
+    _includeMemoryEntryCounts = true,
   ): ElementIndexEntry[] | Promise<ElementIndexEntry[]> {
     return rows.map((row): ElementIndexEntry => ({
       filePath: row.id,

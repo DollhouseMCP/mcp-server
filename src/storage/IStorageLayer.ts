@@ -105,6 +105,8 @@ export interface StorageCollectionOptions {
   includePublic?: boolean;
   /** Check stored sources for display. Inventory and sync need every locator for subsequent loads. */
   verifySources?: boolean;
+  /** The console card projection does not use the optional memory entry count. */
+  includeMemoryEntryCounts?: boolean;
 }
 
 export interface IStorageLayer {
