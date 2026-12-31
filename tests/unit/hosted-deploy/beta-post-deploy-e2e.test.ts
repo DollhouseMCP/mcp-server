@@ -21,6 +21,8 @@ const sourceSelector = '/ui/companion-tokens.js';
 const health = '/api/v1/health';
 const ready = '/readyz';
 const production = 'https://mcp.dollhousemcp.com';
+const urlOf = (scheme: string, host: string) => `${scheme}://${host}`;
+const itPosix = process.platform !== 'win32' ? it : it.skip;
 const token = () => randomBytes(32).toString('base64url');
 const session = token();
 const csrf = token();
@@ -37,10 +39,13 @@ const plan = {
   billingEnabled: true, effectiveTier: 'free', modules: [{ module: 'dollhouse' }],
   limits: { maxElements: null, maxStorageBytes: 2000 }, usage: { elements: 1, storageBytes: 137, sessions: 0 },
 };
-const securityHeaders = {
-  'strict-transport-security': 'max-age=31536000; includeSubDomains',
+const headersWithoutHsts = {
   'x-content-type-options': 'nosniff',
   'content-security-policy': "default-src 'self'; frame-ancestors 'none'",
+};
+const securityHeaders = {
+  ...headersWithoutHsts,
+  'strict-transport-security': 'max-age=31536000; includeSubDomains',
 };
 
 type Call = { method: string; path: string; headers: IncomingHttpHeaders; body: Record<string, unknown> };
@@ -162,7 +167,8 @@ beforeAll(async () => {
   const realFetch = globalThis.fetch;
   // Always route even default/production URL tests to this local fixture.
   jest.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
-    const url = new URL(String(input));
+    const targetUrl = typeof input === 'string' || input instanceof URL ? input : input.url;
+    const url = new URL(targetUrl);
     const options = { ...init, dispatcher: transport };
     return realFetch(origin + url.pathname + url.search, options);
   });
@@ -266,13 +272,54 @@ describe('post-deploy CLI', () => {
     expect(calls.some(call => call.headers.authorization?.includes(session))).toBe(false);
   });
 
+  it('routes a dhc_ing_ auth token only to the companion contract and never sends a cookie', async () => {
+    const ingest = producer.BETA_E2E_COMPANION_TOKEN;
+    const { row, exit } = await run({ BETA_E2E_AUTH_TOKEN: ingest });
+    expect(exit).toBe(0);
+    expect(row('companion_contract').status).toBe('PASS');
+    expect(row('portfolio_and_console_perf').status).toBe('SKIPPED_NO_CRED');
+    const authenticated = calls.filter(call => call.headers.authorization === 'Bearer ' + ingest);
+    expect(authenticated.map(call => call.path)).toEqual([keys, replies]);
+    expect(calls.every(call => call.headers.cookie === undefined)).toBe(true);
+  });
+
   it.each([production, 'https://MCP.DollhouseMCP.com.:8443', 'https://%6dcp.dollhousemcp.com',
-    'http://example.org', 'http://localhost.example.org', 'http://127.0.0.1.example.org', 'ftp://localhost',
-    'https://user:' + session + '@example.org', 'https://example.org/?q=' + session, 'https://example.org/#fragment',
+    'https://evil.example', 'https://dollhousemcp.com', 'https://169.254.169.254', 'https://beta.dollhousemcp.com.',
+    urlOf('http', 'example.org'), urlOf('http', 'localhost.example.org'), urlOf('http', '127.0.0.1.example.org'),
+    urlOf('ftp', 'localhost'), 'https://user:' + session + '@beta.dollhousemcp.com',
+    'https://beta.dollhousemcp.com/?q=' + session, 'https://beta.dollhousemcp.com/#fragment',
   ])('refuses an unsafe target before the first request (%#)', async base => {
     const { exit, output } = await invoke(['--base-url', base], all);
     expect(exit).toBe(2);
     expect(output).not.toContain(session);
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([urlOf('http', 'localhost'), urlOf('http', '[::1]'), urlOf('http', '127.42.0.1'), 'https://localhost'])(
+    'allows loopback origin %s by default', async base => {
+      const { exit, report } = await run({}, [], base);
+      expect(exit).toBe(0);
+      expect(report.origin).toBe(base);
+    });
+
+  it('requires explicit trust for a custom HTTPS host even in read-only mode', async () => {
+    const base = 'https://staging.example';
+    expect((await invoke(['--base-url', base, '--allow-production-readonly'], all)).exit).toBe(2);
+    expect(calls).toHaveLength(0);
+    const { exit, report } = await run(all, ['--allow-custom-host'], base);
+    expect(exit).toBe(0);
+    expect(report.origin).toBe(base);
+  });
+
+  it.each([production, urlOf('http', 'staging.example')])('keeps production and transport restrictions for %s', async base => {
+    expect((await invoke(['--base-url', base, '--allow-custom-host'], all)).exit).toBe(2);
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([production + '.', 'https://beta.dollhousemcp.com.'])('rejects trailing dots even with both opt-ins on %s', async base => {
+    const { exit, output } = await invoke(['--base-url', base, '--allow-production-readonly', '--allow-custom-host'], all);
+    expect(exit).toBe(2);
+    expect(output).toContain('trailing dot');
     expect(calls).toHaveLength(0);
   });
 
@@ -289,12 +336,25 @@ describe('post-deploy CLI', () => {
 
   it('does not waive required scenarios or transport safety in read-only mode', async () => {
     const flags = ['--allow-production-readonly', '--require-auth'];
-    expect((await invoke([...flags, '--base-url', 'http://example.org'], all)).exit).toBe(2);
+    expect((await invoke([...flags, '--base-url', urlOf('http', 'example.org')], all)).exit).toBe(2);
     expect(calls).toHaveLength(0);
     expect((await run(all, flags, production)).exit).toBe(1);
   });
 
-  it('loads a quoted 0600 dotenv file, honoring the process environment and ignoring unrelated entries', async () => {
+  it('refuses --env-file before opening it when POSIX ownership checks are unavailable', async () => {
+    const getuid = process.getuid;
+    try {
+      delete process.getuid;
+      const { exit, output } = await invoke(['--env-file', join(dir, randomUUID())], all);
+      expect(exit).toBe(2);
+      expect(output).toContain('requires POSIX ownership and mode checks');
+      expect(calls).toHaveLength(0);
+    } finally {
+      if (getuid) process.getuid = getuid;
+    }
+  });
+
+  itPosix('loads a quoted 0600 dotenv file, honoring the process environment and ignoring unrelated entries', async () => {
     const path = join(dir, randomUUID());
     const lines = Object.entries({ ...all, BETA_E2E_HOOK_TOKEN: token(), NODE_OPTIONS: token() })
       .map(([key, value]) => `${key}="${value}"`);
@@ -304,7 +364,7 @@ describe('post-deploy CLI', () => {
     expect(report.counts.passed).toBe(7);
   });
 
-  it.each([0o400, 0o640, 0o644, 0o700])('refuses env files with mode %i', async mode => {
+  itPosix.each([0o400, 0o640, 0o644, 0o700])('refuses env files with mode %i', async mode => {
     const path = join(dir, randomUUID());
     writeFileSync(path, 'BETA_E2E_AUTH_TOKEN=' + session, { mode: 0o600 });
     chmodSync(path, mode);
@@ -314,12 +374,17 @@ describe('post-deploy CLI', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('rejects symlinks and does not overwrite an existing file with a receipt', async () => {
+  itPosix('rejects symlinked env files', async () => {
     const file = join(dir, randomUUID());
     writeFileSync(file, session, { mode: 0o600 });
     symlinkSync(file, file + '.link');
     expect((await invoke(['--env-file', file + '.link'])).exit).toBe(2);
     expect(calls).toHaveLength(0);
+  });
+
+  it('does not overwrite an existing file with a receipt', async () => {
+    const file = join(dir, randomUUID());
+    writeFileSync(file, session);
     expect((await invoke(['--base-url', origin, '--json-out', file])).exit).toBe(2);
     expect(readFileSync(file, 'utf8')).toBe(session);
   });
@@ -352,17 +417,20 @@ describe('post-deploy CLI', () => {
 
 describe('zero-residue lifecycle', () => {
   const scenario = 'element_lifecycle_canary';
+  const failures: Record<string, (call: Call, reads: number) => Reply | undefined> = {
+    readback: ({ method }, reads) => reads === 1 && method === 'GET' ? { status: 500 } : undefined,
+    summary: ({ path }) => path.includes('?type=templates') ? { data: { elements: [] } } : undefined,
+    validation: ({ path }) => path.endsWith('/validate') ? { data: { valid: true, issues: [] } } : undefined,
+    edit: ({ method }) => method === 'PATCH' ? { status: 422, data: { code: 'wrong_reason' } } : undefined,
+    unchanged: ({ method }, reads) => reads === 2 && method === 'GET'
+      ? { data: { content: 'changed' }, headers: { etag } } : undefined,
+  };
 
-  it.each(['readback', 'summary', 'validation', 'edit', 'unchanged'])('removes the canary after a failed %s assertion', async step => {
+  it.each(Object.keys(failures))('removes the canary after a failed %s assertion', async step => {
     let reads = 0;
     override = call => {
       if (call.path.startsWith(templates + '/') && call.method === 'GET') reads++;
-      if (step === 'readback' && reads === 1 && call.method === 'GET') return { status: 500 };
-      if (step === 'summary' && call.path.includes('?type=templates')) return { data: { elements: [] } };
-      if (step === 'validation' && call.path.endsWith('/validate')) return { data: { valid: true, issues: [] } };
-      if (step === 'edit' && call.method === 'PATCH') return { status: 422, data: { code: 'wrong_reason' } };
-      if (step === 'unchanged' && reads === 2 && call.method === 'GET') return { data: { content: 'changed' }, headers: { etag } };
-      return undefined;
+      return failures[step](call, reads);
     };
     const { row, exit } = await run(consoleAuth);
     expect(exit).toBe(1);
@@ -466,6 +534,7 @@ describe('deployed API contracts', () => {
 
   it.each([
     [health, { data: { status: 'ok' } }],
+    [health, { data: { status: 'ok' }, headers: headersWithoutHsts }],
     [health, { data: { status: 'not_ready' }, headers: securityHeaders }],
     [ready, { data: { ready: 'true' } }],
     [ready, { status: 503, data: { ready: false } }],

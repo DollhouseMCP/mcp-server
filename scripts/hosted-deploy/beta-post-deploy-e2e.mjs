@@ -5,7 +5,7 @@ import { closeSync, constants, fstatSync, openSync, readFileSync, writeFileSync 
 import { pathToFileURL } from 'node:url';
 import { parseArgs, parseEnv } from 'node:util';
 
-const BETA = 'https://beta.dollhousemcp.com';
+const BETA = new URL('https://beta.dollhousemcp.com');
 const PRODUCTION = 'mcp.dollhousemcp.com';
 const ELEMENTS = '/api/v1/me/portfolio/elements';
 const TEMPLATES = ELEMENTS + '/templates';
@@ -17,9 +17,10 @@ const HOOK = '/hooks/v1/evaluate';
 const READ = { tool_name: 'Read', input: { file_path: 'README.md' } };
 const MAX_CONSOLE_MS = 5000;
 const HELP = `Usage: node scripts/hosted-deploy/beta-post-deploy-e2e.mjs [options]
-  --base-url <origin>          Default ${BETA}. HTTP only on loopback.
+  --base-url <origin>          Defaults to ${BETA.origin} (HTTP only on loopback).
+  --allow-custom-host          Trust another HTTPS host with test credentials.
   --allow-production-readonly  Permit production and disable every non-GET on any target.
-  --env-file <path>            Owner-only 0600 dotenv file. Environment takes precedence.
+  --env-file <path>            POSIX owner-only 0600 dotenv file. Environment takes precedence.
   --require-auth               Fail if any authenticated scenario is skipped.
   --json-out <path>            Create a new JSON receipt.
   --md-out <path>              Create a new Markdown summary.
@@ -27,6 +28,7 @@ const HELP = `Usage: node scripts/hosted-deploy/beta-post-deploy-e2e.mjs [option
 Use a dedicated test account. Supply credentials only in the environment or file.
   BETA_E2E_AUTH_TOKEN          dh_session=<value>; dh_csrf=<value>
                                A raw session value alone enables console reads.
+                               A dhc_ing_ token is a companion-only fallback.
   BETA_E2E_COMPANION_TOKEN     Companion producer ingest token
   BETA_E2E_HOOK_TOKEN          Hosted hook credential with explicit decisions
   BETA_E2E_HOOK_INSTALLATION_ID  Matching installation with a live session or baseline
@@ -52,31 +54,38 @@ function argumentsForRun(args) {
   try {
     return parseArgs({ args, options: {
       help: flag, 'base-url': value, 'env-file': value, 'json-out': value, 'md-out': value,
-      'allow-production-readonly': flag, 'require-auth': flag,
+      'allow-production-readonly': flag, 'allow-custom-host': flag, 'require-auth': flag,
     } }).values;
   } catch {
     throw new CheckError('Invalid arguments. Use --help for usage.');
   }
 }
 
-function target(raw, readOnly) {
+function target(raw, readOnly, allowCustomHost) {
   const invalid = 'Expected an HTTPS origin or HTTP loopback origin without credentials, path, query or fragment.';
   check(/^https?:\/\/[^\s/?#@\\]+\/?$/iu.test(raw) && URL.canParse(raw), invalid);
   const url = new URL(raw);
-  const host = url.hostname.endsWith('.') ? url.hostname.slice(0, -1) : url.hostname;
-  check(host && !host.endsWith('.'), invalid);
+  const host = url.hostname;
+  check(host && !host.endsWith('.'), 'Expected a hostname without a trailing dot.');
   const local = host === 'localhost' || host === '[::1]' || /^127\.\d+\.\d+\.\d+$/u.test(host);
   check(url.protocol === 'https:' || local, invalid);
-  check(host !== PRODUCTION || readOnly, 'Production refused. Use --allow-production-readonly for GET requests only.');
+  if (host === PRODUCTION) {
+    check(readOnly, 'Production refused. Use --allow-production-readonly for GET requests only.');
+  } else {
+    check(local || host === BETA.hostname || allowCustomHost,
+      'Unrecognized host. Use --allow-custom-host only for a trusted HTTPS host.');
+  }
   return url.origin;
 }
 
 function readPrivateFile(path) {
+  check(typeof process.getuid === 'function',
+    '--env-file requires POSIX ownership and mode checks. Use environment variables on this platform.');
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const file = fstatSync(fd);
     check(file.isFile() && file.uid === process.getuid() && (file.mode & 0o7777) === 0o600 &&
-      file.size <= 65536, 'Invalid credential file.');
+      file.size <= 65536, 'Expected a regular 0600 env file owned by the current user, at most 64 KiB.');
     return readFileSync(fd, 'utf8');
   } finally {
     closeSync(fd);
@@ -87,8 +96,9 @@ function readEnvironment(path) {
   if (path === undefined) return {};
   try {
     return parseEnv(readPrivateFile(path));
-  } catch {
-    throw new CheckError('Expected a readable 0600 regular env file owned by the current user.');
+  } catch (error) {
+    if (error instanceof CheckError) throw error;
+    throw new CheckError('Could not read or parse the 0600 env file.');
   }
 }
 
@@ -210,7 +220,7 @@ async function health(ctx) {
   deploymentInfo(ctx, ready.data);
   check(data?.status === 'ok' && ready.data?.ready === true, 'Health or readiness is negative.');
   // ConsoleSecurityHeaders applies to /api/v1, including local deployments.
-  check(/\bmax-age=[1-9]\d*\b/iu.test(headers.get('strict-transport-security')) &&
+  check(/\bmax-age=[1-9]\d*\b/iu.test(headers.get('strict-transport-security') ?? '') &&
     headers.get('x-content-type-options') === 'nosniff' &&
     headers.get('content-security-policy')?.includes("frame-ancestors 'none'"),
     'Console security headers are missing or unsafe.');
@@ -462,7 +472,7 @@ async function runScenario(ctx, scenario) {
 async function run(options, environment) {
   const readOnly = Boolean(options['allow-production-readonly']);
   const requireAuth = Boolean(options['require-auth']);
-  const origin = target(options['base-url'] ?? BETA, readOnly);
+  const origin = target(options['base-url'] ?? BETA.origin, readOnly, Boolean(options['allow-custom-host']));
   const auth = credentials(environment, readEnvironment(options['env-file']));
   const deployment = {};
   const startedAt = new Date().toISOString();
