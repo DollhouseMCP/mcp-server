@@ -35,7 +35,7 @@ Use a dedicated test account. Supply credentials only in the environment or file
                                A raw session value alone enables console reads.
                                A dhc_ing_ token is a companion-only fallback.
   BETA_E2E_COMPANION_TOKEN     Companion producer ingest token
-  BETA_E2E_HOOK_TOKEN          Hosted hook credential with explicit decisions
+  BETA_E2E_HOOK_TOKEN          Hosted hook credential
   BETA_E2E_HOOK_INSTALLATION_ID  Matching installation with a live session or baseline
 
 The canary is a temporary template. Hook probes only evaluate policy. Normal
@@ -87,7 +87,16 @@ function cliRoots() {
   const roots = [process.cwd(), os.homedir(), os.tmpdir()];
   // macOS normally sets TMPDIR under /var/folders and also provides /tmp.
   if (process.platform === 'darwin') roots.push('/tmp');
-  return roots.map(root => realpathSync(root));
+  const canonical = roots.flatMap(root => {
+    try {
+      return [realpathSync(root)];
+    } catch {
+      // A container may have no home directory. Never trust an unresolved root.
+      return [];
+    }
+  });
+  check(canonical.length > 0, 'Could not resolve any allowed directory.');
+  return canonical;
 }
 
 function resolveSafeCliPath(rawPath, { allowedRoots, label }) {
@@ -434,17 +443,25 @@ async function companion(ctx) {
   return `Push keys and mailbox valid. Found dollhouse in the ${evidence}.`;
 }
 
-function decision(data, installation) {
+function decision(data, installation, tool) {
   check(data?._dollhouseHook?.version === 1 && data._dollhouseHook.installationId === installation,
     'Hook installation binding mismatch.');
+  // Only Codex represents an allowed Read with just the installation binding.
+  if (tool === 'Read' && Object.keys(data).length === 1) return { platform: 'codex', value: 'allow' };
   const fields = ['hookSpecificOutput', 'decision', 'permission', 'allowed'].filter(key => Object.hasOwn(data, key));
-  check(fields.length === 1 && fields[0] !== 'allowed', 'Missing or ambiguous hook decision.');
-  const nested = data.hookSpecificOutput;
-  if (fields[0] === 'hookSpecificOutput') {
-    check(nested?.hookEventName === 'PreToolUse', 'Unexpected hook event.');
-    return nested.permissionDecision;
+  check(fields.length === 1, 'Missing or ambiguous hook decision.');
+  const [field] = fields;
+  if (field === 'allowed') {
+    check(typeof data.allowed === 'boolean', 'Invalid Windsurf hook decision.');
+    return { platform: 'windsurf', value: data.allowed ? 'allow' : 'deny' };
   }
-  return data[fields[0]];
+  if (field === 'permission') return { platform: 'cursor', value: data.permission };
+  if (field === 'hookSpecificOutput') {
+    const nested = data.hookSpecificOutput;
+    check(nested?.hookEventName === 'PreToolUse', 'Unexpected hook event.');
+    return { field, value: nested.permissionDecision };
+  }
+  return { field, value: data[field] };
 }
 
 async function hooks(ctx) {
@@ -452,18 +469,25 @@ async function hooks(ctx) {
     const { data } = await request(ctx, 'Evaluate ' + body.tool_name, HOOK, {
       method: 'POST', bearer: ctx.auth.hook, body,
     });
-    return decision(data, ctx.auth.installation);
+    return decision(data, ctx.auth.installation, body.tool_name);
   };
-  check(await evaluate(READ) === 'allow', 'Benign Read was not allowed.');
+  const read = await evaluate(READ);
+  check(read.value === 'allow', 'Benign Read was not allowed.');
+  // HostedHookRouter checks a supplied platform against the credential's hostPlatform.
+  // This confirms an implicit Codex allow without requiring a console session.
   // ToolClassification blocks the sudo prefix. This is JSON input only.
-  const shell = await evaluate({ tool_name: 'Bash', input: { command: 'sudo --version' } });
-  check(shell === 'deny' || shell === 'ask', 'Shell probe did not return deny or ask.');
+  const shell = await evaluate({ tool_name: 'Bash', input: { command: 'sudo --version' }, platform: read.platform });
+  const gated = read.platform === 'codex'
+    ? shell.field === 'hookSpecificOutput' && shell.value === 'deny'
+    : shell.platform === read.platform && (shell.value === 'deny' || shell.value === 'ask');
+  check(gated, 'Shell probe did not return deny or ask.');
   return 'Installation matched. Read allowed and shell gated.';
 }
 
 async function gateway(ctx) {
   const { data } = await consoleRequest(ctx, 'Gateway status', GATEWAY);
   check(typeof data?.linked === 'boolean', 'Invalid supervision gateway status.');
+  check(!data.linked || data.ready === true, 'Linked supervision gateway is not ready.');
   return data.linked ? 'Gateway linked.' : 'Gateway unlinked.';
 }
 

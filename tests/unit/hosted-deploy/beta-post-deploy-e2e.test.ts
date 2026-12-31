@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingHttpHeaders, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
-import { tmpdir } from 'node:os';
+import os, { tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import { duplexPair } from 'node:stream';
 import { Agent } from 'undici';
@@ -101,9 +101,19 @@ function consoleRoute(call: Call): Reply {
   return templateRoute(call);
 }
 
+const hookBinding = { _dollhouseHook: { version: 1, installationId } };
+
 function hookResponse(decision: string) {
-  return { _dollhouseHook: { version: 1, installationId },
-    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision } };
+  return { ...hookBinding, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision } };
+}
+
+function serveHook(hostPlatform: string, read: object, shell: object) {
+  override = ({ path, headers, body }) => {
+    if (path !== hook || headers.authorization !== 'Bearer ' + hookAuth.BETA_E2E_HOOK_TOKEN) return undefined;
+    // HostedHookRouter validates any supplied platform against the credential.
+    if (body.platform !== undefined && body.platform !== hostPlatform) return { status: 400 };
+    return { data: { ...hookBinding, ...(body.tool_name === 'Read' ? read : shell) } };
+  };
 }
 
 function route(call: Call): Reply {
@@ -358,13 +368,48 @@ describe('post-deploy CLI', () => {
     });
   });
 
-  itPosix('rejects an env file whose parent symlink resolves outside the allowed roots', async () => {
+  it('still writes receipts under the temporary root when the home directory is missing', async () => {
+    const home = jest.spyOn(os, 'homedir').mockReturnValue(join(dir, randomUUID()));
+    try {
+      expect((await run()).exit).toBe(0);
+    } finally {
+      home.mockRestore();
+    }
+  });
+
+  it('rejects paths before any request when no CLI root can be resolved', async () => {
+    const missing = join(dir, randomUUID());
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const cwd = jest.spyOn(process, 'cwd').mockReturnValue(missing);
+    const home = jest.spyOn(os, 'homedir').mockReturnValue(missing);
+    const temp = jest.spyOn(os, 'tmpdir').mockReturnValue(missing);
+    try {
+      // Simulate a minimal container without the extra macOS /tmp root.
+      Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+      const { exit, output } = await invoke(['--json-out', join(dir, randomUUID())]);
+      expect(exit).toBe(2);
+      expect(output).toContain('Could not resolve any allowed directory');
+      expect(calls).toHaveLength(0);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      temp.mockRestore();
+      home.mockRestore();
+      cwd.mockRestore();
+    }
+  });
+
+  itPosix('rejects a parent symlink outside the remaining roots even when home is missing', async () => {
     const link = join(dir, randomUUID());
     symlinkSync(parse(dir).root, link);
-    const { exit, output } = await invoke(['--env-file', join(link, randomUUID())]);
-    expect(exit).toBe(2);
-    expect(output).toContain('outside');
-    expect(calls).toHaveLength(0);
+    const home = jest.spyOn(os, 'homedir').mockReturnValue(join(dir, randomUUID()));
+    try {
+      const { exit, output } = await invoke(['--env-file', join(link, randomUUID())]);
+      expect(exit).toBe(2);
+      expect(output).toContain('outside');
+      expect(calls).toHaveLength(0);
+    } finally {
+      home.mockRestore();
+    }
   });
 
   it('refuses --env-file before opening it when POSIX ownership checks are unavailable', async () => {
@@ -658,6 +703,44 @@ describe('deployed API contracts', () => {
   });
 
   it.each([
+    ['windsurf', { allowed: true }, { allowed: false }],
+    ['codex', {}, hookResponse('deny')],
+    ['cursor', { permission: 'allow' }, { permission: 'ask' }],
+    ['gemini', { decision: 'allow' }, { decision: 'deny' }],
+    ['antigravity', { decision: 'allow' }, { decision: 'ask' }],
+    ['claude_code', hookResponse('allow'), hookResponse('ask')],
+    ['vscode', hookResponse('allow'), hookResponse('deny')],
+    ['custom', hookResponse('allow'), hookResponse('deny')],
+  ] as const)('accepts the %s hook format without console credentials', async (platform, read, shell) => {
+    serveHook(platform, read, shell);
+    const { exit, row } = await run(hookAuth);
+    expect(exit).toBe(0);
+    expect(row('hook_wire_evaluate').status).toBe('PASS');
+    expect(row('hook_wire_evaluate').requests.map(req => req.step)).toEqual(['Evaluate Read', 'Evaluate Bash']);
+  });
+
+  it.each([
+    ['windsurf', { allowed: 'true' }, { allowed: false }],
+    ['windsurf', { allowed: true }, { allowed: 0 }],
+    ['windsurf', { allowed: false }, { allowed: false }],
+    ['windsurf', { allowed: true }, { allowed: true }],
+    ['windsurf', { allowed: true, decision: 'allow' }, { allowed: false }],
+    ['windsurf', { allowed: true }, hookResponse('deny')],
+    ['claude_code', { allowed: true }, { allowed: false }],
+    ['claude_code', {}, hookResponse('deny')],
+    ['codex', { _dollhouseHook: { version: 1, installationId: randomUUID() } }, hookResponse('deny')],
+    ['codex', { status: 'outage' }, hookResponse('deny')],
+    ['codex', {}, {}],
+    ['codex', {}, hookResponse('allow')],
+    ['codex', {}, { decision: 'deny' }],
+  ] as const)('rejects malformed or unsafe %s hook results (%#)', async (platform, read, shell) => {
+    serveHook(platform, read, shell);
+    const { exit, row } = await run(hookAuth);
+    expect(exit).toBe(1);
+    expect(row('hook_wire_evaluate').status).toBe('FAIL');
+  });
+
+  it.each([
     hookResponse('approve'), hookResponse('allow'), { ...hookResponse('deny'), decision: 'allow' },
     { ...hookResponse('ask'), _dollhouseHook: { version: 1, installationId: randomUUID() } },
     { decision: 'deny' }, { _dollhouseHook: { version: 1, installationId } },
@@ -678,7 +761,10 @@ describe('deployed API contracts', () => {
     expect(row('hook_wire_evaluate').status).toBe('PASS');
   });
 
-  it.each([{ status: 500 }, { data: { linked: 'false' } }])('fails on a broken gateway (%#)', async reply => {
+  it.each([
+    { status: 500 }, { data: { linked: 'false' } }, { data: { linked: true } },
+    { data: { linked: true, ready: false } }, { data: { linked: true, ready: 'true' } },
+  ])('fails on a broken gateway (%#)', async reply => {
     override = call => call.path === gateway && call.headers.cookie ? reply : undefined;
     expect((await run(consoleAuth)).row('supervision_gateway_status').status).toBe('FAIL');
   });
