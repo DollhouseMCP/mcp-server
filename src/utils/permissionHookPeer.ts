@@ -48,7 +48,9 @@ export async function startHookPeer(key: string, evaluate: Evaluate, recover?: R
       if (!active || res.destroyed) return;
       res.writeHead(200, { 'Content-Type': 'application/json', 'X-Hook-Signature': signature(key, nonce, response) });
       res.end(response);
-    } catch { if (!res.destroyed) { res.writeHead(503); res.end(); } }
+    } catch {
+      if (!res.destroyed && !res.headersSent) { res.writeHead(503); res.end(); }
+    }
   });
   server.requestTimeout = HANDSHAKE_TIMEOUT_MS;
   server.headersTimeout = HANDSHAKE_TIMEOUT_MS;

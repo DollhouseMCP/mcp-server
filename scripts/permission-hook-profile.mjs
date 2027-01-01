@@ -11,6 +11,7 @@ const TOKEN = /^[A-Za-z0-9._~+/-]+=*$/u;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const MAX_PROFILE_BYTES = 16 * 1024;
 const MAX_RECOVERY_KEYS = 128;
+const pendingClaims = new Map();
 export const HOOK_PLATFORMS = Object.freeze({ claude_code: 'claude-code', codex: 'codex', cursor: 'cursor',
   vscode: 'vscode', gemini: 'gemini-cli', windsurf: 'windsurf', antigravity: 'antigravity', custom: 'custom' });
 
@@ -111,27 +112,34 @@ export async function readHookProfile(runDir, platform) {
   return value === null ? null : validateHookProfile(value);
 }
 
+// POSIX binds the no-follow check to open. Windows needs a separate identity
+// check. On either platform a rename can unlink the opened file before stat.
+export async function readPrivateJsonFile(path, maxBytes) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const entry = process.platform === 'win32' ? await lstat(path) : undefined;
+    if (entry) verifyPrivateFile(entry);
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const state = await file.stat();
+      if (state.nlink === 0 || (entry && (state.dev !== entry.dev || state.ino !== entry.ino))) continue;
+      verifyPrivateFile(state);
+      if (state.size > maxBytes) throw new Error('Oversized private hook file');
+      const buffer = Buffer.alloc(maxBytes + 1);
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+      if (bytesRead > maxBytes) throw new Error('Oversized private hook file');
+      return JSON.parse(buffer.subarray(0, bytesRead).toString('utf8'));
+    } finally { await file.close(); }
+  }
+  throw new Error('Private hook file changed during read');
+}
+
 async function readPrivateState(runDir, path) {
-  let file;
   try {
     await verifyRunDirectory(runDir);
-    const entry = await lstat(path);
-    verifyPrivateFile(entry);
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const state = await file.stat();
-    verifyPrivateFile(state);
-    if (state.dev !== entry.dev || state.ino !== entry.ino || state.size > MAX_PROFILE_BYTES) {
-      throw new Error('Permission hook profile changed or exceeds its size bound');
-    }
-    const buffer = Buffer.alloc(MAX_PROFILE_BYTES + 1);
-    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-    if (bytesRead > MAX_PROFILE_BYTES) throw new Error('Permission hook profile exceeds its size bound');
-    return JSON.parse(buffer.subarray(0, bytesRead).toString('utf8'));
+    return await readPrivateJsonFile(path, MAX_PROFILE_BYTES);
   } catch (error) {
     if (error?.code === 'ENOENT') return null;
     throw new Error('Permission hook profile is unavailable');
-  } finally {
-    await file?.close();
   }
 }
 
@@ -147,6 +155,14 @@ async function writePrivateState(runDir, path, data) {
   } finally { await rm(pending, { force: true }); }
 }
 
+async function readCompactClaims(runDir, path) {
+  const seen = await readPrivateState(runDir, path) ?? [];
+  if (!Array.isArray(seen) || seen.length > MAX_RECOVERY_KEYS || !seen.every(key => typeof key === 'string' && /^[a-f0-9]{64}$/u.test(key))) {
+    throw new Error('Invalid recovery checkpoint');
+  }
+  return seen;
+}
+
 /** Serialize concurrent hook processes. Store only digests, never context or
  * credentials. An unavailable authority does not consume a delivery. */
 export async function claimCompactRecovery(runDir, sessionKey, boundary, revision) {
@@ -154,15 +170,38 @@ export async function claimCompactRecovery(runDir, sessionKey, boundary, revisio
   const path = join(runDir, `compact-${sessionKey}.json`);
   const digest = createHash('sha256').update(JSON.stringify([sessionKey, boundary, revision])).digest('hex');
   await verifyRunDirectory(runDir);
-  return withRecoverableFileWriteLock(path + '.lock', async () => {
-    const seen = await readPrivateState(runDir, path) ?? [];
-    if (!Array.isArray(seen) || seen.length > MAX_RECOVERY_KEYS || !seen.every(key => typeof key === 'string' && /^[a-f0-9]{64}$/u.test(key))) {
-      throw new Error('Invalid recovery checkpoint');
-    }
-    if (seen.includes(digest)) return false;
-    await writePrivateState(runDir, path, [...seen, digest].slice(-MAX_RECOVERY_KEYS));
-    return true;
-  }, 1000);
+  // Atomic replacement makes a confirmed duplicate safe to skip even if a
+  // writer still holds the lock. Only the locked read may authorize a push.
+  if ((await readCompactClaims(runDir, path)).includes(digest)) return false;
+  // In-process duplicates can observe the actual commit, even if a slow
+  // sync outlasts the lock wait. Never suppress a delivery on a failed write.
+  const key = path + ':' + digest;
+  const pending = pendingClaims.get(key);
+  if (pending) {
+    await pending;
+    return false;
+  }
+  const commit = commitCompactClaim(runDir, path, digest);
+  pendingClaims.set(key, commit);
+  try { return await commit; }
+  finally { pendingClaims.delete(key); }
+}
+
+async function commitCompactClaim(runDir, path, digest) {
+  let acquired = false;
+  try {
+    return await withRecoverableFileWriteLock(path + '.lock', async () => {
+      acquired = true;
+      const seen = await readCompactClaims(runDir, path);
+      if (seen.includes(digest)) return false;
+      await writePrivateState(runDir, path, [...seen, digest].slice(-MAX_RECOVERY_KEYS));
+      return true;
+    }, 2500);
+  } catch (error) {
+    // A parallel delivery may have committed while this process was waiting.
+    if (!acquired && (await readCompactClaims(runDir, path)).includes(digest)) return false;
+    throw error;
+  }
 }
 
 /** Invoked only by the owner control path after its out-of-band authentication. */

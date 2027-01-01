@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { fileURLToPath, URL } from 'node:url';
 import { detectHookPlatforms } from '../dist/src/utils/hookCliStatus.js';
 import { installPermissionHook } from '../dist/src/utils/permissionHookInstallers.js';
-import { HOOK_PLATFORMS, hookProfilePath } from '../dist/scripts/permission-hook-profile.mjs';
+import { claimCompactRecovery, HOOK_PLATFORMS, hookProfilePath } from '../dist/scripts/permission-hook-profile.mjs';
+import { withRecoverableFileWriteLock } from '../dist/scripts/recoverable-file-write-lock.mjs';
 
 const runFile = promisify(execFile);
 const entry = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
@@ -73,7 +75,7 @@ test('advertises --version and prints the package version', async t => {
   const { home, run } = await privateHome(t);
   const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   const help = await cli(home, run, ['--help']);
-  assert.match(help.stdout, /^  dollhouse-hooks --version\b/mu);
+  assert.match(help.stdout, /^ {2}dollhouse-hooks --version\b/mu);
   const result = await cli(home, run, ['--version']);
   assert.equal(result.stdout, version + '\n');
   assert.equal(result.stderr, '');
@@ -97,10 +99,88 @@ test('installs the compact runtime and removes only managed Claude registrations
   const installed = JSON.parse(await readFile(settingsPath, 'utf8'));
   assert.equal(installed.hooks.SessionStart[1].matcher, 'compact');
   assert.match((await cli(home, run, ['status'])).stdout, /Claude Code.*✓/u);
+  const runtime = join(home, '.dollhouse', 'hooks', 'permission-compact.mjs');
+  await writeFile(runtime, '// stale compact runtime');
+  assert.match((await cli(home, run, ['status'])).stdout, /Claude Code.*✗/u);
+  await installPermissionHook('claude-code', { homeDir: home });
+  assert.match((await cli(home, run, ['status'])).stdout, /Claude Code.*✓/u);
+  assert.deepEqual(JSON.parse(await readFile(settingsPath, 'utf8')), installed);
   const remove = ['uninstall', '--platform', 'claude-code'];
   assert.match((await cli(home, run, remove)).stdout, /Removed/u);
   assert.match((await cli(home, run, remove)).stdout, /No managed/u);
   assert.deepEqual(JSON.parse(await readFile(settingsPath, 'utf8')), original);
+});
+
+test('suppresses an already committed compact delivery while another writer holds the lock', async t => {
+  const { run } = await privateHome(t);
+  await mkdir(run, { recursive: true, mode: 0o700 });
+  const session = randomBytes(32).toString('hex');
+  const revision = randomBytes(32).toString('hex');
+  const claim = () => claimCompactRecovery(run, session, 'boundary', revision);
+  assert.equal(await claim(), true);
+  await withRecoverableFileWriteLock(join(run, `compact-${session}.json.lock`), async () => {
+    assert.equal(await claim(), false);
+  });
+});
+
+async function checkpointPrototype(checkpoint) {
+  const handle = await open(checkpoint);
+  try { return Object.getPrototypeOf(handle); }
+  finally { await handle.close(); }
+}
+
+test('rechecks a checkpoint replaced between opening it and inspecting its descriptor', async t => {
+  const { run } = await privateHome(t);
+  await mkdir(run, { recursive: true, mode: 0o700 });
+  const session = randomBytes(32).toString('hex');
+  const revision = randomBytes(32).toString('hex');
+  const claim = boundary => claimCompactRecovery(run, session, boundary, revision);
+  assert.equal(await claim('first'), true);
+  const checkpoint = join(run, `compact-${session}.json`);
+  const prototype = await checkpointPrototype(checkpoint);
+  // Publish a real replacement while the duplicate's unlocked read is in flight.
+  const original = prototype.stat;
+  t.mock.method(prototype, 'stat', async function () {
+    assert.equal(await claim('next'), true);
+    return original.call(this);
+  }, { times: 1 });
+  assert.equal(await claim('next'), false);
+  assert.equal(JSON.parse(await readFile(checkpoint, 'utf8')).length, 2);
+});
+
+test('local duplicates follow the commit even when sync outlasts the lock wait', async t => {
+  const { run } = await privateHome(t);
+  await mkdir(run, { recursive: true, mode: 0o700 });
+  const session = randomBytes(32).toString('hex');
+  const revision = randomBytes(32).toString('hex');
+  const claim = () => claimCompactRecovery(run, session, 'next', revision);
+  assert.equal(await claimCompactRecovery(run, session, 'first', revision), true);
+  const prototype = await checkpointPrototype(join(run, `compact-${session}.json`));
+  const original = prototype.sync;
+  t.mock.method(prototype, 'sync', async function () {
+    await delay(2800);
+    await original.call(this);
+  }, { times: 1 });
+  const results = await Promise.allSettled([claim(), claim(), claim()]);
+  assert.deepEqual(results.map(result => result.value).sort(), [false, false, true]);
+});
+
+test('concurrent claims wait past one second for a busy checkpoint lock', async t => {
+  const { run } = await privateHome(t);
+  await mkdir(run, { recursive: true, mode: 0o700 });
+  const session = randomBytes(32).toString('hex');
+  const revision = randomBytes(32).toString('hex');
+  // Load an independent instance so the two callers share only the file lock.
+  const other = await import('../dist/scripts/permission-hook-profile.mjs?other-writer');
+  const claim = () => claimCompactRecovery(run, session, 'next', revision);
+  assert.equal(await claimCompactRecovery(run, session, 'first', revision), true);
+  const { pending } = await withRecoverableFileWriteLock(join(run, `compact-${session}.json.lock`), async () => {
+    const pending = Promise.allSettled([claim(), other.claimCompactRecovery(run, session, 'next', revision)]);
+    await delay(1300);
+    return { pending };
+  });
+  const results = await pending;
+  assert.deepEqual(results.map(result => result.value).sort(), [false, true]);
 });
 
 test('explicit setup uses TLS and installs every named tool with a private profile, then reports actual status', async t => {

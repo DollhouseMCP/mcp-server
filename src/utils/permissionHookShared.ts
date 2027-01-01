@@ -1,5 +1,6 @@
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { access, chmod, copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { constants, existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { access, lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir, platform } from 'node:os';
@@ -366,6 +367,24 @@ async function readOptionalUtf8File(filePath: string): Promise<string | undefine
   }
 }
 
+async function readInstalledAsset(targetPath: string): Promise<string | undefined> {
+  try {
+    const entry = await lstat(targetPath);
+    if (entry.isSymbolicLink() || !entry.isFile()) return undefined;
+    const file = await open(targetPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const state = await file.stat();
+      if (!state.isFile() || (process.platform === 'win32' && (state.dev !== entry.dev || state.ino !== entry.ino))) {
+        return undefined;
+      }
+      return await file.readFile('utf8');
+    } finally { await file.close(); }
+  } catch (error) {
+    if (isMissingFileError(error) || (error as NodeJS.ErrnoException).code === 'ELOOP') return undefined;
+    throw error;
+  }
+}
+
 export async function auditHookAssets(
   host: string,
   homeDir = homedir(),
@@ -377,13 +396,17 @@ export async function auditHookAssets(
 
   for (const asset of assets) {
     const sourceRaw = await readFile(asset.sourcePath, 'utf-8');
-    const targetRaw = await readOptionalUtf8File(asset.targetPath);
+    const targetRaw = await readInstalledAsset(asset.targetPath);
     if (targetRaw === undefined) {
       assetsPrepared = false;
       staleAssets.push(asset);
       continue;
     }
-    if (targetRaw !== sourceRaw) {
+    // The compact command runs directly via its shebang. Identical contents
+    // are insufficient if a restore stripped the executable bit.
+    const executable = asset.kind !== 'compact-helper' ||
+      await access(asset.targetPath, constants.X_OK).then(() => true, () => false);
+    if (!executable || targetRaw !== sourceRaw) {
       staleAssets.push(asset);
     }
   }
@@ -563,29 +586,24 @@ export function ensureCommandHook(
   return { changed: true, parsed };
 }
 
-async function copyHookAsset(sourcePath: string, targetPath: string): Promise<boolean> {
-  await mkdir(dirname(targetPath), { recursive: true });
-
-  const sourceRaw = await readFile(sourcePath, 'utf-8');
-
-  let targetRaw: string | undefined;
+async function copyHookAsset(sourcePath: string, targetPath: string): Promise<void> {
+  const directory = dirname(targetPath);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const contents = await readFile(sourcePath);
+  // Set permissions on our own descriptor. Rename replaces even a symlink
+  // without opening or changing the file it points to.
+  const pending = join(directory, `.hook-asset-${randomUUID()}.pending`);
+  const file = await open(pending, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try {
-    targetRaw = await readFile(targetPath, 'utf-8');
+    try {
+      await file.writeFile(contents);
+      if (process.platform !== 'win32') await file.chmod(0o700);
+    } finally { await file.close(); }
+    await rename(pending, targetPath);
   } catch (error) {
-    if (!isMissingFileError(error)) {
-      throw error;
-    }
+    await rm(pending, { force: true });
+    throw error;
   }
-  const changed = targetRaw === undefined || sourceRaw !== targetRaw;
-
-  if (changed) {
-    await copyFile(sourcePath, targetPath);
-  } else {
-    await access(targetPath);
-  }
-
-  await chmod(targetPath, 0o755);
-  return changed;
 }
 
 export async function readOptionalUtf8(filePath: string, fallback: string): Promise<string> {

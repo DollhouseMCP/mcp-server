@@ -23,6 +23,21 @@ async function input() {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
+async function readPresenceOrMissing(root, name, readPeerPresence) {
+  try {
+    return await readPeerPresence(root, name);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+function matchesAuthorityPeer(peer, profile, session, processExists) {
+  if (peer === undefined || peer.hostPlatform !== platform || !processExists(peer.pid)) return false;
+  if (profile.pinnedSessionId && profile.pinnedSessionId !== peer.id) return false;
+  return peer.compactSession === session || profile.bindingMode === 'strict-single';
+}
+
 // A permission credential only authorizes permission checks. Never send it,
 // the host session ID, transcript, or recovery data to a hosted endpoint.
 async function authority(runDir, session) {
@@ -36,10 +51,8 @@ async function authority(runDir, session) {
   if (names.length > 256) throw new Error('Oversized inventory');
   let selected;
   for (const name of names) {
-    const peer = await readPeerPresence(root, name);
-    if (peer.hostPlatform !== platform || !processExists(peer.pid)) continue;
-    if (profile.pinnedSessionId && profile.pinnedSessionId !== peer.id) continue;
-    if (peer.compactSession !== session && profile.bindingMode !== 'strict-single') continue;
+    const peer = await readPresenceOrMissing(root, name, readPeerPresence);
+    if (!matchesAuthorityPeer(peer, profile, session, processExists)) continue;
     if (selected || peer.expiresAt <= Date.now()) throw new Error('Session unavailable');
     selected = peer;
   }
@@ -47,25 +60,23 @@ async function authority(runDir, session) {
   return { ...selected, installation: profile.installationId };
 }
 
-async function verifiedProjection(runDir, compactSession, requestPeer) {
-  const { compactHeader } = await import('./permission-hook-peer.mjs');
-  const peer = await authority(runDir, compactSession);
-  const result = await requestPeer(peer.port, peer.key, '/compact', { compactSession }, undefined, PEER_TIMEOUT_MS);
-  const current = await authority(runDir, compactSession);
-  if (peer.id !== current.id || peer.key !== current.key || peer.pid !== current.pid ||
-      peer.port !== current.port || peer.installation !== current.installation) throw new Error('Hook authority changed');
-  const { policyRevision, additionalContext } = result;
+async function validProjection({ policyRevision, additionalContext }) {
+  const { compactHeader, COMPACT_TEXT, MAX_COMPACT_BYTES, validCompactIdentity } = await import('./permission-hook-peer.mjs');
   if (typeof policyRevision !== 'string' || !/^[a-f0-9]{64}$/u.test(policyRevision) ||
-      typeof additionalContext !== 'string' || !additionalContext.startsWith(compactHeader(policyRevision))) {
-    throw new Error('Invalid recovery response');
-  }
-  return { policyRevision, additionalContext };
+      typeof additionalContext !== 'string' || Buffer.byteLength(output(additionalContext)) > MAX_COMPACT_BYTES) return false;
+  const header = compactHeader(policyRevision);
+  if (!additionalContext.startsWith(header)) return false;
+  const [directive, ...lines] = additionalContext.slice(header.length).split('\n');
+  if (directive === COMPACT_TEXT.empty) return lines.length === 0;
+  if (![COMPACT_TEXT.mcpaql, COMPACT_TEXT.discrete, COMPACT_TEXT.restricted].includes(directive) || !lines.length) return false;
+  if (lines.at(-1) === COMPACT_TEXT.omitted) lines.pop();
+  return lines.length <= 64 && lines.every(validCompactIdentity);
 }
 
 async function recover(event, requestPeer) {
   if (event?.hook_event_name !== 'SessionStart' || event.source !== 'compact' ||
       event.committed === false || event.skipped === true) return '';
-  const { MAX_COMPACT_BYTES, compactSessionKey, requestHookPeer } = await import('./permission-hook-peer.mjs');
+  const { compactSessionKey, requestHookPeer } = await import('./permission-hook-peer.mjs');
   const { latestCompactBoundary } = await import('./permission-integrity.mjs');
   const { claimCompactRecovery } = await import('./permission-hook-profile.mjs');
   const compactSession = compactSessionKey(process.env.CLAUDE_CODE_SESSION_ID);
@@ -73,10 +84,18 @@ async function recover(event, requestPeer) {
   const boundary = await latestCompactBoundary(event.transcript_path, event.session_id);
   if (!boundary) return output(STALE);
   const runDir = process.env.DOLLHOUSE_RUN_DIR || join(homedir(), '.dollhouse', 'run');
-  const { policyRevision, additionalContext } = await verifiedProjection(runDir, compactSession, requestPeer ?? requestHookPeer);
-  const response = output(additionalContext);
-  if (Buffer.byteLength(response) > MAX_COMPACT_BYTES) return output(STALE);
-  return await claimCompactRecovery(runDir, compactSession, boundary, policyRevision) ? response : '';
+  const peer = await authority(runDir, compactSession);
+  const projection = await (requestPeer ?? requestHookPeer)(peer.port, peer.key, '/compact', { compactSession }, undefined, PEER_TIMEOUT_MS);
+  if (!await validProjection(projection)) return output(STALE);
+  // Revalidate after the peer round trip. Keep the session inventory and
+  // transcript reads out of the lock shared with concurrent deliveries.
+  const [current, latest] = await Promise.all([
+    authority(runDir, compactSession), latestCompactBoundary(event.transcript_path, event.session_id),
+  ]);
+  if (boundary !== latest || peer.id !== current.id || peer.key !== current.key || peer.pid !== current.pid ||
+      peer.port !== current.port || peer.installation !== current.installation) return output(STALE);
+  const claimed = await claimCompactRecovery(runDir, compactSession, boundary, projection.policyRevision);
+  return claimed ? output(projection.additionalContext) : '';
 }
 
 export async function compactResponse(event, requestPeer) {

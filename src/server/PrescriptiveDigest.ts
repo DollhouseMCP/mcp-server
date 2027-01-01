@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
-import { compactHeader, MAX_COMPACT_BYTES } from '../../scripts/permission-hook-peer.mjs';
+import { compactHeader, COMPACT_TEXT, MAX_COMPACT_BYTES, validCompactIdentity } from '../../scripts/permission-hook-peer.mjs';
 import { getDollhouseMcpServerNames } from '../config/mcpServerNames.js';
 import type { RecoveryManifest } from '../handlers/strategies/InstructionRecovery.js';
 import { canonicalJSON, containsSecretValue } from '../security/toolRedaction.js';
-import { SINGULAR_LABELS } from '../utils/elementTypeNormalization.js';
 import type { CompactRecovery } from '../utils/permissionHookPeer.js';
 import type { ElementMetadataWithPolicy } from '../handlers/mcp-aql/policies/ElementPolicies.js';
 import { evaluateCliToolPolicy } from '../handlers/mcp-aql/policies/ToolClassification.js';
@@ -15,8 +14,6 @@ export interface ActiveElementSummary {
   metadata?: Partial<ElementMetadataWithPolicy>;
 }
 
-const RECOVERY_HINT = 'Recover instructions with { operation: "get_active_elements", params: { include_instructions: true } }.';
-const DISCRETE_HINT = 'Recover instructions with get_active_elements({ include_instructions: true }).';
 const RESTRICTED_HINT = 'Allowlist recovery is summary-only. If authorized, use deactivate_element on the restricting element.';
 const MAX_SUMMARY = 190;
 const MAX_NAME = 40;
@@ -39,7 +36,7 @@ function recoveryHint(elements: ActiveElementSummary[], mode: 'mcpaql' | 'discre
       return restricted;
     }
   }
-  return discrete ? DISCRETE_HINT : RECOVERY_HINT;
+  return COMPACT_TEXT[mode];
 }
 
 function preview(name: string): string {
@@ -48,17 +45,17 @@ function preview(name: string): string {
 
 // Reserve bytes for Claude's JSON envelope and escaping of the 64 lines.
 const MAX_COMPACT_CONTEXT = MAX_COMPACT_BYTES - 256;
-const OMITTED = '\n[Active element list truncated]';
-const SUMMARY_ONLY = 'Summary only. Expanded instruction recovery is restricted by policy.';
-const RECOVERY_TYPES = new Set(Object.values(SINGULAR_LABELS));
+const OMITTED = '\n' + COMPACT_TEXT.omitted;
 
 function identityLine({ type, id, version }: RecoveryManifest['elements'][number]): string {
-  if (!RECOVERY_TYPES.has(type) ||
-      typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,256}$/u.test(id) || containsSecretValue(id) ||
-      typeof version !== 'string' || !/^\d{1,10}\.\d{1,10}\.\d{1,10}(?:[-+][a-zA-Z0-9.+-]{1,48})?$/u.test(version) || containsSecretValue(version)) {
+  if (typeof type !== 'string' || typeof id !== 'string' || typeof version !== 'string') {
     throw new Error('Unsafe recovery identity');
   }
-  return `\n- ${type} id=${id} version=${version}`;
+  const line = `- ${type} id=${id} version=${version}`;
+  if (!validCompactIdentity(line) || containsSecretValue(id) || containsSecretValue(version)) {
+    throw new Error('Unsafe recovery identity');
+  }
+  return '\n' + line;
 }
 
 /** Policy contributors include inactive members and executing agents. Only
@@ -66,7 +63,7 @@ function identityLine({ type, id, version }: RecoveryManifest['elements'][number
 export function generateCompactRecovery(
   manifest: RecoveryManifest, policies: ActiveElementSummary[], mode: 'mcpaql' | 'discrete',
 ): CompactRecovery {
-  const directive = recoveryHint(policies, mode, SUMMARY_ONLY);
+  const directive = recoveryHint(policies, mode, COMPACT_TEXT.restricted);
   const rules = policies.map(({ type, name, metadata }) => ({ type, name, gatekeeper: metadata?.gatekeeper }));
   const policyRevision = createHash('sha256').update(canonicalJSON({ rules, manifest, directive })).digest('hex');
   const header = compactHeader(policyRevision);
@@ -81,7 +78,7 @@ export function generateCompactRecovery(
     additionalContext += line;
   }
   if (truncated) additionalContext += OMITTED;
-  else if (!manifest.elements.length) additionalContext = header + 'No active elements in the permitted scope.';
+  else if (!manifest.elements.length) additionalContext = header + COMPACT_TEXT.empty;
   return { additionalContext, policyRevision };
 }
 
