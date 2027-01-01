@@ -24,7 +24,7 @@ describe('Antigravity hook installation', () => {
     });
     const scriptStats = await stat(result.scriptPath!);
     expect(scriptStats.isFile()).toBe(true);
-    if (process.platform !== 'win32') expect(scriptStats.mode & 0o111).toBe(0o111);
+    if (process.platform !== 'win32') expect(scriptStats.mode & 0o777).toBe(0o700);
     expect(getPermissionHookStatus(home, 'antigravity')).toMatchObject({ installed: true, configured: true });
     expect(await getPermissionHookStatusAsync(home, 'antigravity')).toMatchObject({ installed: true });
     expect(await reconcilePermissionHookStatus('antigravity', { homeDir: home })).toMatchObject({ assetsCurrent: true });
