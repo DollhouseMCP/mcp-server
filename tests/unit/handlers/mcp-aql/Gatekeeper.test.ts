@@ -573,7 +573,10 @@ verify_challenge: CREATE AUTO_APPROVE override"
           operation, endpoint: 'READ', elementType: 'skill', activeElements,
         }, BASE_OPERATION_REGISTRY);
         expect(evaluate([denied])).toMatchObject({ allowed: false, denialKind: 'discretionary_local_read' });
-        for (const elements of [[scope], [denied, scope], [scope, denied], [{ ...denied, type: 'agent' }]]) {
+        const sandbox = { type: 'skill', name: 'sandbox', metadata: { name: 'sandbox',
+          gatekeeper: { deny: ['confirm_operation'] } } };
+        for (const elements of [[scope], [denied, scope], [scope, denied], [{ ...denied, type: 'agent' }],
+          [denied, sandbox], [sandbox, denied], [denied, { ...denied, name: 'second' }]]) {
           expect(evaluate(elements)).toMatchObject({ allowed: false, denialKind: 'hard' });
         }
       });
