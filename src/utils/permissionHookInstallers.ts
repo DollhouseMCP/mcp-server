@@ -129,6 +129,8 @@ export function ensureWindsurfHooks(
 }
 
 type HookEntry = Record<string, unknown>;
+const COMPACT_TIMEOUT_SECONDS = 6;
+const COMPACT_HOOK_KEYS = new Set(['type', 'command', 'timeout', 'async']);
 
 function isEntry(value: unknown): value is HookEntry {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -147,7 +149,9 @@ function removeCommands(root: Record<string, unknown[]>, event: string, commands
   let changed = false;
   const remaining = entries.filter(entry => {
     if (!Array.isArray(entry.hooks)) return true;
-    const kept = entry.hooks.filter(hook => hook?.type !== 'command' || !commands.has(hook.command));
+    // The dedicated compact command also identifies a registration whose type was changed.
+    const kept = entry.hooks.filter(hook => !commands.has(hook?.command) ||
+      (event !== 'SessionStart' && hook.type !== 'command'));
     if (kept.length === entry.hooks.length) return true;
     changed = true;
     entry.hooks = kept;
@@ -162,13 +166,15 @@ export function ensureClaudeCompactHook(parsed: HookEntry, command: string): boo
   const root = normalizeHooksRoot(parsed);
   const entries = claudeEntries(root, 'SessionStart');
   const matches = entries.flatMap(entry => Array.isArray(entry.hooks)
-    ? entry.hooks.filter(hook => hook?.type === 'command' && hook.command === command)
-      .map(hook => entry.matcher === 'compact' && !hook.async)
+    ? entry.hooks.filter(hook => hook?.command === command)
+      .map(hook => entry.matcher === 'compact' && hook.type === 'command' && hook.timeout === COMPACT_TIMEOUT_SECONDS &&
+        (!Object.hasOwn(hook, 'async') || hook.async === false) &&
+        Object.keys(hook).every(key => COMPACT_HOOK_KEYS.has(key)))
     : []);
   if (matches.length === 1 && matches[0]) return false;
   removeCommands(root, 'SessionStart', new Set([command]));
   root.SessionStart ??= [];
-  root.SessionStart.push({ matcher: 'compact', hooks: [{ type: 'command', command, timeout: 6 }] });
+  root.SessionStart.push({ matcher: 'compact', hooks: [{ type: 'command', command, timeout: COMPACT_TIMEOUT_SECONDS }] });
   return true;
 }
 

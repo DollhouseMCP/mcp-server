@@ -42,6 +42,7 @@ function project(bytes, selection = fields) {
   function scalar(schema) {
     const start = pos;
     if (bytes[pos] === 34) {
+      if (schema === 'sessionId') return quoted(256);
       if (schema === true) return quoted(160);
       pos = stringEnd(bytes, pos);
       if (schema === 'header') return signatureHeader(bytes.toString('ascii', start + 1, Math.min(pos - 1, start + 161)));
@@ -95,9 +96,9 @@ function project(bytes, selection = fields) {
 // A compaction summary may quote older markers. Only a top-level system
 // record identifies a committed boundary. Never decode message contents.
 export function compactBoundary(bytes, sessionId) {
-  const row = project(bytes, { type: true, subtype: true, uuid: true, sessionId: true });
+  const row = project(bytes, { type: true, subtype: true, uuid: true, sessionId: 'sessionId', isSidechain: true });
   if (row?.type !== 'system' || row.subtype !== 'compact_boundary') return undefined;
-  if (row.sessionId !== sessionId || typeof row.uuid !== 'string' || !row.uuid) {
+  if (row.sessionId !== sessionId || row.isSidechain || typeof row.uuid !== 'string' || !row.uuid.trim()) {
     throw new Error('Unverified compaction boundary');
   }
   return row.uuid;

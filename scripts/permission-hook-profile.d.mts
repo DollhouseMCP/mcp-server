@@ -15,6 +15,7 @@ export function isOpaqueHookToken(token: unknown): token is string;
 export function validateHookInstallationId(value: unknown): string;
 export function validateHookProfile(value: unknown): HookTargetProfile;
 export function validateRemoteHookEndpoint(value: unknown): string;
+export function readPrivateJsonFile(path: string, maxBytes: number): Promise<unknown>;
 export function readHookProfile(runDir: string, platform?: string): Promise<HookTargetProfile | null>;
 export function claimCompactRecovery(runDir: string, sessionKey: string, boundary: string, revision: string): Promise<boolean>;
 export function ensureHookProfile(runDir: string, platform?: string): Promise<HookTargetProfile>;

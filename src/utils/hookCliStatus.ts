@@ -12,7 +12,7 @@ import {
 import {
   getAntigravityHookSettingsPath, getClaudeHookSettingsPath, getCodexConfigPath, getCodexHookSettingsPath, getCursorHookSettingsPath,
   getGeminiHookSettingsPath, getGrokHomePath, getGrokHookCommand, getGrokHookSettingsPath, getInstalledHookCommand,
-  getPermissionHookRunDir, getPermissionHookScriptPath, getPrimaryHookScriptPath, getClaudeCompactCommand, getManagedHookAssets, hasGrokHome,
+  getPermissionHookRunDir, getPermissionHookScriptPath, getPrimaryHookScriptPath, getClaudeCompactCommand, auditHookAssets, hasGrokHome,
   getVsCodeHookSettingsPath, getVsCodeUserSettingsPath, getWindsurfHookSettingsPaths,
 } from './permissionHookShared.js';
 
@@ -68,10 +68,7 @@ async function wrapperRegistered(platform: HookPlatform, home: string): Promise<
 }
 
 async function hostHookEnabled(platform: HookPlatform, home: string): Promise<boolean> {
-  if (platform === 'claude_code') {
-    const compact = getManagedHookAssets('claude-code', home).filter(asset => asset.kind === 'compact-helper');
-    await Promise.all(compact.map(asset => access(asset.targetPath, constants.X_OK)));
-  }
+  if (platform === 'claude_code') return (await auditHookAssets('claude-code', home)).assetsCurrent;
   if (platform === 'codex') return !ensureCodexHooksEnabled(await readFile(getCodexConfigPath(home), 'utf8')).changed;
   if (platform === 'vscode') {
     const settings = JSON.parse(await readFile(getVsCodeUserSettingsPath(home), 'utf8')) as Record<string, unknown>;

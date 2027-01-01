@@ -2,13 +2,27 @@
 // Lease keys stay in owner-private files. Authenticate both directions even
 // on loopback, where another process could have inherited a stale port.
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { constants } from 'node:fs';
-import { lstat, open, readdir } from 'node:fs/promises';
+import { lstat, readdir } from 'node:fs/promises';
 import { request } from 'node:http';
 import { join } from 'node:path';
-import { HOOK_PLATFORMS } from './permission-hook-profile.mjs';
+import { HOOK_PLATFORMS, readPrivateJsonFile } from './permission-hook-profile.mjs';
 
 export const MAX_COMPACT_BYTES = 4096;
+
+// The installed hook and the server share a closed vocabulary. A signed reply
+// can identify active elements but must never carry free-form transcript text.
+export const COMPACT_TEXT = Object.freeze({
+  mcpaql: 'Recover instructions with { operation: "get_active_elements", params: { include_instructions: true } }.',
+  discrete: 'Recover instructions with get_active_elements({ include_instructions: true }).',
+  restricted: 'Summary only. Expanded instruction recovery is restricted by policy.',
+  empty: 'No active elements in the permitted scope.',
+  omitted: '[Active element list truncated]',
+});
+
+export function validCompactIdentity(line) {
+  return /^- (?:ensemble|persona|skill|agent|memory|template) id=[a-zA-Z0-9_-]{1,256} version=\d{1,10}\.\d{1,10}\.\d{1,10}(?:[-+][a-zA-Z0-9.+-]{1,48})?$/u.test(line)
+    && !/dhh1_[a-zA-Z0-9_-]{43}/u.test(line);
+}
 
 export function compactHeader(revision) {
   return `[DollhouseMCP | verified live session | post-compaction | policy_revision=${revision}]\n`;
@@ -27,18 +41,7 @@ export function privateEntry(state, directory = false) {
 export function hookPresenceRoot(runDir) { return join(runDir, 'hook-sessions'); }
 export async function readPresence(root, name) {
   if (!PRESENCE_NAME.test(name) || !privateEntry(await lstat(root), true)) throw new Error('Unsafe hook presence path');
-  const path = join(root, name);
-  const entry = await lstat(path);
-  if (!privateEntry(entry) || entry.size > 8192) throw new Error('Unsafe hook presence file');
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const state = await file.stat();
-    if (!privateEntry(state) || state.dev !== entry.dev || state.ino !== entry.ino) throw new Error('Hook presence changed');
-    const data = Buffer.alloc(8193);
-    const { bytesRead } = await file.read(data, 0, data.length, 0);
-    if (bytesRead > 8192) throw new Error('Oversized hook presence');
-    return JSON.parse(data.subarray(0, bytesRead).toString('utf8'));
-  } finally { await file.close(); }
+  return readPrivateJsonFile(join(root, name), 8192);
 }
 export async function listPresenceNames(root) {
   try {

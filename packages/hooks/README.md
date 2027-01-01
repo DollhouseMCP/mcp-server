@@ -47,6 +47,16 @@ Setup checks for the paths below. Any one match is enough. Names are case-insens
 
 For **Grok Build (Cursor)**, setup writes `~/.cursor/hooks.json` for the Agents Window. If `~/.grok` exists, it also writes a command hook to `~/.grok/hooks/dollhouse-gatekeeper.json`. Both registrations share one `cursor` installation.
 
+## Claude Code recovery after compaction
+
+Claude Code setup adds a synchronous `SessionStart` command with the `compact` matcher alongside `PreToolUse`. After a committed compaction, it checks the transcript for the boundary ID and asks the live local DollhouseMCP server for the active elements. Both processes need the same `CLAUDE_CODE_SESSION_ID` and runtime directory.
+
+Claude receives up to 4 KiB of JSON containing the policy revision, permitted element IDs, types, versions and a recovery instruction when policy allows. The hook skips repeat deliveries for the same session, boundary and revision. It stores only digests of the last 128 deliveries per session. It never replays transcript text, tool results or approvals.
+
+If the boundary or local session cannot be verified, Claude receives a stale-context notice. Check that the local server is connected and run `dollhouse-hooks status` to check the installed files and registrations. A hosted permission profile alone cannot provide recovery.
+
+To remove both managed Claude commands while keeping your other hooks, run `dollhouse-hooks uninstall --platform claude-code`.
+
 ## Other tools (Custom / Standard PreToolUse)
 
 Custom setup requires `@dollhousemcp/hooks` **> 0.1.1**. Maintainers should publish a version supporting both `--platform custom` and `--platform generic` before or alongside promotion of the Console setup hint to `beta` or `main`.

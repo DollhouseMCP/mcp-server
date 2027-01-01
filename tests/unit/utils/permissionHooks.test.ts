@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
@@ -8,7 +8,8 @@ import { configureStandaloneWebPaths } from '../../../src/config/standaloneWebPa
 import { getPermissionAuthorityStatePath } from '../../../src/utils/permissionAuthority.js';
 import { canPublishPermissionPort } from '../../../src/utils/permissionHookReadiness.js';
 import { antigravityHookCommand } from '../../../src/utils/antigravityHooks.js';
-import { getGrokHookCommand, getHookWrapperPath } from '../../../src/utils/permissionHookShared.js';
+import { auditHookAssets, getGrokHookCommand, getHookWrapperPath } from '../../../src/utils/permissionHookShared.js';
+import { ensureClaudeCompactHook } from '../../../src/utils/permissionHookInstallers.js';
 
 // Keep installed wrapper-script expectations in sync with
 // docs/architecture/permission-hook-platform-contracts.md.
@@ -276,6 +277,52 @@ describe('permissionHooks', () => {
   });
 
   describe('installPermissionHook', () => {
+    it('normalizes altered compact hooks while accepting an explicit synchronous command', () => {
+      const command = 'permission-compact.mjs';
+      const canonical = { type: 'command', command, timeout: 6 };
+      const user = { type: 'command', command: 'echo user', async: true };
+      for (const extra of [{ disabled: true }, { if: 'never' }, { async: true }, { async: null }, { type: 'prompt' }]) {
+        const settings = { hooks: { SessionStart: [{ matcher: 'compact', hooks: [user, { ...canonical, ...extra }] }] } };
+        expect(ensureClaudeCompactHook(settings, command)).toBe(true);
+        expect(settings.hooks.SessionStart).toEqual([
+          { matcher: 'compact', hooks: [user] }, { matcher: 'compact', hooks: [canonical] },
+        ]);
+        expect(ensureClaudeCompactHook(settings, command)).toBe(false);
+      }
+      const settings = { hooks: { SessionStart: [{ matcher: 'compact', hooks: [{ ...canonical, async: false }] }] } };
+      expect(ensureClaudeCompactHook(settings, command)).toBe(false);
+    });
+
+    const itPosix = process.platform === 'win32' ? it.skip : it;
+    itPosix('rejects a byte-identical hook symlink and replaces it without changing its referent', async () => {
+      const options = { homeDir: tempHome };
+      await installPermissionHook('claude-code', options);
+      const script = join(tempHome, '.dollhouse', 'hooks', 'permission-compact.mjs');
+      const outside = join(tempHome, 'outside');
+      const contents = await readFile(script);
+      await writeFile(outside, contents, { mode: 0o700 });
+      await rm(script);
+      await symlink(outside, script);
+      const audit = await auditHookAssets('claude-code', tempHome);
+      expect(audit.assetsCurrent).toBe(false);
+      expect(audit.staleAssets).toEqual([expect.objectContaining({ targetPath: script })]);
+      await writeFile(outside, 'unrelated data');
+      await installPermissionHook('claude-code', options);
+      expect((await lstat(script)).isFile()).toBe(true);
+      expect((await stat(script)).mode & 0o777).toBe(0o755);
+      expect(await readFile(script)).toEqual(contents);
+      expect(await readFile(outside, 'utf8')).toBe('unrelated data');
+      expect((await stat(outside)).mode & 0o777).toBe(0o700);
+      expect((await auditHookAssets('claude-code', tempHome)).assetsCurrent).toBe(true);
+    });
+
+    it('cleans up the temporary asset if a directory blocks publication', async () => {
+      const directory = join(tempHome, '.dollhouse', 'hooks');
+      await mkdir(join(directory, 'permission-compact.mjs'), { recursive: true });
+      await expect(installPermissionHook('claude-code', { homeDir: tempHome })).rejects.toThrow();
+      expect((await readdir(directory)).filter(file => file.endsWith('.pending'))).toEqual([]);
+    });
+
     it('upgrades a managed Claude install once and preserves mixed user hooks through removal', async () => {
       const settings = join(tempHome, '.claude', 'settings.json');
       const user = { type: 'command', command: 'echo user', timeout: 10 };
@@ -325,6 +372,19 @@ describe('permissionHooks', () => {
       expect(JSON.parse(await readFile(settingsPath!, 'utf8')).hooks).toEqual({});
       await expect(stat(markerPath!)).rejects.toMatchObject({ code: 'ENOENT' });
       expect(await readFile(legacy, 'utf8')).toBe('{"host":');
+    });
+
+    it('repairs a non-executable compact command and a shortened timeout without duplicating hooks', async () => {
+      const { settingsPath } = await installPermissionHook('claude-code', { homeDir: tempHome });
+      const installed = await readFile(settingsPath!, 'utf8');
+      const settings = JSON.parse(installed);
+      settings.hooks.SessionStart[0].hooks[0].timeout = 1;
+      await writeFile(settingsPath!, JSON.stringify(settings));
+      const script = join(tempHome, '.dollhouse', 'hooks', 'permission-compact.mjs');
+      await chmod(script, 0o644);
+      await repairPermissionHooksOnStartup(tempHome);
+      if (process.platform !== 'win32') expect((await stat(script)).mode & 0o100).toBe(0o100);
+      expect(await readFile(settingsPath!, 'utf8')).toBe(installed);
     });
 
     it('leaves unsupported Claude hook structures untouched', async () => {

@@ -27,7 +27,10 @@ describe('PrescriptiveDigest', () => {
       expect(additionalContext).not.toContain(elements.at(-1)!.id);
     });
 
-    it.each([{ id: 'ghp_' + 'X'.repeat(36) }, { version: '1.0.0\nunsafe' }, { type: 'skill\nunsafe' }])('rejects unsafe metadata', fields => {
+    it.each([
+      { id: 'ghp_' + 'X'.repeat(36) }, { id: 'dhh1_' + 'x'.repeat(43) },
+      { version: '1.0.0\nunsafe' }, { type: 'skill\nunsafe' },
+    ])('rejects unsafe metadata', fields => {
       expect(() => generateCompactRecovery({ ...manifest, elements: [{ ...element, ...fields }] }, [], 'mcpaql')).toThrow('Unsafe recovery identity');
     });
   });
