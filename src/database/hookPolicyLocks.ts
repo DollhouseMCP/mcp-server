@@ -14,7 +14,11 @@ export async function lockHookPolicyScopes(
   if (hostPlatform) keys.add(key('host', hostPlatform));
   // PostgreSQL takes signed bigint keys. Sort the hashes, including the host,
   // so overlapping unions and agent transfers always wait in the same order.
-  const ordered = [...keys].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+  const ordered = [...keys].sort((a, b) => {
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
+  });
   await visitSequentially(ordered.values(), async id => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(${id.toString()}::bigint)`);
   });

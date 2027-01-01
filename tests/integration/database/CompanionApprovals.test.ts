@@ -124,26 +124,43 @@ describePg('Companion Gatekeeper decisions under PostgreSQL', () => {
     expect(dispatch).toHaveBeenCalledTimes(1);
   });
 
-  it.each([false, true])('honors a timely mobile grant once after the request TTL (prior sweep %s)', async priorSweep => {
+  async function approveMobileGrant() {
     const sessionId = await seed(owner, []);
     const resolver = new StaticAuditHmacKeyResolver('77'.repeat(32));
     const gatekeeper = new GatekeeperSession(undefined, 100, 100,
       new DatabaseConfirmationStore(getTestDb(), owner, sessionId, resolver), sessionId, resolver);
     await gatekeeper.initialize();
     const input = { command: 'fixture' };
-    const id = await gatekeeper.createCliApprovalRequest({ toolName: 'Bash', toolInput: input,
+    const ttlMs = 60_000;
+    const id = await gatekeeper.createCliApprovalRequest({ toolName: 'Bash', toolInput: input, ttlMs,
       riskLevel: 'high', riskScore: 100, irreversible: false, denyReason: 'Review', persistBeforeReturning: true });
     const url = `${path}/sessions/${sessionId}/approvals/${id}/approve`;
     const key = randomUUID();
     const send = () => request(app).post(url).set(own).set('Idempotency-Key', key).send({}).expect(200);
     const first = await send();
-    jest.spyOn(Date, 'now').mockReturnValue(Date.parse(first.body.expires_at) + 1);
-    if (priorSweep) expect(gatekeeper.getPendingCliApprovals()).toEqual([]);
-    expect(await gatekeeper.checkCliApprovalForInput('Bash', {})).toBeUndefined();
-    const retry = () => gatekeeper.checkCliApprovalForInput('Bash', input);
-    expect((await retry())?.requestId).toBe(id);
-    expect((await send()).body).toEqual(first.body);
-    expect(await retry()).toBeUndefined();
+    const deadline = Date.parse(first.body.requested_at) + ttlMs;
+    expect(Date.parse(first.body.expires_at)).toBe(deadline);
+    return { gatekeeper, input, id, deadline, send, first };
+  }
+
+  describe.each([false, true])('mobile grant lifetime (prior sweep %s)', priorSweep => {
+    it('honors a matching input only once before the request deadline', async () => {
+      const { gatekeeper, input, id, deadline, send, first } = await approveMobileGrant();
+      jest.spyOn(Date, 'now').mockReturnValue(deadline - 1);
+      if (priorSweep) expect(gatekeeper.getPendingCliApprovals().map(r => r.requestId)).toEqual([id]);
+      expect(await gatekeeper.checkCliApprovalForInput('Bash', {})).toBeUndefined();
+      const retry = () => gatekeeper.checkCliApprovalForInput('Bash', input);
+      expect((await retry())?.requestId).toBe(id);
+      expect((await send()).body).toEqual(first.body);
+      expect(await retry()).toBeUndefined();
+    });
+
+    it.each([0, 1])('rejects an unused grant %i ms past the request deadline', async offsetMs => {
+      const { gatekeeper, input, deadline } = await approveMobileGrant();
+      jest.spyOn(Date, 'now').mockReturnValue(deadline + offsetMs);
+      if (priorSweep) expect(gatekeeper.getPendingCliApprovals()).toEqual([]);
+      expect(await gatekeeper.checkCliApprovalForInput('Bash', input)).toBeUndefined();
+    });
   });
 
   it('caps the store limit independently of HTTP validation', async () => {

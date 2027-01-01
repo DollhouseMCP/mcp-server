@@ -63,7 +63,7 @@ describe('Antigravity executable permission adapter', () => {
               externalRestrictions: { description: 'fixture',
                 confirmPatterns: ['Bash:make deploy*', 'WebSearch:review *'],
                 denyPatterns: ['WebFetch:https://blocked.example/*'],
-                allowPatterns: ['Read:*', 'Bash:/tools/reply.sh *', 'WebSearch:*', 'WebFetch:*'] },
+                allowPatterns: ['Read:*', 'Bash:/tools/reply.sh *', 'Bash:make deploy', 'WebSearch:*', 'WebFetch:*'] },
             } } }],
           }));
           res.writeHead(status, { 'Content-Type': 'application/json' });
