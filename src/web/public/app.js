@@ -1788,8 +1788,8 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
   }
 
   // Parse file content — pure YAML files vs frontmatter markdown
-  function parseLocalFile(content, name) {
-    if (name.endsWith('.yaml') || name.endsWith('.yml')) {
+  function parseLocalFile(content, name, type) {
+    if (name.endsWith('.yaml') || name.endsWith('.yml') || (type === 'agent' && !content.trimStart().startsWith('---'))) {
       try {
         const fm = safeParseYaml(content) || {};
         return { frontmatter: typeof fm === 'object' && fm !== null ? fm : {}, body: '' };
@@ -1798,6 +1798,15 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
       }
     }
     return parseFrontmatter(content);
+  }
+
+  function localDescription(fm, type) {
+    const direct = Object.hasOwn(fm, 'description') ? fm.description : undefined;
+    const metadata = Object.hasOwn(fm, 'metadata') ? fm.metadata : undefined;
+    const wrapped = metadata && typeof metadata === 'object' && !Array.isArray(metadata) && Object.hasOwn(metadata, 'description')
+      ? metadata.description : undefined;
+    const values = type === 'memory' ? [wrapped, direct] : [direct, wrapped];
+    return values.find(value => typeof value === 'string' && value.trim())?.trim().replaceAll(/\s+/gu, ' ') ?? '';
   }
 
   function finalizePortfolioUI(btn) {
@@ -1835,11 +1844,11 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
           try {
             const file = await handle.getFile();
             const content = await file.text();
-            const { frontmatter: fm } = parseLocalFile(content, name);
+            const { frontmatter: fm } = parseLocalFile(content, name, type);
             localElements.push({
               name: fm.name || name.replace(/\.(md|yaml|yml)$/, ''),
               type,
-              description: fm.description || '',
+              description: localDescription(fm, type),
               author: fm.author || '',
               version: fm.version ? String(fm.version) : '',
               tags: Array.isArray(fm.tags) ? fm.tags : [],

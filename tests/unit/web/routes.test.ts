@@ -5,7 +5,8 @@
  * file serving, and error handling.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
+import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
+import { SecureYamlParser } from '../../../src/security/secureYamlParser.js';
 import express from 'express';
 import request from 'supertest';
 import { createApiRoutes } from '../../../src/web/routes.js';
@@ -103,6 +104,41 @@ describe('Web UI Routes', () => {
   });
 
   describe('GET /api/elements', () => {
+    it('lists all six types, reuses validated cards and refreshes only changed files', async () => {
+      const types = ['personas', 'skills', 'templates', 'agents', 'ensembles'];
+      const header = (type: string) => `name: Imported\nmetadata:\n  description: |-\n    Notes for\n    ${type}\n`;
+      await Promise.all(types.map(type => writeFile(join(testDir, type, 'imported.md'),
+        type === 'agents' ? header(type) : `---\n${header(type)}---\nPrivate body`)));
+      await writeFile(join(testDir, 'memories', '_index.json'), JSON.stringify({
+        entries: { 'imported.yaml': { name: 'Imported', description: ' ', metadata: { description: 'Notes for memories' } } },
+      }));
+      const framed = jest.spyOn(SecureYamlParser, 'parse');
+      const raw = jest.spyOn(SecureYamlParser, 'parseRawYaml');
+      try {
+        const first = await request(app).get('/api/elements').expect(200);
+        for (const type of [...types, 'memories']) {
+          expect(first.body.elements[type]).toContainEqual(expect.objectContaining({
+            name: 'Imported', description: 'Notes for ' + type,
+          }));
+        }
+        expect(first.text).not.toContain('Private body');
+        expect(framed).toHaveBeenCalled();
+        expect(raw).toHaveBeenCalled();
+        framed.mockClear();
+        raw.mockClear();
+        expect((await request(app).get('/api/elements')).body).toEqual(first.body);
+        expect(framed).not.toHaveBeenCalled();
+        expect(raw).not.toHaveBeenCalled();
+        await writeFile(join(testDir, 'skills', 'imported.md'), '---\nname: Imported\ndescription: Edited\n---\n');
+        const refreshed = await request(app).get('/api/elements/skills').expect(200);
+        expect(refreshed.body.elements).toContainEqual(expect.objectContaining({ name: 'Imported', description: 'Edited' }));
+        expect(framed).toHaveBeenCalledTimes(1);
+      } finally {
+        framed.mockRestore();
+        raw.mockRestore();
+      }
+    });
+
     it('should return all elements grouped by type', async () => {
       const res = await request(app).get('/api/elements');
       expect(res.status).toBe(200);

@@ -46,7 +46,7 @@ export interface BillingModuleDto {
   readonly graceUntil: string | null;
 }
 
-export interface BillingSnapshotDto {
+export interface BillingPlanDto {
   readonly billingEnabled: true;
   readonly effectiveTier: Tier;
   readonly currency: string;
@@ -71,14 +71,6 @@ export interface BillingSnapshotDto {
     readonly retentionDays: number;
     readonly supervisionCreditsMonthly: number;
   };
-  readonly usage: {
-    readonly elements: number;
-    readonly storageBytes: number;
-    readonly sessions: number;
-    readonly supervisionCreditsUsed: number;
-    readonly supervisionCreditsPeriodStart: string;
-    readonly supervisionCreditsPeriodEnd: string;
-  };
   readonly modules: readonly BillingModuleDto[];
   readonly waitlistPlans: readonly WaitlistPlan[];
   readonly deterministicGatekeeper: {
@@ -86,6 +78,28 @@ export interface BillingSnapshotDto {
     readonly unlimited: true;
     readonly credits: 0;
   };
+}
+
+export interface BillingUsageDto {
+  readonly elements: number;
+  readonly storageBytes: number;
+  readonly sessions: number;
+  readonly supervisionCreditsUsed: number;
+  readonly supervisionCreditsPeriodStart: string;
+  readonly supervisionCreditsPeriodEnd: string;
+}
+
+export interface BillingSnapshotDto extends BillingPlanDto {
+  readonly usage: BillingUsageDto;
+}
+
+export interface BillingUsageSnapshot {
+  readonly elements: number;
+  readonly storageBytes: number;
+  readonly sessions: number;
+  readonly supervisionCreditsUsed: number;
+  readonly supervisionCreditsPeriodStart: Date;
+  readonly supervisionCreditsPeriodEnd: Date;
 }
 
 export interface BillingCheckoutRequestDto {
@@ -139,15 +153,6 @@ export interface BillingWaitlistResponseDto {
   readonly joined: true;
   readonly plan: WaitlistPlan;
   readonly waitlistPlans: readonly WaitlistPlan[];
-}
-
-export interface BillingUsageSnapshot {
-  readonly elements: number;
-  readonly storageBytes: number;
-  readonly sessions: number;
-  readonly supervisionCreditsUsed: number;
-  readonly supervisionCreditsPeriodStart: Date;
-  readonly supervisionCreditsPeriodEnd: Date;
 }
 
 function isSafeRelativeReturnPath(value: string): boolean {
@@ -380,14 +385,15 @@ export function parseWaitlistRequest(
   return { ok: true, value: { plan: body.plan } };
 }
 
-export function buildBillingSnapshotDto(input: {
+export interface BillingPlanInput {
   readonly snapshot: Snapshot;
-  readonly usage: BillingUsageSnapshot;
   readonly portalAvailable: boolean;
   readonly checkoutAvailable: boolean;
   readonly subscriptionStatus?: string | null;
   readonly waitlistPlans?: readonly WaitlistPlan[];
-}): BillingSnapshotDto {
+}
+
+export function buildBillingPlanDto(input: BillingPlanInput): BillingPlanDto {
   const trialModules = input.snapshot.modules.filter(m => m.status === 'trialing');
   const trialEndTimes = trialModules
     .map(m => m.activeUntil)
@@ -414,14 +420,6 @@ export function buildBillingSnapshotDto(input: {
       retentionDays: input.snapshot.retentionDays,
       supervisionCreditsMonthly: input.snapshot.supervisionCreditsMonthly,
     },
-    usage: {
-      elements: input.usage.elements,
-      storageBytes: input.usage.storageBytes,
-      sessions: input.usage.sessions,
-      supervisionCreditsUsed: input.usage.supervisionCreditsUsed,
-      supervisionCreditsPeriodStart: input.usage.supervisionCreditsPeriodStart.toISOString(),
-      supervisionCreditsPeriodEnd: input.usage.supervisionCreditsPeriodEnd.toISOString(),
-    },
     modules: input.snapshot.modules.map(m => ({
       module: m.module,
       status: m.status,
@@ -439,9 +437,24 @@ export function buildBillingSnapshotDto(input: {
   };
 }
 
-/** Explicit allowlist privacy projector for `GET /api/v1/me/billing`. */
-export function projectBillingSnapshot(value: unknown): BillingSnapshotDto {
-  const dto = value as BillingSnapshotDto;
+export function buildBillingUsageDto(usage: BillingUsageSnapshot): BillingUsageDto {
+  return {
+    elements: usage.elements,
+    storageBytes: usage.storageBytes,
+    sessions: usage.sessions,
+    supervisionCreditsUsed: usage.supervisionCreditsUsed,
+    supervisionCreditsPeriodStart: usage.supervisionCreditsPeriodStart.toISOString(),
+    supervisionCreditsPeriodEnd: usage.supervisionCreditsPeriodEnd.toISOString(),
+  };
+}
+
+export function buildBillingSnapshotDto(input: BillingPlanInput & { readonly usage: BillingUsageSnapshot }): BillingSnapshotDto {
+  return { ...buildBillingPlanDto(input), usage: buildBillingUsageDto(input.usage) };
+}
+
+/** Explicit allowlists shared by the full snapshot and the two independent reads. */
+export function projectBillingPlan(value: unknown): BillingPlanDto {
+  const dto = value as BillingPlanDto;
   return {
     billingEnabled: true,
     effectiveTier: dto.effectiveTier,
@@ -462,14 +475,6 @@ export function projectBillingSnapshot(value: unknown): BillingSnapshotDto {
       retentionDays: dto.limits.retentionDays,
       supervisionCreditsMonthly: dto.limits.supervisionCreditsMonthly,
     },
-    usage: {
-      elements: dto.usage.elements,
-      storageBytes: dto.usage.storageBytes,
-      sessions: dto.usage.sessions,
-      supervisionCreditsUsed: dto.usage.supervisionCreditsUsed,
-      supervisionCreditsPeriodStart: dto.usage.supervisionCreditsPeriodStart,
-      supervisionCreditsPeriodEnd: dto.usage.supervisionCreditsPeriodEnd,
-    },
     modules: (Array.isArray(dto.modules) ? dto.modules : []).map(m => ({
       module: m.module,
       status: m.status,
@@ -485,6 +490,23 @@ export function projectBillingSnapshot(value: unknown): BillingSnapshotDto {
       credits: 0,
     },
   };
+}
+
+export function projectBillingUsage(value: unknown): BillingUsageDto {
+  const dto = value as BillingUsageDto;
+  return {
+    elements: dto.elements,
+    storageBytes: dto.storageBytes,
+    sessions: dto.sessions,
+    supervisionCreditsUsed: dto.supervisionCreditsUsed,
+    supervisionCreditsPeriodStart: dto.supervisionCreditsPeriodStart,
+    supervisionCreditsPeriodEnd: dto.supervisionCreditsPeriodEnd,
+  };
+}
+
+export function projectBillingSnapshot(value: unknown): BillingSnapshotDto {
+  const dto = value as BillingSnapshotDto;
+  return { ...projectBillingPlan(dto), usage: projectBillingUsage(dto.usage) };
 }
 
 export function projectBillingCheckout(value: unknown): BillingCheckoutResponseDto {

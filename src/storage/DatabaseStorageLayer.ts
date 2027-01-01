@@ -212,7 +212,7 @@ export class DatabaseStorageLayer extends AbstractDatabaseStorageLayer {
       byteSize: prepared.byteSize,
       elementType: prepared.elementType,
       name: prepared.elementName,
-      description: metadata.description || frontmatter.description,
+      description: metadata.description?.trim() ? metadata.description : frontmatter.description,
       version: metadata.version || frontmatter.version,
       author: metadata.author || frontmatter.author,
       elementCreated: typeof frontmatter.created === 'string' ? frontmatter.created : null,

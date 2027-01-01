@@ -30,6 +30,21 @@ afterAll(() => {
 });
 
 describe('portfolio read failure display', () => {
+  it('keeps a memory header description visible when its YAML body only contains entries', async () => {
+    const panel = document.querySelector('main')!;
+    const memory = { name: 'Example', type: 'memories', description: 'Notes <img>' };
+    get.mockClear().mockResolvedValueOnce({ status: 200, body: { elements: [memory] } })
+      .mockResolvedValueOnce({ status: 200, body: { metadata: {}, content: 'entries: []' } });
+    await portfolio.init(panel, { hasRoute: () => false });
+    expect(panel.querySelector('.card-description')?.textContent).toBe(memory.description);
+    panel.querySelector<HTMLElement>('.element-card')!.click();
+    await new Promise(resolve => setImmediate(resolve));
+    const body = document.querySelector('#pf-modal-body')!;
+    expect(body.textContent).toContain(memory.description);
+    expect(body.querySelector('img')).toBeNull();
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
   it('renders and searches all six types on the first list response, and refreshes without fetching details', async () => {
     const types = ['personas', 'skills', 'templates', 'agents', 'memories', 'ensembles'];
     const elements = types.map(type => ({
