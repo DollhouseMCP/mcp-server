@@ -19,7 +19,7 @@ import { noConsoleRoute } from './console-meta.js';
 import { createPortfolioAuthoring } from './portfolio-authoring.js';
 import { renderElementDetail } from './portfolio-detail.js';
 import { openPortfolioImport } from './portfolio-import.js';
-import { PORTFOLIO_IMPORT_PATH } from './portfolio-import-source.js';
+import { declaredDescription, PORTFOLIO_IMPORT_PATH } from './portfolio-import-source.js';
 import { bindGroupKeys, bindListKeys, focusItem, nextIndex, trapTab } from './keyboard-nav.js';
 import { escapeHtml } from './ui-utils.js';
 
@@ -727,10 +727,9 @@ function renderModalBody() {
   if (modalShowRaw) {
     body.innerHTML = banner + `<pre class="element-source"><code class="element-code">${escapeHtml(rawSource(modalEl))}</code></pre>`;
   } else {
-    // The memory renderer already displays its YAML description.
-    const description = str(modalEl.metadata?.description) ?? str(modalEl.description);
+    const description = declaredDescription(modalEl.metadata, modalEl.type) ?? str(modalEl.description);
     const intro = description && modalEl.type !== 'memories' ? `<p class="detail-prose">${escapeHtml(description)}</p>` : '';
-    body.innerHTML = banner + intro + renderElementDetail({ metadata: modalEl.metadata, content: modalContent, type: modalEl.type });
+    body.innerHTML = banner + intro + renderElementDetail({ metadata: modalEl.metadata, content: modalContent, type: modalEl.type, description });
   }
 }
 

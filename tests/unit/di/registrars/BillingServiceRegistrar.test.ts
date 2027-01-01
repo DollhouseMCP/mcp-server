@@ -275,7 +275,7 @@ describe('BillingServiceRegistrar (#3396 Fix 3)', () => {
 
     const store = container.resolve<{
       readFreshSnapshot: jest.Mock;
-      getCustomerByUserId: jest.Mock;
+      getPlanDisplay: IBillingConsoleStore['getPlanDisplay'];
       getUserPortfolioUsage: IBillingConsoleStore['getUserPortfolioUsage'];
       getUserPortfolioStorageBytes: jest.Mock;
       getCurrentCreditUsage: jest.Mock;
@@ -284,7 +284,7 @@ describe('BillingServiceRegistrar (#3396 Fix 3)', () => {
     const catalog = container.resolve<PlanCatalog>(BILLING_SERVICE_NAMES.planCatalog);
     const { deriveSnapshot } = await import('../../../../src/billing/model.js');
     store.readFreshSnapshot = jest.fn(async () => deriveSnapshot(catalog, [], [], now));
-    store.getCustomerByUserId = jest.fn(async () => null);
+    store.getPlanDisplay = jest.fn(async () => ({ hasCustomer: false, subscriptionStatus: null, waitlistPlans: [] }));
     // Simulate a byte-only adapter to exercise late resolution of the fallback reader.
     expect(store.getUserPortfolioUsage).toEqual(expect.any(Function));
     store.getUserPortfolioUsage = undefined;

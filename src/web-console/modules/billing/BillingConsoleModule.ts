@@ -1,10 +1,12 @@
 import type { ConsoleModuleDescriptor } from '../../platform/ConsolePlatformTypes.js';
 import {
   projectBillingCheckout,
+  projectBillingPlan,
   projectBillingPolicy,
   projectBillingPortal,
   projectBillingRedeem,
   projectBillingSnapshot,
+  projectBillingUsage,
   projectBillingWaitlist,
 } from '../../../billing/BillingDtos.js';
 import { BillingService, type BillingServiceOptions } from '../../../billing/BillingService.js';
@@ -35,6 +37,22 @@ export function createBillingConsoleModule(
         idempotency: 'not_applicable',
         privacyProjector: projectBillingSnapshot,
         handler: req => service.getBilling(req),
+      },
+      {
+        ...common,
+        method: 'GET',
+        path: '/api/v1/me/billing/plan',
+        idempotency: 'not_applicable',
+        privacyProjector: projectBillingPlan,
+        handler: req => service.getBilling(req, 'plan'),
+      },
+      {
+        ...common,
+        method: 'GET',
+        path: '/api/v1/me/billing/usage',
+        idempotency: 'not_applicable',
+        privacyProjector: projectBillingUsage,
+        handler: req => service.getBilling(req, 'usage'),
       },
       {
         // Stripe Checkout sessions return short-lived redirect URLs and are deliberately not cached in the idempotency store.

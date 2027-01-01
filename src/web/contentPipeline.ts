@@ -13,7 +13,7 @@
  */
 
 import { extname } from 'node:path';
-import { SecureYamlParser } from '../security/secureYamlParser.js';
+import { hasFrontmatterFraming, SecureYamlParser } from '../security/secureYamlParser.js';
 import { ContentValidator, type ContentValidationResult } from '../security/contentValidator.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { logger } from '../utils/logger.js';
@@ -103,6 +103,10 @@ export function validateElementContent(
       // trusted content, not untrusted external submissions.
       const parsed = SecureYamlParser.parseRawYaml(normalizedContent);
       metadata = (typeof parsed === 'object' && parsed !== null) ? parsed : {};
+    } else if (contentContext === 'agent' && !hasFrontmatterFraming(normalizedContent)) {
+      // Legacy agent definitions can be YAML mappings even with the .md extension.
+      metadata = SecureYamlParser.parseRawYaml(normalizedContent, { schema: 'failsafe', contentContext });
+      SecureYamlParser.checkMappingKeys(metadata);
     } else {
       // Markdown with YAML frontmatter
       const parsed = SecureYamlParser.parse(normalizedContent, { contentContext });

@@ -4,22 +4,29 @@ import {
   resolveCheckoutLineItems,
   type BillingPriceCatalog,
 } from './BillingConfig.js';
+import { getErrorCode } from '../database/db-utils.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import type { ElementStorageUsage } from '../storage/ElementStorageUsageReporter.js';
 import {
+  buildBillingPlanDto,
   buildBillingSnapshotDto,
+  buildBillingUsageDto,
   parseCheckoutRequest,
   parsePolicyRequest,
   parsePortalRequest,
   parseRedeemRequest,
   parseWaitlistRequest,
   type BillingCheckoutRequestDto,
+  type BillingPlanDto,
+  type BillingPlanInput,
   type BillingSnapshotDto,
+  type BillingUsageDto,
   type BillingUsageSnapshot,
 } from './BillingDtos.js';
 import {
   classifyPromoError,
   type BillingCustomerRecord,
+  type BillingPlanDisplay,
   type BillingSubscriptionSummary,
   type IBillingConsoleStore,
 } from './BillingStore.js';
@@ -27,6 +34,7 @@ import type { Snapshot } from './model.js';
 
 const MAX_BILLING_INPUT_DEPTH = 8;
 const CHECKOUT_IDEMPOTENCY_WINDOW_MS = 60_000;
+const PG_UNDEFINED_TABLE = '42P01';
 
 export interface BillingConsoleRequest {
   readonly body?: unknown;
@@ -147,10 +155,14 @@ export class BillingService {
     this.now = options.now ?? (() => new Date());
   }
 
-  async getBilling(req: BillingConsoleRequest): Promise<BillingConsoleResponse> {
+  async getBilling(req: BillingConsoleRequest, view: 'full' | 'plan' | 'usage' = 'full'): Promise<BillingConsoleResponse> {
     const userId = requireAuthenticatedUserId(req);
     try {
-      const dto = await this.buildSnapshotForUser(userId, this.now());
+      const now = this.now();
+      let dto: BillingPlanDto | BillingUsageDto;
+      if (view === 'plan') dto = buildBillingPlanDto(await this.collectPlan(userId, now));
+      else if (view === 'usage') dto = buildBillingUsageDto(await this.collectUsage(userId, now));
+      else dto = await this.buildSnapshotForUser(userId, now);
       return {
         status: 200,
         headers: { 'Cache-Control': 'no-store' },
@@ -448,26 +460,47 @@ export class BillingService {
   }
 
   private async buildSnapshotForUser(userId: string, now: Date): Promise<BillingSnapshotDto> {
-    const stripeConfigured = this.options.stripe !== null;
-    const [snapshot, customer, usage, liveSubscription, waitlistPlans] = await Promise.all([
-      this.resolveSnapshotForUser(userId, now),
-      stripeConfigured ? this.options.store.getCustomerByUserId(userId) : null,
+    const [plan, usage] = await Promise.all([
+      this.collectPlan(userId, now),
       this.collectUsage(userId, now),
-      // Display-only (past_due banner). Never let it fail the billing page.
-      this.options.store.findLiveSubscriptionByUserId(userId).catch(() => null),
-      // Display-only (Join Waitlist vs On Waitlist button state). Never fail the billing page.
-      this.options.store.listWaitlistPlansByUser(userId).catch(() => []),
     ]);
-    const checkoutAvailable = stripeConfigured && this.options.priceCatalog.entries.length > 0;
-    const portalAvailable = customer !== null;
-    return buildBillingSnapshotDto({
+    return buildBillingSnapshotDto({ ...plan, usage });
+  }
+
+  private async collectPlan(userId: string, now: Date): Promise<BillingPlanInput> {
+    const stripeConfigured = this.options.stripe !== null;
+    const [snapshot, display] = await Promise.all([
+      this.resolveSnapshotForUser(userId, now),
+      this.collectPlanDisplay(userId),
+    ]);
+    return {
       snapshot,
-      usage,
-      portalAvailable,
-      checkoutAvailable,
-      subscriptionStatus: liveSubscription?.status ?? null,
-      waitlistPlans,
-    });
+      portalAvailable: stripeConfigured && display.hasCustomer,
+      checkoutAvailable: stripeConfigured && this.options.priceCatalog.entries.length > 0,
+      subscriptionStatus: display.subscriptionStatus,
+      waitlistPlans: display.waitlistPlans,
+    };
+  }
+
+  private async collectPlanDisplay(userId: string): Promise<BillingPlanDisplay> {
+    const { store, stripe } = this.options;
+    if (store.getPlanDisplay) {
+      try {
+        return await store.getPlanDisplay(userId);
+      } catch (error) {
+        // Avoid sending three more queries to an unavailable database.
+        if (getErrorCode(error) !== PG_UNDEFINED_TABLE) throw error;
+      }
+    }
+
+    // Older adapters or a missing optional display table must not take down
+    // the plan. Keep customer lookup strict and the two badges best-effort.
+    const [customer, subscription, waitlistPlans] = await Promise.all([
+      stripe ? store.getCustomerByUserId(userId) : null,
+      store.findLiveSubscriptionByUserId(userId).catch(() => null),
+      store.listWaitlistPlansByUser(userId).catch(() => []),
+    ]);
+    return { hasCustomer: customer !== null, subscriptionStatus: subscription?.status ?? null, waitlistPlans };
   }
 
   private async resolveSnapshotForUser(userId: string, now: Date): Promise<Snapshot> {
