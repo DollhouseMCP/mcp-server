@@ -745,10 +745,13 @@ describe('ToolClassification', () => {
 
     it.each([
       { rules: [review, miss, neutral], behavior: 'deny', reason: 'allowlists' },
-      { rules: [mixed, review, neutral], behavior: 'confirm', reason: 'mixed' },
+      { rules: [mixed, review, neutral], behavior: 'deny', reason: 'mixed' },
+      { rules: [mixed, neutral, element('other', { allowPatterns: ['Write'] })], behavior: 'deny', reason: 'mixed' },
       { rules: [mixed, miss, review], behavior: 'deny', reason: 'allowlists' },
       { rules: [review, miss, hit], behavior: 'confirm', reason: 'matching' },
       { rules: [review, deny, hit], behavior: 'deny', reason: 'block' },
+      { rules: [review, hit, element('matching', { confirmPatterns: ['Read:*'] })], behavior: 'confirm', reason: 'matching' },
+      { rules: [review, deny, element('block', { denyPatterns: ['Read:*'] })], behavior: 'deny', reason: 'block' },
     ])('resolves every ordering of $rules to $behavior', ({ rules: [a, b, c], behavior, reason }) => {
       const orders = [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]];
       const decisions = orders.map(order => {
@@ -757,25 +760,28 @@ describe('ToolClassification', () => {
         expect(result.behavior).toBe(behavior);
         expect(result.message).toContain(reason);
         if (behavior === 'deny') expect(result.confirmSource).toBeUndefined();
-        return [result.behavior, result.message, result.confirmSource];
+        return result;
       });
       expect(decisions).toEqual(orders.map(() => decisions[0]));
     });
 
-    it('permits review within an element while denying unlisted tools', () => {
-      expect(evaluateCliToolPolicy('Read', {}, [mixed])).toMatchObject({ behavior: 'confirm', confirmSource: 'skill:mixed' });
-      expect(evaluateCliToolPolicy('Grep', {}, [mixed])).toMatchObject({ behavior: 'deny' });
+    it('requires an allow match even on the confirming element', () => {
+      const denied = evaluateCliToolPolicy('Read', {}, [mixed]);
+      expect(denied).toMatchObject({ behavior: 'deny', message: expect.stringContaining('mixed') });
+      expect(denied.confirmSource).toBeUndefined();
+      expect(evaluateCliToolPolicy('Glob', {}, [mixed]).behavior).toBe('evaluate');
+      expect(evaluateCliToolPolicy('Read', {}, [hit])).toMatchObject({ behavior: 'confirm', confirmSource: 'skill:matching' });
     });
 
     it('denies a confirmed command outside another element’s allowlist in either order', () => {
       const deploy = element('deploy', { allowPatterns: ['Bash:npm test'], confirmPatterns: ['Bash:gh pr merge*'] });
       const limited = element('limited', { allowPatterns: ['Bash:git status'], confirmPatterns: ['Bash:npm install*'] });
       const input = { command: 'gh pr merge 42' };
-      expect(evaluateCliToolPolicy('Bash', input, [deploy]).behavior).toBe('confirm');
+      expect(evaluateCliToolPolicy('Bash', input, [deploy]).behavior).toBe('deny');
       for (const order of [[deploy, limited], [limited, deploy]]) {
         const result = evaluateCliToolPolicy('Bash', input, order);
         expect(result).toMatchObject({ behavior: 'deny', message: expect.stringContaining('limited') });
-        expect(result.message).not.toContain('deploy');
+        expect(result.message).toContain('deploy');
         expect(result.confirmSource).toBeUndefined();
       }
     });

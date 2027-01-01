@@ -140,8 +140,7 @@ export interface ElementGatekeeperPolicy {
     /** Patterns requiring human approval before execution (Issue #1660).
      *  Explicit denies and required allowlist misses always take precedence. */
     confirmPatterns?: string[];
-    /** Allows are unioned across elements. Without an allow match, each element with
-     *  an allowlist must itself match a confirmation pattern to permit review. */
+    /** Nonempty allowlists form a union. Confirmation requires a match in that union. */
     allowPatterns?: string[];
     /** Approval policy for CLI tool operations (Issue #625 Phase 3) */
     approvalPolicy?: CliApprovalPolicy;
@@ -238,7 +237,7 @@ export interface CliApprovalRecord {
   denyReason: string;
   /** Which policy source triggered the approval requirement */
   policySource?: string;
-  /** Duration in milliseconds for the pending request from requestedAt and the grant from approvedAt. */
+  /** Lifetime in milliseconds from requestedAt, including review and any grant use. */
   ttlMs?: number;
 }
 

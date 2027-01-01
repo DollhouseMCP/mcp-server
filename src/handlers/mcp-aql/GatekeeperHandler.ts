@@ -882,6 +882,7 @@ export class GatekeeperHandler {
     });
     return {
       behavior: 'deny',
+      denialKind: 'hard',
       message: classification.reason,
       ...(agentIdentity && { agent_identity: agentIdentity }),
       classification: {
@@ -907,6 +908,7 @@ export class GatekeeperHandler {
     });
     return {
       behavior: 'deny',
+      denialKind: 'hard',
       message: ownership.reason,
       ...(agentIdentity && { agent_identity: agentIdentity }),
       classification: {
@@ -932,6 +934,7 @@ export class GatekeeperHandler {
     });
     return {
       behavior: 'deny',
+      denialKind: 'hard',
       message: elementDecision.message,
       ...(agentIdentity && { agent_identity: agentIdentity }),
       classification: {

@@ -239,6 +239,7 @@ const TEST_ENSEMBLE: ActiveElement = {
   type: 'ensemble',
   name: 'test-auto-dollhouse',
   metadata: {
+    name: 'test-auto-dollhouse',
     gatekeeper: {
       externalRestrictions: {
         description: 'Test policy for platform adapter verification',
@@ -247,8 +248,8 @@ const TEST_ENSEMBLE: ActiveElement = {
         allowPatterns: [
           'Bash:git status*', 'Bash:git log*', 'Bash:git diff*',
           'Bash:git commit*', 'Bash:git push *',
-          'Bash:gh issue *', 'Bash:gh pr list*', 'Bash:gh pr view*',
-          'Bash:npm test*', 'Bash:npm run *',
+          'Bash:gh issue *', 'Bash:gh pr list*', 'Bash:gh pr view*', 'Bash:gh pr merge*',
+          'Bash:npm test*', 'Bash:npm run *', 'Bash:npm install*',
           'Edit:*', 'Read:*', 'Glob:*', 'Grep:*',
         ],
       },

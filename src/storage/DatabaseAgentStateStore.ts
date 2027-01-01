@@ -15,6 +15,7 @@ import { logger } from '../utils/logger.js';
 import { withSystemContext } from '../database/admin.js';
 import type { DatabaseInstance } from '../database/connection.js';
 import type { DrizzleTx } from '../database/db-utils.js';
+import { lockHookPolicyScopes } from '../database/hookPolicyLocks.js';
 import { withUserContext, withUserRead } from '../database/rls.js';
 import { withElementRead } from './PolicyReadTransaction.js';
 import { agentStates } from '../database/schema/agents.js';
@@ -262,6 +263,7 @@ export class DatabaseAgentStateStore implements IAgentStateStore {
     // presence row and tenant-filtered agent rows are verified and locked in
     // one transaction, without nesting another transaction on a pool of one.
     return withSystemContext(this.reclaimDb, async (tx) => {
+      await lockHookPolicyScopes(tx, input.userId, [input.candidate.sessionId, input.targetSessionId]);
       if (
         !this.resolveSessionActivity ||
         await this.resolveSessionActivity(
@@ -492,17 +494,19 @@ export class DatabaseAgentStateStore implements IAgentStateStore {
     expectedVersion: number,
   ): Promise<number> {
     const newVersion = expectedVersion + 1;
+    const userId = this.userId, sessionId = this.sessionId;
 
-    return withUserContext(this.db, this.userId, async (tx) => {
+    return withUserContext(this.db, userId, async (tx) => {
+      await lockHookPolicyScopes(tx, userId, [sessionId]);
       // SELECT FOR UPDATE: acquire row-level lock to prevent concurrent
       // readers from both passing the version check (TOCTOU prevention).
       const existing = await tx
         .select({ stateVersion: agentStates.stateVersion })
         .from(agentStates)
         .where(and(
-          eq(agentStates.userId, this.userId),
+          eq(agentStates.userId, userId),
           eq(agentStates.agentId, agentElementId),
-          eq(agentStates.sessionId, this.sessionId),
+          eq(agentStates.sessionId, sessionId),
         ))
         .for('update')
         .limit(1);
@@ -518,8 +522,8 @@ export class DatabaseAgentStateStore implements IAgentStateStore {
 
         await tx.insert(agentStates).values({
           agentId: agentElementId,
-          userId: this.userId,
-          sessionId: this.sessionId,
+          userId,
+          sessionId,
           goals: state.goals,
           decisions: state.decisions,
           context: state.context,
@@ -552,9 +556,9 @@ export class DatabaseAgentStateStore implements IAgentStateStore {
           lastActive: state.lastActive ?? new Date(),
         })
         .where(and(
-          eq(agentStates.userId, this.userId),
+          eq(agentStates.userId, userId),
           eq(agentStates.agentId, agentElementId),
-          eq(agentStates.sessionId, this.sessionId),
+          eq(agentStates.sessionId, sessionId),
           eq(agentStates.stateVersion, expectedVersion),
         ))
         .returning({ id: agentStates.id });

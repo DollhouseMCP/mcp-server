@@ -596,13 +596,13 @@ export function getStaticPolicyData() {
  * Collect every element's restrictions before resolving explicit denials,
  * scope and required allowlists, then confirmation and default classification.
  *
- * An allow match satisfies the union of allowlists. A confirmation match
- * satisfies only the allowlist on the element that requested confirmation.
+ * Only an allow match satisfies the union of allowlists. Confirmation can
+ * require review of a permitted tool, but cannot expand the allowlist.
  *
  * @example
  * // Tool matches allowPatterns in element A but not B → ALLOWED (union semantics)
  * // Tool matches denyPatterns in any element → DENIED (deny always wins)
- * // No allow match and an allowlisting element does not confirm → DENIED
+ * // No required allow match, even with a matching confirmation → DENIED
  * // No allowPatterns defined anywhere → Phase 1 behavior (fall through to default)
  *
  * @returns 'deny' if blocked, 'confirm' if approval is required, or 'evaluate'
@@ -640,13 +640,23 @@ export function evaluateCliToolPolicy(
     ? resolveInputElementType({ ...toolInput, operation: toolInput.operation }) : undefined;
   const policyContext = { evaluatedElements, decisionChain };
   const restrictions = activeElements.map(element =>
-    evaluateElementRestrictions(element, matchTargets, targetType, policyContext));
-  // Preserve the original trace, but choose a stable source for tied rules.
-  restrictions.sort((a, b) => a.source.localeCompare(b.source));
+    evaluateElementRestrictions(element, matchTargets, targetType));
+  // Live and persisted policies can share a source. Order their matched
+  // rules too, so both the selected reason and the trace are deterministic.
+  restrictions.sort((a, b) => {
+    if (a.source !== b.source) return a.source < b.source ? -1 : 1;
+    const left = JSON.stringify(a), right = JSON.stringify(b);
+    if (left === right) return 0;
+    return left < right ? -1 : 1;
+  });
+  for (const rule of restrictions) {
+    evaluatedElements.push(rule.summary);
+    decisionChain.push(...rule.trace);
+  }
   const denial = resolveExplicitDenial(restrictions, targetType, policyContext, startTime);
   if (denial) return denial;
 
-  const requiredAllowlists = restrictions.filter(rule => rule.hasAllowPatterns && !rule.confirm);
+  const requiredAllowlists = restrictions.filter(rule => rule.hasAllowPatterns);
   const allowed = restrictions.some(rule => rule.allow);
   if (requiredAllowlists.length && !allowed) {
     if (!isAllowlistRecovery(toolName, toolInput, activeElements)) {
@@ -734,7 +744,7 @@ function findPatternMatch(
 }
 
 function evaluateElementRestrictions(
-  element: ActiveElement, targets: string[], targetType: string | undefined, context: PolicyEvaluationContext,
+  element: ActiveElement, targets: string[], targetType: string | undefined,
 ) {
   const { type, name } = element;
   const label = `${type} '${name}'`;
@@ -747,8 +757,8 @@ function evaluateElementRestrictions(
   const hasAllowPatterns = Array.isArray(allowPatterns) && allowPatterns.length > 0;
 
   // Keep one summary per element, and record simultaneous matches in the trace.
-  context.evaluatedElements.push({ type, name, ...(deny ?? confirm ?? allow) });
-  const { decisionChain } = context;
+  const summary = { type, name, ...(deny ?? confirm ?? allow) };
+  const decisionChain: string[] = [];
   if (!denyPatterns?.length && !confirmPatterns?.length && !hasAllowPatterns) {
     decisionChain.push(`${label}: no externalRestrictions`);
     logger.debug(`[CliPolicy] ${label}: no externalRestrictions, skipping`);
@@ -763,7 +773,7 @@ function evaluateElementRestrictions(
   } else if (hasAllowPatterns) {
     decisionChain.push(`${label}: allowPatterns defined but no match`);
   }
-  return { source: `${type}:${name}`, label, deny, confirm, allow, hasAllowPatterns, scopeBlocked };
+  return { source: `${type}:${name}`, label, deny, confirm, allow, hasAllowPatterns, scopeBlocked, summary, trace: decisionChain };
 }
 
 /** Format elapsed time since startTime in milliseconds. */
