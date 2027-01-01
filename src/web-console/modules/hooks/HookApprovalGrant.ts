@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { CliApprovalRecord } from '../../../handlers/mcp-aql/GatekeeperTypes.js';
 import type { ActiveElement } from '../../../handlers/mcp-aql/policies/ElementPolicies.js';
-import type { PolicyReadContext } from '../../../storage/PolicyReadTransaction.js';
 import { canonicalJSON } from '../../../security/toolRedaction.js';
-import type { HostedHookPolicyReader } from './HostedHookPolicy.js';
+import type { HookPolicyReadContext, HostedHookPolicyReader } from './HostedHookPolicy.js';
 
 export interface HookApprovalGrant {
   readonly sessionId: string;
@@ -27,7 +26,7 @@ export function hookPolicyRevision(policy: readonly ActiveElement[]): string {
 
 /** Called by the store under its consumption locks, before validating the grant TTL. */
 export async function currentHookPolicies(
-  userId: string, grants: readonly HookApprovalGrant[], check: HookPolicyCheck, context?: PolicyReadContext,
+  userId: string, grants: readonly HookApprovalGrant[], check: HookPolicyCheck, context?: HookPolicyReadContext,
 ): Promise<boolean> {
   const { snapshots, reader } = check;
   if (grants.some(grant => !snapshots.has(grant.sessionId))) return false;
@@ -46,7 +45,9 @@ export async function currentHookPolicies(
 
 export function usableHookApproval(record: CliApprovalRecord, inputHash: string, now = Date.now()): boolean {
   const ttl = record.ttlMs ?? 300000, requested = Date.parse(record.requestedAt);
-  return record.policySource === 'hosted_hook' && record.scope === 'single' && Boolean(record.approvedAt) && !record.consumed &&
+  const approved = Date.parse(record.approvedAt ?? '');
+  return record.policySource === 'hosted_hook' && record.scope === 'single' && !record.consumed &&
     !record.deniedAt && !record.expiredAt && !record.cancelledAt && record.toolInputHash === inputHash &&
-    Number.isFinite(requested) && requested <= now && Number.isFinite(ttl) && ttl > 0 && ttl <= 300000 && requested + ttl > now;
+    Number.isFinite(requested) && Number.isFinite(approved) && requested <= approved && approved <= now &&
+    Number.isFinite(ttl) && ttl > 0 && ttl <= 300000 && requested + ttl > now;
 }

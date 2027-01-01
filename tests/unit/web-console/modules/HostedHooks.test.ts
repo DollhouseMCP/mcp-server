@@ -140,7 +140,7 @@ describe('hosted verified hook authority and durable approvals', () => {
     await scan(f.stateDir);
     expect(JSON.stringify(f.store.audits)).not.toContain('PRIVATE_BODY_SENTINEL');
   });
-  it.each(['grant', 'peer', 'unavailable'] as const)('leaves the grant unused when the %s policy changes at redemption', async change => {
+  it.each(['grant', 'peer', 'revision', 'unavailable'] as const)('leaves the grant unused when the %s policy changes at redemption', async change => {
     const { bound } = await f.issue(undefined, 'codex');
     const { userId } = bound;
     const sid = await f.connect(userId, 'codex', 'ask');
@@ -156,6 +156,7 @@ describe('hosted verified hook authority and durable approvals', () => {
     const redemption = jest.spyOn(f.store, 'claimApprovals').mockImplementationOnce((...args) => {
       const key = userId + ':' + (change === 'peer' ? peer : sid);
       if (change === 'unavailable') f.policy.delete(key);
+      else if (change === 'revision') f.policy.get(key)![0].metadata.policyRevision = 2;
       else f.policy.set(key, hookPolicy('deny'));
       return claim(...args);
     });

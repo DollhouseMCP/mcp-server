@@ -1,7 +1,10 @@
 import { visitSequentially } from '../../../utils/visitSequentially.js';
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, not, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, not, notInArray, or, sql } from 'drizzle-orm';
+import { lockHookPolicyScopes } from '../../../database/hookPolicyLocks.js';
+import { verifiedHookHost } from '../../../utils/localPermissionHookSessions.js';
 import { sessions } from '../../../database/schema/sessions.js';
-import { elements } from '../../../database/schema/elements.js';
+import { runtimeSessionPresence, sessionActivationRecords } from '../../../database/schema/webConsole.js';
+import { readHookElementRevisions, type HookElementRevisions } from './HostedHookPolicy.js';
 import { agentStates } from '../../../database/schema/agents.js';
 import type { DrizzleTx } from '../../../database/db-utils.js';
 import type { CliApprovalRecord } from '../../../handlers/mcp-aql/GatekeeperTypes.js';
@@ -171,7 +174,7 @@ export class PostgresHookStore implements HookStore {
         const credential = await tx.select().from(hookCredentials).where(and(eq(hookCredentials.id, c.id), eq(hookCredentials.userId, c.userId),
           eq(hookCredentials.version, c.version), isNull(hookCredentials.revokedAt), gt(hookCredentials.expiresAt, new Date()))).for('update');
         if (!credential[0]) throw new GrantUnavailable();
-        const rows = await lockApprovedSessions(tx, c.userId, grants, policy);
+        const rows = await lockApprovedSessions(tx, fromRow(credential[0]), grants, policy);
         const claimed = await tx.insert(hookApprovalConsumptions).values(grants.map(g => ({ userId: c.userId,
           credentialId: c.id, approvalId: g.approvalId }))).onConflictDoNothing().returning({ id: hookApprovalConsumptions.approvalId });
         if (claimed.length !== grants.length) throw new GrantUnavailable();
@@ -197,24 +200,58 @@ function fromRow(row: typeof hookCredentials.$inferSelect): HookCredential {
 
 class GrantUnavailable extends Error {}
 
-async function lockApprovedSessions(tx: DrizzleTx, userId: string, grants: HookApprovalGrant[], policy: HookPolicyCheck) {
+async function checkHostPeers(tx: DrizzleTx, c: HookCredential, sessionIds: string[], now: Date) {
+  const peer = and(eq(runtimeSessionPresence.userId, c.userId), notInArray(runtimeSessionPresence.sessionId, sessionIds),
+    eq(runtimeSessionPresence.transport, 'streamable-http'), eq(runtimeSessionPresence.status, 'active'),
+    isNull(runtimeSessionPresence.closedAt));
+  // Registration holds the host lock. A heartbeat can also revive an expired
+  // lease without registering. Freeze those rows first, then use a fresh
+  // READ COMMITTED snapshot to catch renewals that won the race.
+  await tx.select({ sessionId: runtimeSessionPresence.sessionId }).from(runtimeSessionPresence)
+    .where(and(peer, lte(runtimeSessionPresence.leaseUntil, now)))
+    .orderBy(asc(runtimeSessionPresence.sessionId)).for('share');
+  const peers = await tx.select({ clientName: runtimeSessionPresence.clientName }).from(runtimeSessionPresence)
+    .where(and(peer, gt(runtimeSessionPresence.leaseUntil, now))).limit(500);
+  if (peers.length + sessionIds.length >= 500 ||
+      peers.some(p => verifiedHookHost(p.clientName ?? undefined) === c.hostPlatform)) throw new GrantUnavailable();
+}
+
+async function lockApprovedSessions(tx: DrizzleTx, c: HookCredential, grants: HookApprovalGrant[], policy: HookPolicyCheck) {
+  const { userId } = c;
   const sessionIds = [...policy.snapshots.keys()];
-  if (!sessionIds.length || grants.some(g => !policy.snapshots.has(g.sessionId))) throw new GrantUnavailable();
+  if (!sessionIds.length || sessionIds.length >= 500 || grants.some(g => !policy.snapshots.has(g.sessionId))) throw new GrantUnavailable();
+  if (c.bindingMode !== 'host-strictest-union' && sessionIds.length !== 1) throw new GrantUnavailable();
+  const pinned = c.bindingMode === 'pinned';
+  if (pinned && sessionIds[0] !== c.pinnedSessionId) throw new GrantUnavailable();
+  await lockHookPolicyScopes(tx, userId, sessionIds, pinned ? undefined : c.hostPlatform);
   const rows = await tx.select().from(sessions).where(and(eq(sessions.userId, userId),
     inArray(sessions.sessionId, sessionIds))).orderBy(asc(sessions.sessionId)).for('update');
   if (rows.length !== sessionIds.length) throw new GrantUnavailable();
 
-  // Keep changes to activations, running agents and the participating definitions
-  // serialized with the burn. Reload the canonical reader as well, since it also
-  // sees live session state that is not represented by the persisted activations.
+  // Console activations reference runtime presence, not the approval session.
+  // Lock that parent against FK inserts and its existing rows against removal.
+  const now = new Date();
+  if (!pinned) await checkHostPeers(tx, c, sessionIds, now);
+  const presence = await tx.select({ sessionId: runtimeSessionPresence.sessionId, clientName: runtimeSessionPresence.clientName,
+    leaseUntil: runtimeSessionPresence.leaseUntil }).from(runtimeSessionPresence)
+    .where(and(eq(runtimeSessionPresence.userId, userId), inArray(runtimeSessionPresence.sessionId, sessionIds),
+      eq(runtimeSessionPresence.transport, 'streamable-http'), eq(runtimeSessionPresence.status, 'active'),
+      isNull(runtimeSessionPresence.closedAt), gt(runtimeSessionPresence.leaseUntil, now)))
+    .orderBy(asc(runtimeSessionPresence.sessionId)).for('update');
+  if (presence.length !== sessionIds.length) throw new GrantUnavailable();
+  if (presence.some(p => verifiedHookHost(p.clientName ?? undefined) !== c.hostPlatform)) throw new GrantUnavailable();
+  await tx.select({ sessionId: sessionActivationRecords.sessionId }).from(sessionActivationRecords)
+    .where(inArray(sessionActivationRecords.sessionId, sessionIds))
+    .orderBy(asc(sessionActivationRecords.sessionId), asc(sessionActivationRecords.elementType),
+      asc(sessionActivationRecords.elementName)).for('share');
+
+  // Reload the canonical reader after locking the running agents and definitions.
   await tx.select({ id: agentStates.id }).from(agentStates).where(and(eq(agentStates.userId, userId),
     inArray(agentStates.sessionId, sessionIds))).orderBy(asc(agentStates.id)).for('share');
   const names = new Set([...policy.snapshots.values()].flatMap(snapshot => snapshot.map(element => element.name)));
-  if (names.size) {
-    await tx.select({ id: elements.id }).from(elements).where(and(eq(elements.userId, userId),
-      inArray(elements.name, [...names]))).orderBy(asc(elements.id)).for('share');
-  }
-  await verifyCurrentPolicies(tx, userId, grants, policy);
+  const revisions = await readHookElementRevisions(tx, userId, [...names], true);
+  await verifyCurrentPolicies(tx, userId, grants, policy, revisions);
+  if (presence.some(p => p.leaseUntil.getTime() <= Date.now())) throw new GrantUnavailable();
 
   const approvals = new Map(rows.map(row => [row.sessionId, row.cliApprovals]));
   for (const grant of grants) {
@@ -224,10 +261,12 @@ async function lockApprovedSessions(tx: DrizzleTx, userId: string, grants: HookA
   return rows.filter(row => claimedSessions.has(row.sessionId));
 }
 
-async function verifyCurrentPolicies(tx: DrizzleTx, userId: string, grants: HookApprovalGrant[], policy: HookPolicyCheck) {
+async function verifyCurrentPolicies(tx: DrizzleTx, userId: string, grants: HookApprovalGrant[], policy: HookPolicyCheck,
+  revisions: HookElementRevisions) {
   // A live lookup may resume after the timeout. Never give it a released connection.
   let active = true;
   const context = {
+    revisions,
     get tx() {
       if (!active) throw new GrantUnavailable();
       return tx;

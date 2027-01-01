@@ -128,12 +128,14 @@ describe('Effective tool policy across entry points', () => {
   it.each([
     { rules: { denyPatterns: ['Read'] }, effective: 'deny', stage: 'element_policy', hook: 'deny' },
     { rules: { confirmPatterns: ['Grep'], allowPatterns: ['Glob'] }, effective: 'deny', stage: 'element_policy', hook: 'deny' },
-    { rules: { confirmPatterns: ['Read'], allowPatterns: ['Glob'] }, effective: 'confirm', stage: 'approval_required', hook: 'ask' },
+    { rules: { confirmPatterns: ['Read'], allowPatterns: ['Glob'] }, effective: 'deny', stage: 'element_policy', hook: 'deny' },
+    { rules: { confirmPatterns: ['Read'], allowPatterns: ['Read'] }, effective: 'confirm', stage: 'approval_required', hook: 'ask' },
     { rules: { confirmPatterns: ['Read'] }, effective: 'confirm', stage: 'approval_required', hook: 'ask' },
     { rules: {}, effective: 'allow', stage: 'static_classification', hook: 'allow' },
   ])('applies $effective to a static read', async ({ rules, effective, stage, hook }) => {
     const f = fixture();
     f.createApproval.mockResolvedValue('cli-read');
+    const lookup = jest.spyOn(f.gatekeeper, 'checkCliApprovalForInput');
     const elements = [{ type: 'skill', name: 'review', metadata: { name: 'review',
       gatekeeper: { externalRestrictions: { description: 'read guard', ...rules } } } }];
     f.collect.mockResolvedValue(elements);
@@ -144,10 +146,28 @@ describe('Effective tool policy across entry points', () => {
     await expect(f.handler.dispatch('evaluatePermission', { ...read, platform: 'antigravity' }))
       .resolves.toMatchObject({ decision: hook });
     expect(f.createApproval).not.toHaveBeenCalled();
-    await expect(f.handler.dispatch('permissionPrompt', read)).resolves.toMatchObject({
+    const prompt = await f.handler.dispatch('permissionPrompt', read);
+    expect(prompt).toMatchObject({
       behavior: effective === 'allow' ? 'allow' : 'deny', classification: { stage },
     });
+    if (effective === 'deny') expect(prompt).toHaveProperty('denialKind', 'hard');
+    else expect(prompt).not.toHaveProperty('denialKind');
     expect(f.createApproval).toHaveBeenCalledTimes(effective === 'confirm' ? 1 : 0);
+    expect(lookup).toHaveBeenCalledTimes(effective === 'confirm' ? 1 : 0);
+  });
+
+  it('binds a risk approval to the same policy sources in either order', async () => {
+    const f = fixture();
+    f.createApproval.mockResolvedValue('cli-risk');
+    const elements = ['second', 'first'].map(name => ({ type: 'skill', name, metadata: { name,
+      gatekeeper: { externalRestrictions: { description: name, approvalPolicy: { requireApproval: ['moderate' as const] } } },
+    } }));
+    for (const order of [elements, [...elements].reverse()]) {
+      f.collect.mockResolvedValue(order);
+      await f.handler.dispatch('permissionPrompt', PROMPT);
+    }
+    expect(f.createApproval.mock.calls.map(([request]) => request.policySource))
+      .toEqual(['skill:first, skill:second', 'skill:first, skill:second']);
   });
 
   it('exempts only the server recovery endpoint from a matching restriction', async () => {

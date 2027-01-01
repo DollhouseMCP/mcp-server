@@ -111,7 +111,7 @@ interface Binding {
   readonly digest: string;
   readonly parameterDigest: string;
   readonly policyRevision: string;
-  readonly rule: { readonly element: string; readonly elementKind: string };
+  readonly rule: Pick<OverrideRule, 'kind' | 'element' | 'elementKind'>;
 }
 
 export interface LocalOverrideReview {
@@ -252,7 +252,7 @@ export class LocalPolicyOverrides {
         `${keyId}:${createHmac('sha256', key).update(canonicalJSON(['local-policy-override', domain, data])).digest('hex')}`;
       const parameterDigest = hash('parameters', action.params);
       const policyRevision = hash('policy', rule.policies);
-      const ruleIdentity = { element: rule.element, elementKind: rule.elementKind };
+      const ruleIdentity = { kind: rule.kind, element: rule.element, elementKind: rule.elementKind };
       const digest = hash('binding', [actor, 'READ', action.operation, action.elementType, action.portfolio, parameterDigest, policyRevision, ruleIdentity]);
       return { digest, parameterDigest, policyRevision, rule: ruleIdentity };
     } catch {

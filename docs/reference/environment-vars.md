@@ -85,7 +85,7 @@ Controls for the `permission_prompt` operation, which delegates CLI-level permis
 | `DOLLHOUSE_CLI_APPROVAL_RATE_LIMIT` | Max CLI approval record creations per rate window. Prevents approval request flooding. | `20` |
 | `DOLLHOUSE_PERMISSION_RATE_WINDOW_MS` | Rate window duration (ms) for both limiters above. | `60000` (60s) |
 | `DOLLHOUSE_CLI_APPROVAL_MAX` | Maximum pending CLI approval records before LRU eviction. | `50` |
-| `DOLLHOUSE_CLI_APPROVAL_TTL_MS` | Default TTL (ms) for unapproved CLI approval records. Per-record TTL from element policies overrides this. Clamped to 1s–24h. | `300000` (5 min) |
+| `DOLLHOUSE_CLI_APPROVAL_TTL_MS` | Default lifetime (ms) from request creation through grant use. Approval does not reset the deadline. Element policies can override the TTL per request. Clamped to 1s–24h. | `300000` (5 min) |
 
 ```bash
 # Example: higher throughput for automated bridge sessions

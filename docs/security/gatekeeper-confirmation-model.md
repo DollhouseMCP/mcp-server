@@ -47,11 +47,14 @@ gatekeeper:
 
   # External tool calls (CLI layer)
   externalRestrictions:
-    description: "Read-only development session"
+    description: "Review edits and pushes"
     allowPatterns:
       - "Read:*"
       - "Glob:*"
       - "Grep:*"
+      - "Edit:*"
+      - "Write:*"
+      - "Bash:git push*"
     confirmPatterns:
       - "Edit:*"
       - "Write:*"
@@ -61,7 +64,9 @@ gatekeeper:
       - "WebSearch:*"
 ```
 
-Priority: **element deny > element confirm > element allow > route default**
+Internal operations follow **element deny > element confirm > element allow > route default**.
+
+For external tools, explicit denials, scope restrictions and required allowlist misses take priority over confirmation. When any active element defines a nonempty allowlist, a tool must match at least one allow pattern across the active elements. A confirmation pattern requires review and cannot add a tool to the allowlist. The narrowly scoped session recovery operations retain their separate checks.
 
 Both systems (internal and external) are evaluated across all active elements on every request. A single element definition controls both the MCP operation surface and the external tool surface.
 
@@ -130,6 +135,9 @@ gatekeeper:
       - "Read:*"
       - "Glob:*"
       - "Grep:*"
+      - "Edit:*"
+      - "Write:*"
+      - "Bash:git push*"
     confirmPatterns:
       - "Edit:*"
       - "Write:*"

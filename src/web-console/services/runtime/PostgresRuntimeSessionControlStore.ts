@@ -3,6 +3,8 @@ import { and, desc, eq, gt, isNull, lt, notExists, sql, type SQL } from 'drizzle
 import { withSystemContext } from '../../../database/admin.js';
 import type { DatabaseInstance } from '../../../database/connection.js';
 import type { DrizzleTx } from '../../../database/db-utils.js';
+import { lockHookPolicyScopes } from '../../../database/hookPolicyLocks.js';
+import { verifiedHookHost } from '../../../utils/localPermissionHookSessions.js';
 import { lockBillingPrincipal } from '../../../billing/PostgresBilling.js';
 import {
   runtimeControlAcks,
@@ -277,6 +279,8 @@ export async function registerRuntimePresenceWithTx(
 ): Promise<RuntimeSessionPresence> {
   validateRuntimeSessionPresenceInput(input);
   const insert = toPresenceInsert(input);
+  const host = verifiedHookHost(input.clientInfo?.name);
+  if (host) await lockHookPolicyScopes(tx, input.userId, [], host);
   const rows = await tx.insert(runtimeSessionPresence).values(insert)
     .onConflictDoUpdate({
       target: runtimeSessionPresence.sessionId,

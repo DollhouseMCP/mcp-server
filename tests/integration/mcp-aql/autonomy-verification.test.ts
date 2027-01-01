@@ -327,7 +327,8 @@ describe('Autonomy challenge verification end to end', () => {
         expect(reviewed.map(event => event.eventType.split('.').at(-1))).toEqual(['requested', 'decision', 'consumed']);
         expect(reviewed[2]).toMatchObject({
           actorId: stdioSession.userId,
-          metadata: { operation: 'list_elements', sessionId: stdioSession.sessionId, parameterDigest: expect.any(String) },
+          metadata: { operation: 'list_elements', sessionId: stdioSession.sessionId, parameterDigest: expect.any(String),
+            rule: { kind: 'discretionary_local_read', element: 'override-policy', elementKind: 'persona' } },
         });
         expect(auditText).not.toContain('"pageSize":');
         expect(auditText).not.toContain(`"${proof}"`);

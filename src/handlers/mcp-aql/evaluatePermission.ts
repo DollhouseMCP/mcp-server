@@ -279,6 +279,7 @@ export async function decidePermission(
     const policySource = elements
       .filter(el => el.metadata.gatekeeper?.externalRestrictions?.approvalPolicy?.requireApproval?.length)
       .map(el => `${el.type}:${el.name}`)
+      .sort()
       .join(', ') || 'env:DOLLHOUSE_CLI_APPROVAL_POLICY';
     return { ...result, decision: 'ask', reason, policySource,
       denyReason: `Tool '${toolName}' classified as ${riskLevel}: ${reason}` };
