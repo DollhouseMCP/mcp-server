@@ -597,7 +597,7 @@ async function copyHookAsset(sourcePath: string, targetPath: string): Promise<vo
   try {
     try {
       await file.writeFile(contents);
-      if (process.platform !== 'win32') await file.chmod(0o755);
+      if (process.platform !== 'win32') await file.chmod(0o700);
     } finally { await file.close(); }
     await rename(pending, targetPath);
   } catch (error) {

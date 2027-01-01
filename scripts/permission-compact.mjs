@@ -23,6 +23,21 @@ async function input() {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
+async function readPresenceOrMissing(root, name, readPeerPresence) {
+  try {
+    return await readPeerPresence(root, name);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+function matchesAuthorityPeer(peer, profile, session, processExists) {
+  if (peer === undefined || peer.hostPlatform !== platform || !processExists(peer.pid)) return false;
+  if (profile.pinnedSessionId && profile.pinnedSessionId !== peer.id) return false;
+  return peer.compactSession === session || profile.bindingMode === 'strict-single';
+}
+
 // A permission credential only authorizes permission checks. Never send it,
 // the host session ID, transcript, or recovery data to a hosted endpoint.
 async function authority(runDir, session) {
@@ -36,15 +51,8 @@ async function authority(runDir, session) {
   if (names.length > 256) throw new Error('Oversized inventory');
   let selected;
   for (const name of names) {
-    let peer;
-    try { peer = await readPeerPresence(root, name); }
-    catch (error) {
-      if (error?.code === 'ENOENT') continue;
-      throw error;
-    }
-    if (peer.hostPlatform !== platform || !processExists(peer.pid)) continue;
-    if (profile.pinnedSessionId && profile.pinnedSessionId !== peer.id) continue;
-    if (peer.compactSession !== session && profile.bindingMode !== 'strict-single') continue;
+    const peer = await readPresenceOrMissing(root, name, readPeerPresence);
+    if (!matchesAuthorityPeer(peer, profile, session, processExists)) continue;
     if (selected || peer.expiresAt <= Date.now()) throw new Error('Session unavailable');
     selected = peer;
   }

@@ -309,7 +309,7 @@ describe('permissionHooks', () => {
       await writeFile(outside, 'unrelated data');
       await installPermissionHook('claude-code', options);
       expect((await lstat(script)).isFile()).toBe(true);
-      expect((await stat(script)).mode & 0o777).toBe(0o755);
+      expect((await stat(script)).mode & 0o777).toBe(0o700);
       expect(await readFile(script)).toEqual(contents);
       expect(await readFile(outside, 'utf8')).toBe('unrelated data');
       expect((await stat(outside)).mode & 0o777).toBe(0o700);
