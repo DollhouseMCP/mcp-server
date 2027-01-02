@@ -5,6 +5,33 @@ const { once } = require('node:events');
 const windows = process.platform === 'win32';
 const timeout = 5_000;
 
+/** @typedef {{ exitNs: bigint, closeNs: bigint }} ProbeTiming */
+
+/**
+ * The wrapper can exit before its output pipes close. The hang deadline
+ * applies through close even if the timer callback hasn't run yet.
+ * @param {bigint} start
+ * @param {bigint | undefined} exit
+ * @param {bigint} close
+ * @returns {ProbeTiming}
+ */
+function probeTiming(start, exit, close) {
+  if (exit === undefined) throw new Error('CLI closed without an exit event');
+  const closeNs = close - start;
+  if (closeNs >= BigInt(timeout) * 1_000_000n) throw new Error('CLI hang deadline exceeded');
+  return { exitNs: exit - start, closeNs };
+}
+
+/** @param {ProbeTiming} timing */
+function formatTiming({ exitNs, closeNs }) {
+  return `spawn to exit: ${Number(exitNs) / 1e6} ms, spawn to close: ${Number(closeNs) / 1e6} ms`;
+}
+
+/** @param {ProbeTiming} timing */
+function withinPackedVersionLimit({ exitNs, closeNs }) {
+  return exitNs < 500_000_000n && closeNs < 500_000_000n;
+}
+
 /** @param {NodeJS.ErrnoException} error */
 function reportCleanup(error) {
   if (error.code !== 'ESRCH') console.error('CLI cleanup failed', error);
@@ -33,7 +60,7 @@ async function stopProbe(child) {
  * @param {string} cwd
  * @param {NodeJS.ProcessEnv} env
  * @param {string} expected
- * @returns {Promise<bigint>} Monotonic nanoseconds from spawn through exit.
+ * @returns {Promise<ProbeTiming>} Monotonic nanoseconds from the same pre-spawn instant.
  */
 async function probeInfo(command, args, cwd, env, expected) {
   const bytes = Buffer.from(expected);
@@ -46,9 +73,10 @@ async function probeInfo(command, args, cwd, env, expected) {
   let closed = false;
   let timer;
   try {
-    return await new Promise((resolve, reject) => {
-      /** @type {bigint | undefined} */
-      let elapsed;
+    /** @type {bigint | undefined} */
+    let exit;
+    /** @type {bigint} */
+    const close = await new Promise((resolve, reject) => {
       let offset = 0;
       timer = setTimeout(() => reject(new Error(`CLI hung for ${timeout} ms`)), timeout);
       child.on('error', reject);
@@ -61,17 +89,16 @@ async function probeInfo(command, args, cwd, env, expected) {
         offset += chunk.length;
       });
       child.stderr.once('data', chunk => reject(new Error(`CLI stderr: ${chunk.subarray(0, 4096)}`)));
-      child.once('exit', () => { elapsed = process.hrtime.bigint() - start; });
+      child.once('exit', () => { exit = process.hrtime.bigint(); });
       child.once('close', (code, signal) => {
+        const closedAt = process.hrtime.bigint();
         closed = true;
-        if (code !== 0 || signal || elapsed === undefined) return reject(new Error(`CLI exit: ${code}/${signal}`));
+        if (code !== 0 || signal) return reject(new Error(`CLI exit: ${code}/${signal}`));
         if (offset !== bytes.length) return reject(new Error(`Incomplete CLI stdout: ${offset} bytes`));
-        if (process.hrtime.bigint() - start >= BigInt(timeout) * 1_000_000n) {
-          return reject(new Error('CLI hang deadline exceeded'));
-        }
-        resolve(elapsed);
+        resolve(closedAt);
       });
     });
+    return probeTiming(start, exit, close);
   } finally {
     clearTimeout(timer);
     if (!closed) {
@@ -93,4 +120,4 @@ async function probeInfo(command, args, cwd, env, expected) {
   }
 }
 
-module.exports = { probeInfo };
+module.exports = { probeInfo, probeTiming, formatTiming, withinPackedVersionLimit };

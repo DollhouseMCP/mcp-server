@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, normalize, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { probeInfo } from './ci/cli-info-probe.cjs';
+import { formatTiming, probeInfo, withinPackedVersionLimit } from './ci/cli-info-probe.cjs';
 import { DEFAULT_STARTER_ELEMENT_SPECS } from '../dist/web-console/signup/StarterElementSpecs.js';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
@@ -14,6 +14,9 @@ const projectRoot = dirname(scriptDir);
 
 const REQUIRED_PACKAGE_ENTRIES = [
   'dist/index.js',
+  'dist/startupDependencies.js',
+  'dist/cli/info.js',
+  'dist/generated/version.js',
   'dist/cli/permission-hooks.js',
   'dist/cli/dollhouse-portfolio.js',
   'dist/web/public/setup.js',
@@ -129,11 +132,11 @@ async function timePackedVersion(packageRoot, flag, version) {
     const before = probeState(root);
     const packed = probeState(packageRoot);
     const entry = join(packageRoot, 'dist', 'index.js');
-    const elapsed = await probeInfo(process.execPath, [entry, flag], cwd, env, `${version}\n`);
-    console.log(`Packed dist/index.js ${flag} spawn to exit: ${Number(elapsed) / 1e6} ms`);
+    const timing = await probeInfo(process.execPath, [entry, flag], cwd, env, `${version}\n`);
+    console.log(`Packed dist/index.js ${flag} ${formatTiming(timing)}`);
     deepStrictEqual(probeState(root), before, 'CLI modified its disposable environment');
     deepStrictEqual(probeState(packageRoot), packed, 'CLI modified the extracted package');
-    return elapsed;
+    return timing;
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -148,8 +151,10 @@ async function verifyPackedVersions(packageRoot) {
   const failures = [];
   for (const flag of ['--version', '-v']) {
     try {
-      const elapsed = await timePackedVersion(packageRoot, flag, version);
-      if (elapsed >= 500_000_000n) failures.push(`${flag} timing: ${Number(elapsed) / 1e6} ms (requires <500 ms)`);
+      const timing = await timePackedVersion(packageRoot, flag, version);
+      if (!withinPackedVersionLimit(timing)) {
+        failures.push(`${flag} ${formatTiming(timing)} (both must be <500 ms)`);
+      }
     } catch (error) {
       failures.push(`${flag} functional check: ${error.message}`);
     }

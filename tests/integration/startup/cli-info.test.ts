@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from '@jest/globals';
 import { execFile } from 'node:child_process';
-import { probeInfo } from '../../../scripts/ci/cli-info-probe.cjs';
+import { formatTiming, probeInfo } from '../../../scripts/ci/cli-info-probe.cjs';
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
@@ -17,7 +17,9 @@ const names = ['mcp-server', 'dollhousemcp'];
 const flags = ['--version', '-v', '-V', '--help', '-h'];
 const configs = ['clean', 'invalid'];
 const nodeDir = dirname(process.execPath);
-const system32 = windows ? join(process.env.SystemRoot!, 'System32') : '';
+const systemRoot = windows ? process.env.SystemRoot || process.env.SYSTEMROOT || process.env.WINDIR : undefined;
+if (windows && !systemRoot) throw new Error('CLI tests require SystemRoot, SYSTEMROOT or WINDIR on Windows');
+const system32 = systemRoot ? join(systemRoot, 'System32') : '';
 const usage = `Usage: mcp-server [options]
        mcp-server connect [options]
 
@@ -34,7 +36,7 @@ Run DollhouseMCP over stdio by default. Also available as dollhousemcp.
 
 let prefix: string;
 let version: string;
-let root: string;
+let root = '';
 let cwd: string;
 let env: NodeJS.ProcessEnv;
 let initialState: Awaited<ReturnType<typeof state>>;
@@ -46,8 +48,8 @@ async function sandbox(base: string) {
   await mkdir(temp);
   return isolatedServerEnv(home, {
     PATH: windows ? [nodeDir, system32].join(delimiter) : nodeDir,
-    SystemRoot: process.env.SystemRoot,
-    WINDIR: process.env.SystemRoot,
+    SystemRoot: systemRoot,
+    WINDIR: systemRoot,
     ComSpec: windows ? join(system32, 'cmd.exe') : undefined,
     PATHEXT: windows ? '.COM;.EXE;.BAT;.CMD' : undefined,
     TMPDIR: temp, TMP: temp, TEMP: temp,
@@ -125,7 +127,9 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  const dir = root;
+  root = '';
+  if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 3 });
 });
 
 // Evaluating the server's environment schema must fail with this transport.
@@ -157,9 +161,9 @@ async function requireStatus(file: string, binding: string) {
 }
 
 async function runInfo(command: string, args: string[], environment: NodeJS.ProcessEnv, expected: string) {
-  // Jest guards against hangs. Build Artifacts times --version and -v on the extracted npm package.
-  const elapsed = await probeInfo(command, args, cwd, environment, expected);
-  console.info(`${expect.getState().currentTestName}: ${Number(elapsed) / 1e6} ms`);
+  // Only packed Linux CI requires both exit and pipe closure under 500 ms for --version and -v.
+  const timing = await probeInfo(command, args, cwd, environment, expected);
+  console.info(`${expect.getState().currentTestName}: ${formatTiming(timing)}`);
 }
 
 // Directory metadata can also reveal short-lived writes. The run path must stay absent.
