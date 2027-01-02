@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { deepStrictEqual } from 'node:assert';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, normalize, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { probeInfo } from './ci/cli-info-probe.cjs';
 import { DEFAULT_STARTER_ELEMENT_SPECS } from '../dist/web-console/signup/StarterElementSpecs.js';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
@@ -102,6 +104,59 @@ function verifyConsoleAssets(packageRoot) {
   return { missingSourceFiles, unresolvedReferences };
 }
 
+// Measure the extracted entry point only. Installed commands are a separate release check.
+function probeState(root) {
+  return ['', ...readdirSync(root, { recursive: true }).sort()].map(path => {
+    const { ino, size, mtimeNs, ctimeNs } = lstatSync(join(root, path), { bigint: true });
+    return [path, ino, size, mtimeNs, ctimeNs];
+  });
+}
+
+async function timePackedVersion(packageRoot, flag, version) {
+  const root = mkdtempSync(join(tmpdir(), 'packed-cli-'));
+  try {
+    const home = join(root, 'home');
+    const cwd = join(root, 'cwd');
+    const temp = join(root, 'tmp');
+    for (const dir of [home, cwd, temp]) mkdirSync(dir);
+    const env = {
+      HOME: home, USERPROFILE: home, DOLLHOUSE_HOME_DIR: home, DOLLHOUSE_RUN_DIR: join(root, 'run'),
+      TMPDIR: temp, TMP: temp, TEMP: temp,
+      XDG_CONFIG_HOME: join(home, '.config'), XDG_CACHE_HOME: join(home, '.cache'),
+      XDG_DATA_HOME: join(home, '.local', 'share'), XDG_STATE_HOME: join(home, '.local', 'state'),
+      XDG_RUNTIME_DIR: temp,
+    };
+    const before = probeState(root);
+    const packed = probeState(packageRoot);
+    const entry = join(packageRoot, 'dist', 'index.js');
+    const elapsed = await probeInfo(process.execPath, [entry, flag], cwd, env, `${version}\n`);
+    console.log(`Packed dist/index.js ${flag} spawn to exit: ${Number(elapsed) / 1e6} ms`);
+    deepStrictEqual(probeState(root), before, 'CLI modified its disposable environment');
+    deepStrictEqual(probeState(packageRoot), packed, 'CLI modified the extracted package');
+    return elapsed;
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function verifyPackedVersions(packageRoot) {
+  if (process.env.CI !== 'true' || process.platform !== 'linux') {
+    throw new Error('--ci-version-timing requires Linux CI');
+  }
+  const { version } = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'));
+  if (typeof version !== 'string' || !version) throw new Error('Missing packed package version');
+  const failures = [];
+  for (const flag of ['--version', '-v']) {
+    try {
+      const elapsed = await timePackedVersion(packageRoot, flag, version);
+      if (elapsed >= 500_000_000n) failures.push(`${flag} timing: ${Number(elapsed) / 1e6} ms (requires <500 ms)`);
+    } catch (error) {
+      failures.push(`${flag} functional check: ${error.message}`);
+    }
+  }
+  if (failures.length) throw new Error(failures.join('\n'));
+}
+
 let packedFile = null;
 let extractDir = null;
 let npmCacheDir = null;
@@ -143,6 +198,7 @@ try {
     }
     process.exitCode = 1;
   } else {
+    if (process.argv.includes('--ci-version-timing')) await verifyPackedVersions(packageRoot);
     console.log('✅ npm package contains all required runtime assets and the complete web-console UI.');
     for (const entry of REQUIRED_PACKAGE_ENTRIES) {
       console.log(`   - ${entry}`);
