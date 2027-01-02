@@ -111,25 +111,34 @@ Meta review layer evaluates and improves elements
 
 ## Quick Start
 
-```bash
-# Browse collection
-browse_collection type="personas"
+Every request is the same `{ operation, params }` object. With the default CRUDE endpoints, send it to the endpoint that owns the operation: `browse_collection` and `activate_element` belong to `mcp_aql_read`, and `install_collection_content` belongs to `mcp_aql_create`. With the single endpoint, send every request to `mcp_aql`.
 
-# Install element
-install_collection_content "library/personas/creative-writer.md"
+Browse the collection:
 
-# Activate
-activate_element type="personas" name="creative-writer"
+```json
+{ "operation": "browse_collection", "params": { "section": "library", "type": "personas" } }
+```
+
+Install an element:
+
+```json
+{ "operation": "install_collection_content", "params": { "path": "library/personas/creative-writer.md" } }
+```
+
+Activate it:
+
+```json
+{ "operation": "activate_element", "params": { "element_name": "creative-writer", "element_type": "persona" } }
 ```
 
 ---
 
-## Available Tools (41 MCP Tools)
+## How Requests Work (MCP-AQL)
 
-- **8** Element management (create, edit, activate, validate)
-- **12** Portfolio (sync GitHub, search, upload/download)
-- **8** Collection (browse, search, install, submit)
-- **13+** Auth/config (GitHub, relationships, diagnostics)
+- **CRUDE endpoints (default):** five tools, `mcp_aql_create`, `mcp_aql_read`, `mcp_aql_update`, `mcp_aql_delete` and `mcp_aql_execute`, grouped by what an operation changes
+- **Single endpoint:** one tool, `mcp_aql`, which accepts every operation
+- **Discover operations:** `{ "operation": "introspect", "params": { "query": "operations" } }` lists every operation with its endpoint and a short description
+- **One operation's parameters and examples:** `{ "operation": "introspect", "params": { "query": "operations", "name": "install_collection_content" } }`
 
 ---
 

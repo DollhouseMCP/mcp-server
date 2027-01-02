@@ -976,15 +976,17 @@ Provides three synchronization modes:
 
 *   **How it Works:**
 
-MCP-AQL replaces the original discrete-tool interface with a unified protocol layer. Instead of registering 50+ individual MCP tools (one per operation), the server exposes 5 semantically grouped endpoints:
+MCP-AQL replaces the original discrete-tool interface with a unified protocol layer. Instead of registering 50+ individual MCP tools (one per operation), the server exposes 5 semantically grouped endpoints.
 
-| Endpoint | Safety | Description | Example Operations |
-|----------|--------|-------------|-------------------|
-| **`mcp_aql_create`** | Non-destructive | Additive operations | `create_element`, `import_element`, `activate_element` |
-| **`mcp_aql_read`** | Read-only | Safe query operations | `list_elements`, `get_element`, `search`, `introspect` |
-| **`mcp_aql_update`** | Modifying | Modify existing state | `edit_element` |
-| **`mcp_aql_delete`** | Destructive | Remove state | `delete_element`, `clear` |
-| **`mcp_aql_execute`** | Stateful | Agent lifecycle | `execute_agent`, `record_execution_step`, `complete_execution` |
+All five endpoints can change or overwrite state. Counts cover the built-in routes in `OPERATION_ROUTES`.
+
+| Endpoint | Count | Characteristics | Example operations |
+|----------|-------|-----------------|--------------------|
+| `mcp_aql_create` | 17 | Creation, import and synchronization | `create_element`, `import_element`, `addEntry`, `record_execution_step` |
+| `mcp_aql_read` | 47 | Queries, activation and configuration | `list_elements`, `activate_element`, `deactivate_element`, `get_execution_state` |
+| `mcp_aql_update` | 2 | Modifies existing state | `edit_element`, `upgrade_element` |
+| `mcp_aql_delete` | 3 | Removes state | `delete_element`, `clear` |
+| `mcp_aql_execute` | 8 | Runtime lifecycle, non-idempotent (includes `confirm_operation`) | `execute_agent`, `complete_execution`, `confirm_operation` |
 
 This achieves an ~85% token reduction (from ~29,592 to ~4,314 tokens for tool registration) while maintaining full functionality. A single-endpoint mode (`mcp_aql`) achieves ~96% reduction (~1,100 tokens).
 
@@ -1455,7 +1457,7 @@ Response sent to user
 
 Demonstrates how personas (or other activatable elements) are activated:
 
-1. LLM calls `mcp_aql_create({ operation: "activate_element", params: { type: "personas", name: "Creative Writer" } })`
+1. LLM calls `mcp_aql_read({ operation: "activate_element", params: { element_type: "persona", element_name: "Creative Writer" } })`
 2. Gatekeeper validates (AUTO_APPROVE for activation)
 3. `personaHandler.activatePersona()` validates request
 4. Calls `personaManager.activatePersona("Creative Writer")`
@@ -1474,7 +1476,7 @@ Future requests now include persona indicator in responses. If the element has G
 
 Ensemble activation follows a similar pattern but activates all constituent elements as a unit:
 
-1. LLM calls `mcp_aql_create({ operation: "activate_element", params: { type: "ensembles", name: "code-review-team" } })`
+1. LLM calls `mcp_aql_read({ operation: "activate_element", params: { element_type: "ensemble", element_name: "code-review-team" } })`
 2. `EnsembleActivationStrategy` resolves all member elements
 3. Each member element is activated in dependency order
 4. All member Gatekeeper policies take effect

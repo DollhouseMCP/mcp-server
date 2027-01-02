@@ -65,8 +65,8 @@ MCP-AQL extends traditional CRUD with an **Execute** endpoint:
 
 | Endpoint | Safety | Description |
 |----------|--------|-------------|
-| **Create** | Non-destructive | Additive operations that create new state |
-| **Read** | Read-only | Safe operations that query state |
+| **Create** | Potentially destructive | Mirror pulls can delete local elements |
+| **Read** | Stateful | Queries, activation and configuration writes |
 | **Update** | Modifying | Operations that modify existing state |
 | **Delete** | Destructive | Operations that remove state |
 | **Execute** | Stateful | Runtime lifecycle operations (non-idempotent) |
@@ -99,13 +99,12 @@ This is progressive disclosure built into the protocol — no special client fea
 
 ## Token Efficiency
 
-| Configuration | Tool Count | Token Cost | Reduction |
-|--------------|------------|------------|-----------|
-| Discrete Tools | ~50 tools | ~30,000 | Baseline |
-| **CRUDE Mode** | 5 endpoints | ~4,300 | ~85% |
-| **Single Mode** | 1 endpoint | ~350 | ~99% |
+| Configuration | Tool Count | Token Cost |
+|--------------|------------|------------|
+| **CRUDE Mode** | 5 endpoints | about 4,600 |
+| **Single Mode** | 1 endpoint | about 900 |
 
-The savings scale with the number of operations — the more your server does, the greater the benefit.
+These are the sizes of the tool definitions, measured with the `cl100k_base` tokenizer. A client's own accounting may differ.
 
 ---
 

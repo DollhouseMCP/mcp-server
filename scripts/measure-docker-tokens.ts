@@ -6,7 +6,7 @@
  * and measures actual tool token counts.
  */
 
-import { spawn } from 'child_process';
+import { spawn } from 'node:child_process';
 
 interface ToolDefinition {
   name: string;
@@ -36,32 +36,25 @@ function estimateTokens(obj: object): number {
 }
 
 // Valid configuration values - used for input validation to prevent command injection
-const VALID_INTERFACE_MODES = ['mcpaql', 'discrete'] as const;
 const VALID_ENDPOINT_MODES = ['crude', 'single', 'all'] as const;
 
-type InterfaceMode = typeof VALID_INTERFACE_MODES[number];
 type EndpointMode = typeof VALID_ENDPOINT_MODES[number];
 
 async function measureConfig(
-  interfaceMode: InterfaceMode,
   endpointMode: EndpointMode,
   label: string
 ): Promise<{ tools: ToolDefinition[]; totalTokens: number; perTool: Map<string, number> }> {
   // Validate inputs to prevent command injection (defense in depth)
-  if (!VALID_INTERFACE_MODES.includes(interfaceMode)) {
-    throw new Error(`Invalid interface mode: ${interfaceMode}. Must be one of: ${VALID_INTERFACE_MODES.join(', ')}`);
-  }
   if (!VALID_ENDPOINT_MODES.includes(endpointMode)) {
     throw new Error(`Invalid endpoint mode: ${endpointMode}. Must be one of: ${VALID_ENDPOINT_MODES.join(', ')}`);
   }
 
   return new Promise((resolve, reject) => {
     console.log(`\nTesting: ${label}`);
-    console.log(`  MCP_INTERFACE_MODE=${interfaceMode} MCP_AQL_ENDPOINT_MODE=${endpointMode}`);
+    console.log(`  MCP_AQL_ENDPOINT_MODE=${endpointMode}`);
 
     const docker = spawn('docker', [
       'run', '--rm', '-i',
-      '-e', `MCP_INTERFACE_MODE=${interfaceMode}`,
       '-e', `MCP_AQL_ENDPOINT_MODE=${endpointMode}`,
       '-e', 'NODE_ENV=production',
       'dollhousemcp-token-test'
@@ -171,7 +164,6 @@ async function main() {
 
   const results: Array<{
     label: string;
-    interfaceMode: string;
     endpointMode: string;
     toolCount: number;
     totalTokens: number;
@@ -184,10 +176,9 @@ async function main() {
   console.log('='.repeat(80));
 
   try {
-    const crude = await measureConfig('mcpaql', 'crude', 'MCP-AQL CRUDE (5 endpoints)');
+    const crude = await measureConfig('crude', 'MCP-AQL CRUDE (5 endpoints)');
     results.push({
       label: 'CRUDE (5 endpoints)',
-      interfaceMode: 'mcpaql',
       endpointMode: 'crude',
       toolCount: crude.tools.length,
       totalTokens: crude.totalTokens
@@ -196,34 +187,15 @@ async function main() {
     console.log(`  ERROR: ${err}`);
   }
 
-  // Test discrete mode
-  console.log('\n' + '='.repeat(80));
-  console.log('  CONFIGURATION 2: DISCRETE TOOLS');
-  console.log('='.repeat(80));
-
-  try {
-    const discrete = await measureConfig('discrete', 'crude', 'Discrete (42+ individual tools)');
-    results.push({
-      label: 'Discrete',
-      interfaceMode: 'discrete',
-      endpointMode: 'crude',
-      toolCount: discrete.tools.length,
-      totalTokens: discrete.totalTokens
-    });
-  } catch (err) {
-    console.log(`  ERROR: ${err}`);
-  }
-
   // Test single endpoint mode
   console.log('\n' + '='.repeat(80));
-  console.log('  CONFIGURATION 3: SINGLE ENDPOINT (1 tool)');
+  console.log('  CONFIGURATION 2: SINGLE ENDPOINT (1 tool)');
   console.log('='.repeat(80));
 
   try {
-    const single = await measureConfig('mcpaql', 'single', 'MCP-AQL Single (1 endpoint)');
+    const single = await measureConfig('single', 'MCP-AQL Single (1 endpoint)');
     results.push({
       label: 'Single endpoint',
-      interfaceMode: 'mcpaql',
       endpointMode: 'single',
       toolCount: single.tools.length,
       totalTokens: single.totalTokens
@@ -236,20 +208,24 @@ async function main() {
   console.log('\n' + '='.repeat(80));
   console.log('  SUMMARY');
   console.log('='.repeat(80));
-  console.log('\n  | Configuration       | Tools | Tokens     | vs Discrete |');
+  console.log('\n  | Configuration       | Tools | Tokens     | vs CRUDE    |');
   console.log('  |---------------------|-------|------------|-------------|');
 
-  const discreteResult = results.find(r => r.label === 'Discrete');
-  const discreteTokens = discreteResult?.totalTokens || 1;
+  const crudeResult = results.find(r => r.endpointMode === 'crude');
+  const crudeTokens = crudeResult?.totalTokens || 1;
 
   for (const result of results) {
-    const savings = discreteResult
-      ? Math.round((1 - result.totalTokens / discreteTokens) * 100)
+    const savings = crudeResult
+      ? Math.round((1 - result.totalTokens / crudeTokens) * 100)
       : 0;
-    const savingsStr = result.label === 'Discrete' ? '(baseline)' : `${savings}% savings`;
+    const savingsStr = result.endpointMode === 'crude' ? '(baseline)' : `${savings}% savings`;
     console.log(`  | ${result.label.padEnd(19)} | ${result.toolCount.toString().padStart(5)} | ${result.totalTokens.toLocaleString().padStart(10)} | ${savingsStr.padStart(11)} |`);
   }
   console.log();
 }
 
-main().catch(console.error);
+try {
+  await main();
+} catch (error) {
+  console.error(error);
+}

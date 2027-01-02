@@ -3,7 +3,6 @@ import { impreciseMemory } from './IPortfolioElementStore.js';
 import { storedEnsembleFields } from '../../elements/ensembles/ensembleConfiguration.js';
 import { correctMemorySource, faithfulMemorySource, storedMemoryFields } from '../../elements/memories/storedMemoryValues.js';
 import { authoredMemoryName, type MemoryPreview, type MemoryManager } from '../../elements/memories/MemoryManager.js';
-import { collectGatekeeperAuthoringIssues } from '../../services/validation/GenericElementValidator.js';
 import { normalizeAuthoredAgentGoals } from '../../elements/agents/agentGoalInput.js';
 import { indexMemoryEntries, memoryEntrySavedForm, memorySavedForm, prepareAuthoredMemoryEntry } from '../../elements/memories/memoryEntryAuthoring.js';
 import { requestRepresentations } from '../../services/validation/requestTypeFields.js';
@@ -20,7 +19,7 @@ import { matchesPortfolioName, portfolioFilenameStem } from '../../utils/portfol
 import { createHash, randomUUID } from 'node:crypto';
 import yaml from 'js-yaml';
 import type { IElement } from '../../types/elements/IElement.js';
-import type { BaseElementManager } from '../../elements/base/BaseElementManager.js';
+import type { BaseElementManager, DefinitionIntent } from '../../elements/base/BaseElementManager.js';
 import { contentRejectionSource, isContentRejection } from '../../security/contentRejection.js';
 import { ConsoleStoreValidationError } from './ConsoleStoreValidation.js';
 import { SecureYamlParser } from '../../security/secureYamlParser.js';
@@ -51,6 +50,7 @@ import {
 } from './IPortfolioElementStore.js';
 
 type PortfolioElementManager = Pick<BaseElementManager<IElement>,
+  | 'definitionPolicyIssues'
   | 'validateDefinitionRequest'
   | 'normalizeDefinitionRequest'
   | 'definitionRequestFields'
@@ -252,7 +252,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     if (input.writeIntent === 'replication') input = storedConsoleInput(input);
     let raw = rawContentFromInput(input, input.type);
     const write = {kind: 'create' as const, path: elementPath(manager, input.displayName ?? input.name)};
-    if (input.writeIntent !== 'replication') raw = await this.prepareImportCreation(manager, input, write, raw);
+    if (input.writeIntent !== 'replication') raw = await this.prepareImportCreation(manager, input, write, raw, input.writeIntent);
     let element: IElement;
     this.assertOperationBinding();
     try {
@@ -277,22 +277,22 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     manager: PortfolioElementManager,
     input: ConsolePortfolioElementCreateInput,
     write: Extract<Parameters<PortfolioElementManager['validateDefinitionRequest']>[1], { kind: 'create' }>,
-    raw: string, importing = false,
+    raw: string, intent: DefinitionIntent = 'authoring', fileImport = false,
   ): Promise<string> {
     if (input.type === 'memories') authoredMemoryName(input.displayName ?? input.name);
     const variants = consoleFields(input, input.type);
     const empty = {metadata: {}, type: input.type} as IElement;
     let request = variants.request;
     if (!input.content) delete request.content;
-    if (importing && typeof request.name === 'string') {
+    if (fileImport && typeof request.name === 'string') {
       request = definitionValidationFields(request, definitionNameSpelling(request.name) ?? request.name);
     }
     await visitSequentially(variants.shadowed.entries(), async ([index, fields]) => {
-      await this.validateConsoleFields(manager, empty, fields, consoleFieldPrefix(index));
+      await this.validateConsoleFields(manager, empty, fields, intent, consoleFieldPrefix(index));
     });
-    await this.validateConsoleFields(manager, empty, request);
-    if (!importing && input.type === 'memories') raw = applyConsoleMemoryEdit(raw, input);
-    await manager.validateDefinitionRequest(raw, write, 'authoring', input.displayName ?? input.name, [], 'metadata.');
+    await this.validateConsoleFields(manager, empty, request, intent);
+    if (!fileImport && input.type === 'memories') raw = applyConsoleMemoryEdit(raw, input);
+    await manager.validateDefinitionRequest(raw, write, intent, input.displayName ?? input.name, [], 'metadata.');
     return prepareAuthoredConsoleContent(input.type, prepareConsoleAgentGoals(input.type, raw, input));
   }
 
@@ -323,7 +323,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     const raw = rawContentFromInput(portable ? { ...input, importDates: undefined } : input, input.type);
     const write = { kind: 'create' as const, importDates,
       path: elementPath(manager, input.displayName ?? input.name) };
-    const validated = await this.prepareImportCreation(manager, input, write, raw, true);
+    const validated = await this.prepareImportCreation(manager, input, write, raw, 'import', true);
     return this.preparedImportWrite(manager, write, input, portable, validated, null);
   }
 
@@ -338,11 +338,11 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     const candidate = { ...input, name: current.name, displayName: current.displayName };
     const write = { kind: 'replace' as const, target };
     const raw = rawContentFromInput(candidate, input.type);
-    await this.validateConsoleUpdate(manager, target.element, current, candidate, input.type);
+    await this.validateConsoleUpdate(manager, target.element, current, candidate, input.type, 'import');
     const prepared = prepareAuthoredConsoleContent(input.type,
       prepareConsoleAgentGoals(input.type, raw, candidate, current.metadata), current.content);
     const normalized = await manager.normalizeDefinitionRequest(prepared, write, current.name, 'metadata.');
-    await this.validateNormalizedConsoleUpdate(manager, target.element, normalized);
+    await this.validateNormalizedConsoleUpdate(manager, target.element, normalized, 'import');
     return this.preparedImportWrite(manager, write, candidate, portable, prepared, current);
   }
 
@@ -383,7 +383,7 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     const baseline = await this.guardedRecord(input.userId, target);
     this.assertExpectedHash(existing.contentHash, baseline);
     let admitted: string | undefined;
-    const candidate = await this.prepareGuardedConsoleReplacement(manager, target, baseline, update, {
+    const candidate = await this.prepareGuardedConsoleReplacement(manager, target, baseline, update, 'import', {
       attempt: {}, admitted: raw => { admitted = raw; },
     });
     if (admitted === undefined) throw new Error('Missing guarded preview');
@@ -593,49 +593,51 @@ export class ManagerBackedPortfolioElementStore implements IPortfolioElementStor
     target: NonNullable<Awaited<ReturnType<MemoryManager['findGuardedMemoryForUpdate']>>>,
     baseline: ConsolePortfolioElementDetailRecord,
     input: ConsolePortfolioElementUpdateInput,
+    intent: DefinitionIntent = 'authoring',
     preview?: MemoryPreview,
   ): Promise<Memory> {
     // Scan submitted text before the structural YAML parser can reject or normalize it.
     if (input.writeIntent !== 'replication' && input.content !== undefined) {
-      await this.validateConsoleFields(manager, target.memory, changedMemoryContent(baseline.content, input.content, true));
+      await this.validateConsoleFields(manager, target.memory, changedMemoryContent(manager, baseline.content, input.content, intent, true), intent);
     }
     let replacement = guardedMemoryYaml(input, target.replacementBaseline, baseline, preview !== undefined || input.writeIntent === 'replication');
     if (input.writeIntent !== 'replication') await this.validateConsoleUpdate(manager, target.memory, baseline, {
       name: baseline.name, displayName: input.displayName ?? baseline.displayName,
       metadata: input.metadata ?? baseline.metadata, content: input.content ?? baseline.content,
       tags: input.tags ?? baseline.tags,
-    }, 'memories', replacement);
+    }, 'memories', intent, replacement);
     if (input.writeIntent !== 'replication') replacement = prepareAuthoredConsoleContent('memories', replacement, target.replacementBaseline);
     const candidate = await manager.prepareGuardedMemoryReplacement(target.memory, replacement, preview);
-    if (input.writeIntent !== 'replication') await this.validateNormalizedConsoleUpdate(manager, target.memory, manager.definitionRequestFields(candidate));
+    if (input.writeIntent !== 'replication') await this.validateNormalizedConsoleUpdate(manager, target.memory, manager.definitionRequestFields(candidate), intent);
     validateGuardedMemoryTags(candidate.metadata as unknown as Record<string, unknown>);
     return candidate;
   }
 
   private async validateConsoleUpdate(
-    manager: Pick<PortfolioElementManager, 'validateEditRequest'>, existing: IElement,
-    before: ConsoleRequestDefinition, after: ConsoleRequestDefinition, type: ConsolePortfolioElementType, configurationContent?: string,
+    manager: Pick<PortfolioElementManager, 'validateEditRequest' | 'definitionPolicyIssues'>, existing: IElement,
+    before: ConsoleRequestDefinition, after: ConsoleRequestDefinition, type: ConsolePortfolioElementType, intent: DefinitionIntent = 'authoring', configurationContent?: string,
   ): Promise<void> {
     const baseline = consoleFields(before, type, before.content, 'stored-memory');
     const proposal = consoleFields(after, type, configurationContent);
     const beforeVariants = [...baseline.shadowed, baseline.request];
     const afterVariants = [...proposal.shadowed, proposal.request];
     await visitSequentially(afterVariants.entries(), async ([index, fields]) => {
-      const changes = consoleChangedFields(beforeVariants[index], fields, type === 'memories');
-      await this.validateConsoleFields(manager, existing, changes, index < afterVariants.length - 1 ? consoleFieldPrefix(index) : undefined, false, beforeVariants[index]);
+      const changes = consoleChangedFields(manager, beforeVariants[index], fields, type === 'memories', intent);
+      await this.validateConsoleFields(manager, existing, changes, intent, index < afterVariants.length - 1 ? consoleFieldPrefix(index) : undefined, { gatekeeperBaseline: beforeVariants[index] });
     });
   }
 
-  private async validateNormalizedConsoleUpdate(manager: Pick<PortfolioElementManager, 'definitionRequestFields' | 'validateEditRequest'>, existing: IElement, normalized: Record<string, unknown>): Promise<void> {
+  private async validateNormalizedConsoleUpdate(manager: Pick<PortfolioElementManager, 'definitionRequestFields' | 'validateEditRequest' | 'definitionPolicyIssues'>, existing: IElement, normalized: Record<string, unknown>, intent: DefinitionIntent = 'authoring'): Promise<void> {
     const baseline = manager.definitionRequestFields(existing);
-    await this.validateConsoleFields(manager, existing, consoleChangedFields(baseline, normalized, existing.type === 'memories'), undefined, true, baseline);
+    await this.validateConsoleFields(manager, existing, consoleChangedFields(manager, baseline, normalized, existing.type === 'memories', intent), intent, undefined, { preparedMemoryEntries: true, gatekeeperBaseline: baseline });
   }
 
-  private async validateConsoleFields(manager: Pick<PortfolioElementManager, 'validateEditRequest'>, existing: IElement, changes: Record<string, unknown>, prefix?: string, preparedMemoryEntries = false, gatekeeperBaseline?: Record<string, unknown>): Promise<void> {
+  private async validateConsoleFields(manager: Pick<PortfolioElementManager, 'validateEditRequest'>, existing: IElement, changes: Record<string, unknown>, intent: DefinitionIntent, prefix?: string,
+    options: { preparedMemoryEntries?: boolean; gatekeeperBaseline?: Record<string, unknown> } = {}): Promise<void> {
     const validation = await manager.validateEditRequest(existing, changes, {
-      namePolicy: 'round-trip', preparedMemoryEntries, gatekeeperBaseline,
+      namePolicy: 'round-trip', ...options,
       prepareEditFields: existing.type === 'memories' ? deferMemorySettings : undefined,
-    });
+    }, intent);
     if (!validation.isValid) {
       const issues = validation.issues?.map(issue => ({...issue, path: prefix && issue.path !== prefix ? `${prefix}.${issue.path}` : issue.path}));
       throw new PortfolioElementRequestValidationError(validation.errors, issues);
@@ -1027,12 +1029,12 @@ function prepareAuthoredConsoleContent(type: ConsolePortfolioElementType, conten
 }
 
 /** Structure-only parsing preserves raw scalar text; only retained entry identities can be skipped. */
-function changedMemoryContent(before: unknown, after: string, guarded = false): Record<string, unknown> {
+function changedMemoryContent(manager: Pick<PortfolioElementManager, 'definitionPolicyIssues'>, before: unknown, after: string, intent: DefinitionIntent, guarded = false): Record<string, unknown> {
   const previous = typeof before === 'string' ? safeYamlLoad(before, 'stored-memory') : undefined;
   const next = safeYamlLoad(after, guarded ? 'guarded' : 'proposed');
   if (!isRecord(next) || !Array.isArray(next.entries)) return {content: after};
   const changes = changedRequestFields(isRecord(previous) ? previous : {}, next, true);
-  const policyIssues = collectGatekeeperAuthoringIssues(changes, changes.metadata, isRecord(previous) ? previous : {});
+  const policyIssues = manager.definitionPolicyIssues(changes, isRecord(previous) ? previous : {}, intent);
   if (policyIssues.length) throw new PortfolioElementRequestValidationError(policyIssues.map(issue => issue.message),
     policyIssues.map(issue => ({...issue, path: `content.${issue.path}`})));
   // Every entry string belongs to the memory validator. A YAML dump escapes invisible
@@ -1041,10 +1043,10 @@ function changedMemoryContent(before: unknown, after: string, guarded = false): 
   return {content: yaml.dump(otherChanges, {lineWidth: -1, noRefs: true}), ...(entries === undefined ? {} : {entries})};
 }
 
-function consoleChangedFields(before: Record<string, unknown>, after: Record<string, unknown>, memory: boolean): Record<string, unknown> {
+function consoleChangedFields(manager: Pick<PortfolioElementManager, 'definitionPolicyIssues'>, before: Record<string, unknown>, after: Record<string, unknown>, memory: boolean, intent: DefinitionIntent): Record<string, unknown> {
   const changes = changedRequestFields(before, after, memory);
   if (memory && typeof changes.content === 'string') {
-    return {...changes, ...changedMemoryContent(before.content, changes.content)};
+    return {...changes, ...changedMemoryContent(manager, before.content, changes.content, intent)};
   }
   return changes;
 }

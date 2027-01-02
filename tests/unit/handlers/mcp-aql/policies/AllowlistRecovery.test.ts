@@ -1,3 +1,9 @@
+import { getDollhouseMcpServerNames } from '../../../../../src/config/mcpServerNames.js';
+import { JSON_SCHEMA, load } from 'js-yaml';
+import { env } from '../../../../../src/config/env.js';
+import { isAllowlistRecovery } from '../../../../../src/handlers/mcp-aql/policies/RecoveryRequest.js';
+import { findRequestSpans } from '../../../../architecture/operation-hints.checks.js';
+import { posix } from 'node:path';
 import { describe, expect, it } from '@jest/globals';
 import { decidePermission } from '../../../../../src/handlers/mcp-aql/evaluatePermission.js';
 import { assertActivationRecovery, assertSnapshotRecovery } from '../../../../../src/handlers/mcp-aql/policies/ActivationRecovery.js';
@@ -13,7 +19,7 @@ const type = 'ensemble';
 const remove = { operation: 'deactivate_element', element_type: type, params: { element_name: name } };
 const summary = { operation: 'get_active_elements' };
 const activate = { operation: 'activate_element', element_type: type, params: remove.params };
-const helper = '/tools/reply.sh';
+const helper = posix.join(posix.sep, 'tools', 'reply.sh');
 const allowed = ['Read:*', 'Glob:*', 'Grep:*', 'WebFetch:*', 'WebSearch:*', 'Bash:git *', 'Bash:gh *', `Bash:${helper} *`];
 type Restrictions = NonNullable<ElementGatekeeperPolicy['externalRestrictions']>;
 function source(rules: Partial<Restrictions> = {}): ActiveElement {
@@ -27,29 +33,130 @@ async function decision(tool: string, input: Record<string, unknown>, elements =
   })).decision;
 }
 
+async function withEndpointMode(mode: 'crude' | 'single', run: () => void | Promise<void>): Promise<void> {
+  const previous = env.MCP_AQL_ENDPOINT_MODE;
+  try {
+    env.MCP_AQL_ENDPOINT_MODE = mode;
+    await run();
+  } finally {
+    env.MCP_AQL_ENDPOINT_MODE = previous;
+  }
+}
+
+it.each(['mcp_aql_create', 'mcp_aql'])('asks for approval for a mirror pull through %s', async endpoint => {
+  const tool = 'mcp__dollhousemcp__' + endpoint;
+  const policy = source({ allowPatterns: [tool], approvalPolicy: { requireApproval: ['moderate', 'dangerous'] } });
+  const input = { operation: 'sync_portfolio', params: { direction: 'pull', mode: 'mirror' } };
+  expect(await decision(tool, input, [policy])).toBe('ask');
+});
+
 describe('External allowlist recovery (#3527)', () => {
-  it('recommends summary-only recovery when the CLI rejects instructions', async () => {
-    const elements = [source()];
-    expect(await decision(read, summary, elements)).toBe('allow');
-    expect(await decision(read, { ...summary, params: { include_instructions: true } }, elements)).toBe('deny');
-    const digest = generatePrescriptiveDigest(elements);
-    expect(digest).toContain('summary-only');
-    expect(digest).toContain('deactivate_element');
-    expect(digest).not.toContain('include_instructions');
-  });
+  it.each(['crude', 'single'] as const)('checks the registered recovery tool in %s mode', mode =>
+    withEndpointMode(mode, () => {
+      const tools = (tool: string) => getDollhouseMcpServerNames().map(server => `mcp__${server}__${tool}`);
+      const registered = tools(mode === 'single' ? 'mcp_aql' : 'mcp_aql_read');
+      const other = tools(mode === 'single' ? 'mcp_aql_read' : 'mcp_aql');
+      const unrestricted = generatePrescriptiveDigest([{ type, name }]);
+      expect(unrestricted).toContain('include_instructions: true');
+      expect(generatePrescriptiveDigest([source({ allowPatterns: registered })])).toBe(unrestricted);
+      const restricted = generatePrescriptiveDigest([source({ allowPatterns: other })]);
+      expect(restricted).not.toContain('include_instructions');
+      expect(restricted).toContain(mode === 'single' ? 'On mcp_aql send' : 'On mcp_aql_read send');
+      expect(generatePrescriptiveDigest([source({ allowPatterns: [...registered, ...other], denyPatterns: registered })])).toBe(restricted);
+    }));
 
-  it('keeps the instruction hint for a matching union allowlist unless a contributor denies it', () => {
-    const elements = [source(), source({ allowPatterns: ['mcp__dollhousemcp__*'] })];
-    expect(generatePrescriptiveDigest(elements)).toContain('include_instructions: true');
-    const denied = [...elements, source({ denyPatterns: [read] })];
-    expect(generatePrescriptiveDigest(denied)).not.toContain('include_instructions');
-  });
+  it.each(['crude', 'single'] as const)('shows both active names and endpoint-specific recovery in %s', mode =>
+    withEndpointMode(mode, async () => {
+      const ensemble = 'e'.repeat(40);
+      const persona = 'p'.repeat(20);
+      const elements = [{ ...source(), name: ensemble }, { type, name: 'b'.repeat(40) }, { type: 'persona', name: persona }];
+      const digest = generatePrescriptiveDigest(elements);
+      expect(digest).toContain('ensemble: ' + ensemble);
+      expect(digest).toContain('persona: ' + persona);
+      expect(digest.length).toBeLessThanOrEqual(330);
+      expect(digest).not.toContain('include_instructions');
+      const spans = findRequestSpans(digest.replace('<type>', type).replace('<name>', name));
+      expect(spans.map(span => span.operation)).toEqual(['get_active_elements', 'deactivate_element']);
+      expect(spans.map(span => load(span.text, { schema: JSON_SCHEMA }))).toEqual([
+        summary, { operation: 'deactivate_element', params: { element_type: type, element_name: name } },
+      ]);
+      const tool = mode === 'single' ? 'mcp__dollhousemcp__mcp_aql' : read;
+      expect(await decision(tool, { ...summary, params: { include_instructions: true } })).toBe('deny');
+      for (const span of spans) {
+        const input = load(span.text, { schema: JSON_SCHEMA }) as Record<string, unknown>;
+        expect(isAllowlistRecovery(tool, input, [source()])).toBe(true);
+        expect(await decision(tool, input)).toBe('allow');
+      }
+    }));
 
-  it('checks the discrete instruction endpoint independently of the AQL endpoint', () => {
-    const elements = [source({ allowPatterns: [read] })];
-    expect(generatePrescriptiveDigest(elements, 'discrete')).not.toContain('include_instructions');
-    expect(generatePrescriptiveDigest(elements)).toContain('include_instructions: true');
-  });
+  it.each(['crude', 'single'] as const)('limits recovery to the registered tool and exact requests in %s', mode =>
+    withEndpointMode(mode, async () => {
+      const single = 'mcp__dollhousemcp__mcp_aql';
+      const tool = mode === 'single' ? single : read;
+      expect(await decision(tool, summary)).toBe('allow');
+      expect(await decision(tool, { ...summary, params: { include_instructions: false } })).toBe('allow');
+      expect(await decision(tool, remove)).toBe('allow');
+      for (const operation of ['get_permission_authority', 'get_effective_cli_policies']) {
+        expect(await decision(tool, { operation })).toBe(mode === 'single' ? 'deny' : 'allow');
+      }
+      for (const input of [
+        activate, { operation: 'list_elements' }, { ...summary, params: { include_instructions: true } },
+        { ...summary, params: { expand_members: true } }, { ...summary, operations: [summary] },
+        { operations: [remove] }, { ...remove, operations: [remove] }, { ...remove, force: true },
+        { ...remove, params: { element_name: name, session_id: 'elsewhere' } },
+        { ...remove, params: { element_name: 'unrelated' } },
+      ]) expect(await decision(tool, input)).toBe('deny');
+      const denied = source({ denyPatterns: [tool] });
+      // Summary is essential before the CLI rules. Removal is not.
+      expect(await decision(tool, summary, [denied])).toBe('allow');
+      expect(await decision(tool, remove, [denied])).toBe('deny');
+      expect(await decision(tool, remove, [source({ confirmPatterns: [tool] })])).toBe('ask');
+      expect(() => assertActivationRecovery(type, source().metadata)).not.toThrow();
+      expect(() => assertActivationRecovery(type, denied.metadata)).toThrow('deactivate_element');
+      const inactive = mode === 'single' ? read : single;
+      expect(() => assertActivationRecovery(type, source({ denyPatterns: [inactive] }).metadata)).not.toThrow();
+    }));
+
+  it.each(['crude', 'single'] as const)('checks the direct ensemble owner and member on %s', mode =>
+    withEndpointMode(mode, async () => {
+      const tool = mode === 'single' ? 'mcp__dollhousemcp__mcp_aql' : read;
+      const guard = source({ denyPatterns: ['mcp__dollhousemcp__deactivate_element'] });
+      const member = { type: 'skill', name: 'member', metadata: { ...guard.metadata, name: 'member' } };
+      const owner = { type, name, metadata: { name, elements: [{ element_type: 'skills', element_name: member.name }] } };
+      const elements = [owner, member];
+      expect(() => assertSnapshotRecovery(owner, elements)).not.toThrow();
+      expect(await decision(tool, remove, elements)).toBe('allow');
+      expect(await decision(tool, { ...remove, element_type: member.type, params: { element_name: member.name } }, elements)).toBe('allow');
+      expect(await decision(tool, { ...remove, params: { element_name: 'unrelated' } }, elements)).toBe('deny');
+      const denied = [owner, { ...member, metadata: { ...source({ denyPatterns: [tool] }).metadata, name: 'member' } }];
+      expect(await decision(tool, remove, denied)).toBe('deny');
+      expect(() => assertSnapshotRecovery(owner, denied)).toThrow('deactivate_element');
+    }));
+
+  it('checks restrictions outside the preview and keeps both recovery requests visible', () =>
+    withEndpointMode('crude', () => {
+      const preview = Array.from({ length: 5 }, () => ({ type, name: 'long-name'.repeat(10) }));
+      const digest = generatePrescriptiveDigest([...preview, source()]);
+      expect(digest).toContain('ensemble: long-name');
+      expect(digest).toContain('get_active_elements');
+      expect(digest).toContain('deactivate_element');
+      expect(digest).not.toContain('include_instructions');
+      expect(digest.length).toBeLessThanOrEqual(330);
+    }));
+
+  it('keeps the instruction hint for a matching union allowlist unless a contributor denies it', () =>
+    withEndpointMode('crude', () => {
+      const elements = [source(), source({ allowPatterns: ['mcp__dollhousemcp__*'] })];
+      expect(generatePrescriptiveDigest(elements)).toContain('include_instructions: true');
+      const denied = [...elements, source({ denyPatterns: [read] })];
+      expect(generatePrescriptiveDigest(denied)).not.toContain('include_instructions');
+    }));
+
+  it('recommends instruction recovery when the READ endpoint is allowed', () =>
+    withEndpointMode('crude', () => {
+      const elements = [source({ allowPatterns: [read] })];
+      expect(generatePrescriptiveDigest(elements)).toContain('include_instructions: true');
+    }));
 
   it.each([
     ['Read', 'file_path', 'src/index.ts'], ['Glob', 'pattern', '*.ts'], ['Grep', 'pattern', 'needle'],
@@ -144,13 +251,21 @@ describe('External allowlist recovery (#3527)', () => {
     expect(await decision('mcp__DollhouseMCP__mcp_aql_read', input)).toBe('allow');
   });
 
-  it.each(['mcp_aql_read', 'mcp__other__mcp_aql_read', 'mcp__dollhousemcp__mcp_aql_execute',
-    'mcp__dollhousemcp__mcp_aql', 'mcp__dollhousemcp__other__mcp_aql_read', read + '_copy'])(
-    'does not grant recovery on %s', async tool => {
+  it.each(['mcp_aql', 'mcp__other__mcp_aql', 'mcp__dollhousemcp__mcp_aql_execute',
+    'mcp__dollhousemcp__mcp_aql_copy'])('does not grant recovery on %s in single mode', tool =>
+    withEndpointMode('single', async () => {
       for (const input of [summary, remove, { operation: 'get_effective_cli_policies' }]) {
         expect(await decision(tool, input)).toBe('deny');
       }
-    });
+    }));
+
+  it.each(['mcp_aql_read', 'mcp__other__mcp_aql_read', 'mcp__dollhousemcp__mcp_aql_execute',
+    'mcp__dollhousemcp__mcp_aql', 'mcp__dollhousemcp__other__mcp_aql_read', read + '_copy'])(
+    'does not grant recovery on %s', tool => withEndpointMode('crude', async () => {
+      for (const input of [summary, remove, { operation: 'get_effective_cli_policies' }]) {
+        expect(await decision(tool, input)).toBe('deny');
+      }
+    }));
 
   it.each([
     {}, activate, { operation: 'get_element_details' }, { operation: 'list_elements' },

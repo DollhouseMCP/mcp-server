@@ -1,3 +1,4 @@
+import { inActivationGraph } from '../handlers/mcp-aql/policies/ActivationRecovery.js';
 import { hasExplicitWebPortfolio } from '../config/standaloneWebPaths.js';
 import { getProcessRunMode } from '../config/transport.js';
 import { withMemoryManager, type ElementManagerLookup } from '../elements/ElementManagerLookup.js';
@@ -59,7 +60,6 @@ import { GitHubPortfolioIndexer } from "../portfolio/GitHubPortfolioIndexer.js";
 import { PortfolioSyncManager } from "../portfolio/PortfolioSyncManager.js";
 import { getPortfolioRepositoryName } from "../config/portfolioConfig.js";
 import type { CapabilityIndexResourcesConfig, ConfigManager } from "../config/ConfigManager.js";
-import type { IndexConfigManager } from "../portfolio/config/IndexConfig.js";
 import type { PerformanceMonitor } from "../utils/PerformanceMonitor.js";
 import { BuildInfoService } from "../services/BuildInfoService.js";
 import type { InitializationService } from "../services/InitializationService.js";
@@ -772,13 +772,15 @@ export class DollhouseContainer {
         // Shared HTTP handlers have no stdio client. Auto-loading here would
         // install a seed in the bootstrap user's portfolio and queue a
         // background validation save before any HTTP session exists.
-        if (!this.httpRootHandlerBundle) {
-          await this.deferredMemoryAutoload(timer);
-          if (getProcessRunMode() === 'web' && env.DOLLHOUSE_STORAGE_BACKEND === 'file') {
-            await this.resolve<MemoryManager>('MemoryManager').prepareBrowserIndex();
+        await inActivationGraph(async () => {
+          if (!this.httpRootHandlerBundle) {
+            await this.deferredMemoryAutoload(timer);
+            if (getProcessRunMode() === 'web' && env.DOLLHOUSE_STORAGE_BACKEND === 'file') {
+              await this.resolve<MemoryManager>('MemoryManager').prepareBrowserIndex();
+            }
           }
-        }
-        await this.deferredActivationRestore(timer);
+          await this.deferredActivationRestore(timer);
+        });
       }
       await this.deferredDangerZoneInit(timer);
       await this.deferredPatternEncryption(timer);
@@ -1102,7 +1104,11 @@ export class DollhouseContainer {
    * Exceptions skip further stale-record removal and defer restoration.
    * Auto-loaded memories are deduplicated (not activated twice).
    */
-  private async restoreActivations(store: IActivationStateStore): Promise<void> {
+  private restoreActivations(store: IActivationStateStore): Promise<void> {
+    return inActivationGraph(() => this.restoreSessionElements(store));
+  }
+
+  private async restoreSessionElements(store: IActivationStateStore): Promise<void> {
     const provider = this.createTenantMemoryProvider();
     const operation = provider ? await provider.resolve(provider.capture()) : undefined;
     operation?.assertCurrent();
@@ -1507,26 +1513,13 @@ export class DollhouseContainer {
     const bundle = await this.bootstrapHandlers();
 
     const toolRegistry = new ToolRegistry();
-    const interfaceMode = env.MCP_INTERFACE_MODE;
-    logger.info(`MCP Interface Mode: ${interfaceMode}`);
-
-    this.registerToolsOnRegistry(toolRegistry, bundle, interfaceMode);
+    this.registerToolsOnRegistry(toolRegistry, bundle);
 
     const contextTracker = this.resolve<ContextTracker>('ContextTracker');
     const stdioSession = this.resolve<ReturnType<typeof createStdioSession>>('StdioSession');
     await this.registerSessionIntegrationTools(toolRegistry, bundle, contextTracker, stdioSession);
 
-    // Log token statistics (Issue #237 enhancement)
-    this.logToolTokenStats(toolRegistry, interfaceMode, bundle.mcpAqlHandler, {
-      personaHandler: bundle.personaHandler,
-      elementCrudHandler: bundle.elementCrudHandler,
-      collectionHandler: bundle.collectionHandler,
-      portfolioHandler: bundle.portfolioHandler,
-      githubAuthHandler: bundle.githubAuthHandler,
-      configHandler: bundle.configHandler,
-      syncHandler: bundle.syncHandler,
-      enhancedIndexHandler: bundle.enhancedIndexHandler,
-    });
+    this.logToolTokenStats(toolRegistry);
 
     this.resolve<ServerSetup>('ServerSetup').setupServer(server as unknown as Parameters<ServerSetup['setupServer']>[0], toolRegistry, bundle.elementCrudHandler);
     if (env.DOLLHOUSE_PERMISSION_SERVER && env.DOLLHOUSE_WEB_CONSOLE) {
@@ -1800,7 +1793,7 @@ export class DollhouseContainer {
     child.register('ServerSetup', () => new ServerSetup(contextTracker, child.resolve<SessionResolver>('SessionResolver'), this.resolve<MemoryUpgradeLifecycle>('MemoryUpgradeLifecycle')));
     child.register('ToolRegistry', () => {
       const registry = new ToolRegistry();
-      this.registerToolsOnRegistry(registry, bundle, env.MCP_INTERFACE_MODE);
+      this.registerToolsOnRegistry(registry, bundle);
       return registry;
     });
 
@@ -2275,128 +2268,21 @@ export class DollhouseContainer {
   }
 
   /**
-   * Register tools on a ToolRegistry based on the interface mode.
+   * Register tools on a ToolRegistry.
    * Used by both createHandlers() (stdio) and createServerForHttpSession() (HTTP)
    * to avoid duplicating the tool registration logic.
    */
   private registerToolsOnRegistry(
     toolRegistry: ToolRegistry,
     bundle: HandlerBundle,
-    interfaceMode: 'discrete' | 'mcpaql',
   ): void {
-    if (interfaceMode === 'discrete') {
-      toolRegistry.registerPersonaTools(bundle.personaHandler);
-      toolRegistry.registerElementTools(bundle.elementCrudHandler, bundle.mcpAqlHandler);
-      toolRegistry.registerCollectionTools(bundle.collectionHandler);
-      toolRegistry.registerPortfolioTools(bundle.portfolioHandler);
-      toolRegistry.registerAuthTools(bundle.githubAuthHandler);
-      toolRegistry.registerConfigTools({
-        handleConfigOperation: (options) =>
-          bundle.configHandler.handleConfigOperation(options),
-        handleSyncOperation: (options) =>
-          bundle.syncHandler.handleSyncOperation(options),
-      });
-      toolRegistry.registerEnhancedIndexTools(
-        bundle.enhancedIndexHandler,
-        this.resolve<IndexConfigManager>('IndexConfigManager').getConfig()
-      );
-      toolRegistry.registerBuildInfoTools(this.resolve('BuildInfoService'));
-    } else {
-      toolRegistry.registerMCPAQLTools(bundle.mcpAqlHandler);
-    }
-    if (interfaceMode === 'discrete' && bundle.authorizedIntegrationGateway) {
-      toolRegistry.registerIntegrationTools(
-        bundle.authorizedIntegrationGateway,
-        bundle.authorizedIntegrationOperationCatalog,
-        interfaceMode === 'discrete',
-      );
-    }
+    toolRegistry.registerMCPAQLTools(bundle.mcpAqlHandler);
   }
 
-  /**
-   * Log tool token statistics for monitoring and documentation.
-   * Shows current mode token count, alternative mode comparison, and savings.
-   *
-   * This is important for:
-   * 1. Documenting actual token savings achieved
-   * 2. Monitoring context window usage
-   * 3. Supporting future MCP-AQL adapter development
-   *
-   * Issue #237 enhancement
-   */
-  private logToolTokenStats(
-    toolRegistry: ToolRegistry,
-    interfaceMode: 'discrete' | 'mcpaql',
-    mcpAqlHandler: MCPAQLHandler,
-    discreteHandlers: {
-      personaHandler: PersonaHandler;
-      elementCrudHandler: ElementCRUDHandler;
-      collectionHandler: CollectionHandler;
-      portfolioHandler: PortfolioHandler;
-      githubAuthHandler: GitHubAuthHandler;
-      configHandler: ConfigHandler;
-      syncHandler: SyncHandler;
-      enhancedIndexHandler: EnhancedIndexHandler;
-    }
-  ): void {
+  private logToolTokenStats(toolRegistry: ToolRegistry): void {
     const currentTokens = toolRegistry.getToolTokenEstimate();
     const currentToolCount = toolRegistry.getToolCount();
-
-    // Calculate alternative mode tokens for comparison
-    let alternativeTokens: number;
-    let alternativeToolCount: number;
-
-    if (interfaceMode === 'discrete') {
-      // Current is discrete, calculate what mcpaql would be
-      const tempRegistry = new ToolRegistry();
-      tempRegistry.registerMCPAQLTools(mcpAqlHandler);
-      alternativeTokens = tempRegistry.getToolTokenEstimate();
-      alternativeToolCount = tempRegistry.getToolCount();
-    } else {
-      // Current is mcpaql, calculate what discrete would be
-      const tempRegistry = new ToolRegistry();
-      tempRegistry.registerPersonaTools(discreteHandlers.personaHandler);
-      tempRegistry.registerElementTools(discreteHandlers.elementCrudHandler, mcpAqlHandler);
-      tempRegistry.registerCollectionTools(discreteHandlers.collectionHandler);
-      tempRegistry.registerPortfolioTools(discreteHandlers.portfolioHandler);
-      tempRegistry.registerAuthTools(discreteHandlers.githubAuthHandler);
-      tempRegistry.registerConfigTools({
-        handleConfigOperation: (options) =>
-          discreteHandlers.configHandler.handleConfigOperation(options),
-        handleSyncOperation: (options) =>
-          discreteHandlers.syncHandler.handleSyncOperation(options),
-      });
-      tempRegistry.registerEnhancedIndexTools(
-        discreteHandlers.enhancedIndexHandler,
-        this.resolve<IndexConfigManager>('IndexConfigManager').getConfig()
-      );
-      tempRegistry.registerBuildInfoTools(this.resolve('BuildInfoService'));
-      alternativeTokens = tempRegistry.getToolTokenEstimate();
-      alternativeToolCount = tempRegistry.getToolCount();
-    }
-
-    // Calculate savings (positive = current mode saves tokens)
-    const tokenDiff = alternativeTokens - currentTokens;
-    const savingsPercent = alternativeTokens > 0
-      ? ((tokenDiff / alternativeTokens) * 100).toFixed(1)
-      : '0';
-
-    // Log the comparison
-    logger.info(
-      `Tool Registration Complete: ${currentToolCount} tools, ~${currentTokens.toLocaleString()} tokens`
-    );
-
-    if (interfaceMode === 'mcpaql') {
-      // Highlight savings when using mcpaql
-      logger.info(
-        `Token Savings: ${tokenDiff.toLocaleString()} tokens saved (${savingsPercent}%) vs discrete mode (${alternativeToolCount} tools, ~${alternativeTokens.toLocaleString()} tokens)`
-      );
-    } else {
-      // In discrete mode, show what mcpaql would save
-      logger.info(
-        `Alternative: mcpaql mode would use ${alternativeToolCount} tools, ~${alternativeTokens.toLocaleString()} tokens (${Math.abs(Number(savingsPercent))}% ${tokenDiff < 0 ? 'more' : 'less'})`
-      );
-    }
+    logger.info(`Tool Registration Complete: ${currentToolCount} tools, ~${currentTokens.toLocaleString()} tokens`);
   }
 
   /**

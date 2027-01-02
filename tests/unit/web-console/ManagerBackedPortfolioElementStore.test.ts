@@ -1,3 +1,5 @@
+import { CollectionInstallService } from '../../../src/web-console/modules/collection/CollectionInstallService.js';
+import type { ConsoleRequest } from '../../../src/web-console/index.js';
 import { slugNameKey } from '../../../src/storage/ElementNameKeys.js';
 import { PortfolioElementRequestValidationError } from '../../../src/web-console/stores/IPortfolioElementStore.js';
 import { SECURITY_LIMITS } from '../../../src/security/constants.js';
@@ -44,6 +46,26 @@ describe('ManagerBackedPortfolioElementStore', () => {
     }
   });
 
+
+  it('sends the same memory bytes and name to storage on collection install and direct console creation', async () => {
+    const name = 'Collected Memory';
+    const content = 'metadata:\n  name: Collected Memory\n  description: Notes\n  max_entries: 8\nentries: []';
+    const metadata = { name, description: 'Notes', maxEntries: 8, tags: ['tag-memories'] };
+    const { store, memoryManager } = createRealStoreWithMemoryManager(cleanupDirs);
+    const writes = jest.spyOn(memoryManager, 'writeOrdinaryDefinitionContent');
+    await store.create(elementInput('memories', name, content, metadata));
+    expect(writes).toHaveBeenCalledTimes(1);
+    const second = createRealStoreWithMemoryManager(cleanupDirs);
+    const installed = jest.spyOn(second.memoryManager, 'writeOrdinaryDefinitionContent');
+    const service = new CollectionInstallService({ portfolioStore: second.store, now: () => NOW,
+      installer: { fetchAndValidate: async () => ({ elementType: 'memories', name, metadata, content }) } });
+    const result = await service.install({ body: { path: 'library/memories/example.yaml' },
+      consoleAuthentication: { userId: USER_ID } } as ConsoleRequest);
+    expect(result.status).toBe(201);
+    expect(installed).toHaveBeenCalledTimes(1);
+    expect(installed.mock.calls[0]).toEqual(writes.mock.calls[0]);
+    expect((await second.memoryManager.findForUpdate(name))?.element.metadata.name).toBe(name);
+  });
 
   it.each([false, true])('uses corrected memory bytes for import but refuses identical manual input, portable=%s', async portable => {
     const {store, memoryManager} = createRealStoreWithMemoryManager(cleanupDirs);
@@ -586,6 +608,7 @@ function elementInput(
 }
 
 class FakeManager {
+  definitionPolicyIssues() { return []; }
   async validateDefinitionRequest(raw: string) {
     await this.normalizeDefinitionRequest(raw);
     await this.validateCreateRequest();

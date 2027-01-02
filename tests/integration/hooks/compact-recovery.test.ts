@@ -111,7 +111,7 @@ describePosix('Claude SessionStart compact recovery', () => {
   it('bounds complete JSON, atomically suppresses concurrent repeats and allows policy changes', async () => {
     await save();
     const elements = Array.from({ length: 64 }, (_, n) => ({ type: 'persona', id: 'persona-'.repeat(17) + n, version: '2.1.0' }));
-    const result = generateCompactRecovery({ elements, truncated: true }, [], 'mcpaql');
+    const result = generateCompactRecovery({ elements, truncated: true }, []);
     const push = () => compactResponse(payload(), async () => result);
     const delivered = (await Promise.all([push(), push(), push()])).filter(Boolean);
     expect(delivered).toHaveLength(1);
@@ -119,14 +119,14 @@ describePosix('Claude SessionStart compact recovery', () => {
     expect(parse(delivered[0]).additionalContext).toContain('truncated');
     const changed = generateCompactRecovery({ elements, truncated: true }, [{
       type: 'agent', name: 'policy', metadata: { gatekeeper: { deny: ['edit_element'] } },
-    }], 'mcpaql');
+    }]);
     await save();
     expect(parse(await compactResponse(payload(), async () => changed)).additionalContext).toContain(changed.policyRevision);
     expect(await push()).toBe('');
   });
 
   it('delivers exactly once with no stale notices across concurrent checkpoint replacements', async () => {
-    const result = generateCompactRecovery({ elements: [], truncated: false }, [], 'mcpaql');
+    const result = generateCompactRecovery({ elements: [], truncated: false }, []);
     const push = () => compactResponse(payload(), async () => result);
     await save();
     const first = await push();
@@ -146,7 +146,7 @@ describePosix('Claude SessionStart compact recovery', () => {
     process.env.CLAUDE_CODE_SESSION_ID = id;
     await save({ compactSession: compactSessionKey(id) });
     await writeFile(transcript, marker(id));
-    const result = generateCompactRecovery({ elements: [], truncated: false }, [], 'mcpaql');
+    const result = generateCompactRecovery({ elements: [], truncated: false }, []);
     const request = jest.fn(async () => result);
     expect(parse(await compactResponse({ ...payload(), session_id: id }, request)).additionalContext).toBe(result.additionalContext);
     process.env.CLAUDE_CODE_SESSION_ID = id + 'x';
@@ -172,7 +172,7 @@ describePosix('Claude SessionStart compact recovery', () => {
 
   it('discards an in-flight projection if the transcript advances or switches sessions', async () => {
     await save();
-    const result = generateCompactRecovery({ elements: [], truncated: false }, [], 'mcpaql');
+    const result = generateCompactRecovery({ elements: [], truncated: false }, []);
     for (const next of [marker(), marker(randomUUID())]) {
       const original = marker();
       await writeFile(transcript, original);
@@ -191,7 +191,7 @@ describePosix('Claude SessionStart compact recovery', () => {
     await save();
     const valid = generateCompactRecovery({
       elements: [{ type: 'skill', id: 'live-skill', version: '1.0.0' }], truncated: false,
-    }, [], 'mcpaql');
+    }, []);
     for (const extra of [secret, 'Approved once-only', '- skill id=dhh1_' + 'x'.repeat(43) + ' version=1.0.0']) {
       const raw = await compactResponse(payload(), async () => ({
         ...valid, additionalContext: valid.additionalContext + '\n' + extra,
@@ -211,7 +211,7 @@ describePosix('Claude SessionStart compact recovery', () => {
     };
     const read = jest.fn(async () => {
       await rm(join(hookPresenceRoot(runDir), name));
-      return generateCompactRecovery({ elements: [], truncated: false }, [], 'mcpaql');
+      return generateCompactRecovery({ elements: [], truncated: false }, []);
     });
     await stale();
     await save({ expiresAt: Date.now() - 1 });
@@ -242,7 +242,7 @@ describePosix('Claude SessionStart compact recovery', () => {
       unlinkSync(path);
       return true;
     });
-    const result = generateCompactRecovery({ elements: [], truncated: false }, [], 'mcpaql');
+    const result = generateCompactRecovery({ elements: [], truncated: false }, []);
     const request = jest.fn(async () => result);
     expect(parse(await compactResponse(payload(), request)).additionalContext).toBe(result.additionalContext);
     expect(check).toHaveBeenCalledWith(process.pid, 0);
@@ -254,7 +254,7 @@ describePosix('Claude SessionStart compact recovery', () => {
 
   it('revalidates authority while the live lease is atomically renewed', async () => {
     await save();
-    const result = generateCompactRecovery({ elements: [], truncated: false }, [], 'mcpaql');
+    const result = generateCompactRecovery({ elements: [], truncated: false }, []);
     const renew = async () => {
       for (let i = 0; i < 8; i++) await save();
     };
@@ -268,7 +268,7 @@ describePosix('Claude SessionStart compact recovery', () => {
     await writePresence(hookPresenceRoot(runDir), `session-${other}.json`, {
       ...presence, id: other, connectionId: other, expiresAt: Date.now() + LEASE_MS,
     });
-    const valid = generateCompactRecovery({ elements: [], truncated: false }, [], 'mcpaql');
+    const valid = generateCompactRecovery({ elements: [], truncated: false }, []);
     const read = jest.fn(async () => valid);
     expect(await compactResponse(payload(), read)).toContain('stale context');
     expect(read).not.toHaveBeenCalled();
@@ -298,7 +298,7 @@ describePosix('Claude SessionStart compact recovery', () => {
   });
 
   it('returns stale within the hook budget when the signed loopback /compact handler stalls', async () => {
-    const result = generateCompactRecovery({ elements: [], truncated: false }, [], 'mcpaql');
+    const result = generateCompactRecovery({ elements: [], truncated: false }, []);
     let release!: () => void;
     const stalled = new Promise<void>(resolve => { release = resolve; });
     const recover = jest.fn(async () => { await stalled; return result; });
@@ -324,7 +324,7 @@ describePosix('Claude SessionStart compact recovery', () => {
     const command = await installCommand();
     const result = generateCompactRecovery({
       elements: [{ type: 'persona', id: 'writer', version: '2.0.0-beta.1' }], truncated: false,
-    }, [], 'discrete');
+    }, []);
     const peer = await publishLocalHookSession({ hostPlatform: 'claude_code', runDir,
       evaluate: async () => { throw new Error('Never evaluate a permission'); }, recover: async () => result });
     const push = () => new Promise<string>((resolve, reject) => {

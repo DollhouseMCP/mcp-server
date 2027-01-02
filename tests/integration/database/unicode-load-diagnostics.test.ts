@@ -6,7 +6,6 @@ import {eq} from 'drizzle-orm';
 import {withUserContext} from '../../../src/database/rls.js';
 import {elements} from '../../../src/database/schema/elements.js';
 import {DollhouseMCPServer} from '../../../src/index.js';
-import {getElementTools} from '../../../src/server/tools/ElementTools.js';
 import {preConfirmAllOperations} from '../../helpers/portfolioTestHelper.js';
 import {PortfolioService} from '../../../src/web-console/modules/portfolio/PortfolioService.js';
 import {InMemoryUserIntegrationStore, InMemoryPortfolioSyncJobStore, type ConsoleRequest} from '../../../src/web-console/index.js';
@@ -62,7 +61,6 @@ it.each(['file', 'database'])('%s reports stored Unicode refusals without disclo
     const managers = Object.fromEntries(Object.values(ElementType).map(type => [type, lookup.managerFor(type)])) as unknown as ManagerBackedPortfolioManagers;
     const store = new ManagerBackedPortfolioElementStore({managers, getCurrentUserId: () => user});
     const service = new PortfolioService(store, new InMemoryUserIntegrationStore(), new InMemoryPortfolioSyncJobStore());
-    const discrete = getElementTools(crud);
 
     async function seed(type: ElementType, name: string, field: string) {
       const memory = type === ElementType.MEMORY;
@@ -90,19 +88,16 @@ it.each(['file', 'database'])('%s reports stored Unicode refusals without disclo
 
     for (const type of [ElementType.AGENT, ElementType.MEMORY]) {
       const req = {consoleAuthentication: {userId: user}, query: {type}} as unknown as ConsoleRequest;
-      const tool = (operation: string, name?: string) => discrete.find(item => item.tool.name === operation)!.handler({type, name});
       const read = (operation: string, name?: string) => aql.handleRead({operation, params: {element_type: type, ...(name && {element_name: name})}});
       if (type === ElementType.AGENT) {
         const mixed = 'Hello Жизнь';
         await seed(type, mixed, 'name: ' + mixed);
         expect(await crud.reloadElements(type)).toMatchObject({complete: true});
-        for (const output of [await read('list_elements'), await tool('list_elements'), await service.listElements(req),
-          await read('get_element', mixed), await tool('get_element_details', mixed), await service.getElement(req, type, mixed)]) {
+        for (const output of [await read('list_elements'), await service.listElements(req),
+          await read('get_element', mixed), await service.getElement(req, type, mixed)]) {
           expect(JSON.stringify(output)).toContain(mixed);
         }
-        for (const output of [await read('activate_element', mixed), await tool('activate_element', mixed)]) {
-          expect(JSON.stringify(output)).toContain('activated successfully');
-        }
+        expect(JSON.stringify(await read('activate_element', mixed))).toContain('activated successfully');
       }
       if (type === ElementType.MEMORY) {
         const named = jest.spyOn(store, 'findByName').mockImplementationOnce(async () => {
@@ -134,14 +129,14 @@ it.each(['file', 'database'])('%s reports stored Unicode refusals without disclo
       }
       const refs = new Map<string, string>();
       for (const [name, field] of fixtures) refs.set(name, await seed(type, name, field));
-      const lists = [await crud.reloadElements(type), await read('list_elements'), await tool('list_elements'), await service.listElements(req)];
+      const lists = [await crud.reloadElements(type), await read('list_elements'), await service.listElements(req)];
       for (const [name, , reason] of fixtures) {
         const ref = refs.get(name)!;
         const detail = await service.getElement(req, type, name);
         expect(detail.status).toBe(503);
         expect(detail.body).toMatchObject({failures: expect.arrayContaining([{reference: ref, reason}])});
         const outputs = [...lists, await read('get_element', name), await read('get_element_details', name),
-          await read('activate_element', name), await tool('get_element_details', name), await tool('activate_element', name), detail];
+          await read('activate_element', name), detail];
         for (const output of outputs) {
           const text = JSON.stringify(output);
           expect(text).toContain(ref);

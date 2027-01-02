@@ -164,7 +164,7 @@ jobs:
             echo "- Inspector CLI: ${{ steps.qa_tests.outputs.inspector_status || 'unknown' }}"
             echo "- Report validation: ${{ steps.qa_results.outcome }}"
             echo
-            echo "This non-blocking job validates discrete, MCP-AQL CRUDE, and MCP-AQL single modes."
+            echo "This non-blocking job validates MCP-AQL CRUDE and MCP-AQL single modes."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Enforce QA result within the non-blocking job
@@ -181,4 +181,4 @@ jobs:
             exit 1
           fi
 
-          echo "All three interface modes passed through both QA clients"
+          echo "Both MCP-AQL interface modes passed through both QA clients"

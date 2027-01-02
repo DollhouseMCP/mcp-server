@@ -1,3 +1,4 @@
+import { collectGatekeeperAuthoringIssues } from '../../services/validation/GenericElementValidator.js';
 import { admitRead, checkSerialized, checkDefinition, requestIssuePath } from './definitionAdmission.js';
 /**
  * BaseElementManager - Abstract base class for all element managers
@@ -118,6 +119,13 @@ export interface ElementUpdateTarget<T extends IElement> {
   readonly modifiedAt?: Date;
   readonly path: string;
   readonly options: ElementSaveOptions;
+}
+
+export type DefinitionIntent = 'authoring' | 'replication' | 'stored' | 'import';
+type RequestOptions = Omit<ElementValidationOptions, 'storedRestrictions'>;
+
+function definitionValidationOptions(intent: DefinitionIntent = 'authoring') {
+  return { storedRestrictions: intent === 'import' || intent === 'stored' || intent === 'replication' };
 }
 
 export type ElementDefinitionWrite<T extends IElement> =
@@ -285,20 +293,25 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     if (observedName !== undefined) element.metadata.name = observedName;
   }
 
+  definitionPolicyIssues(changes: Record<string, unknown>, previous: Record<string, unknown>, intent?: DefinitionIntent) {
+    return collectGatekeeperAuthoringIssues(changes, changes.metadata, previous, definitionValidationOptions(intent).storedRestrictions);
+  }
+
   /** Validate a caller's create request before authoring. */
-  validateCreateRequest(data: Record<string, unknown>, options?: ElementValidationOptions): Promise<import('../../services/validation/ElementValidator.js').ValidationResult> {
-    return this.validator.validateCreate(data, options);
+  validateCreateRequest(data: Record<string, unknown>, options?: RequestOptions, intent?: DefinitionIntent): Promise<import('../../services/validation/ElementValidator.js').ValidationResult> {
+    return this.validator.validateCreate(data, { ...options, ...definitionValidationOptions(intent) });
   }
 
   /** Retain each manager's existing completeness rules, then check every authored representation. */
-  protected async validateAuthoredCreate(data: Record<string, unknown>, completeness: Record<string, unknown>) {
-    const base = await this.validator.validateCreate(completeness);
+  protected async validateAuthoredCreate(data: Record<string, unknown>, completeness: Record<string, unknown>, intent?: DefinitionIntent) {
+    const options = definitionValidationOptions(intent);
+    const base = await (options.storedRestrictions ? this.validator.validateCreate(completeness, options) : this.validator.validateCreate(completeness));
     // Collect authored issues too: preparation may have canonicalized alias paths.
     const {metadata, ...top} = data;
     const nested = metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata as Record<string, unknown> : {};
     const results = [base];
     await visitSequentially(requestRepresentations(nested, top).values(), async fields => {
-      results.push(await this.validator.validateEdit({metadata: {}}, fields));
+      results.push(await this.validator.validateEdit({metadata: {}}, fields, options));
     });
     const result = ValidatorHelpers.merge(...results);
     if (!result.isValid) {
@@ -311,8 +324,8 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   }
 
   /** Validate a partial edit and the stored dependencies of touched fields. */
-  validateEditRequest(element: T, changes: Record<string, unknown>, options?: ElementValidationOptions): Promise<import('../../services/validation/ElementValidator.js').ValidationResult> {
-    return this.validator.validateEdit(element, changes, options);
+  validateEditRequest(element: T, changes: Record<string, unknown>, options?: RequestOptions, intent?: DefinitionIntent): Promise<import('../../services/validation/ElementValidator.js').ValidationResult> {
+    return this.validator.validateEdit(element, changes, { ...options, ...definitionValidationOptions(intent) });
   }
 
   /** Specialized validator for this element type. */
@@ -742,7 +755,6 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     return this.parseContent(content);
   }
 
-
   protected validateSourceMetadata(_raw: Record<string, unknown>, _stored = false): void { /* Type-specific controls. */ }
 
   /** Preview the exact import projection without making a publication claim. */
@@ -886,7 +898,9 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   }
 
   /** New-content writers share raw request checks and save-normalized name certification. */
-  async validateDefinitionRequest(content: string, write: ElementDefinitionWrite<T>, intent: 'authoring' | 'replication' | 'stored', requestedName?: string, shadowedFields: Record<string, unknown>[] = [], fieldPrefix = ''): Promise<void> {
+  async validateDefinitionRequest(content: string, write: ElementDefinitionWrite<T>, intent: DefinitionIntent = 'authoring',
+    requestedName?: string, shadowedFields: Record<string, unknown>[] = [], fieldPrefix = ''): Promise<void> {
+    const options = definitionValidationOptions(intent);
     if (intent === 'replication') {
       const parsed = this.parseDefinitionContent(content);
       this.importedFields(parsed.data);
@@ -895,7 +909,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     }
     const checkFields = async (fields: Record<string, unknown>) => {
       const validation = await this.validator.validateEdit({metadata: {}}, this.importedFields(
-        intent === 'stored' ? this.storedRequestFields(fields) : fields), {namePolicy: 'round-trip'});
+        intent === 'stored' ? this.storedRequestFields(fields) : fields), {namePolicy: 'round-trip', ...options});
       if (!validation.isValid) throw new ElementRequestValidationError(validation.errors, validation.issues);
     };
     // Preserve field paths for decoded import data before its YAML rendering
@@ -909,7 +923,7 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     const folded = name && UnicodeValidator.foldLetters(name);
     const normalized = await this.normalizeDefinitionRequest(content, write, folded, fieldPrefix, intent === 'stored');
     if (name && folded !== name) normalized.name = name;
-    const validation = await this.validateCreateRequest(this.importedFields(normalized), {namePolicy: 'round-trip', preparedMemoryEntries: true});
+    const validation = await this.validateCreateRequest(this.importedFields(normalized), {namePolicy: 'round-trip', preparedMemoryEntries: true}, intent);
     if (!validation.isValid) throw new ElementRequestValidationError(validation.errors, validation.issues);
   }
 
@@ -1260,7 +1274,6 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
     return this._listOps.summaryReport(options, options?.verifySources ? this.getInvalidElements() : []);
   }
 
-
   async find(predicate: (element: T) => boolean): Promise<T | undefined> {
     return this._resolver.find(predicate);
   }
@@ -1420,7 +1433,6 @@ export abstract class BaseElementManager<T extends IElement> implements IElement
   protected getCachedElementByStorageIdentity(identity: string): T | undefined {
     return this._cache.getCachedByPath(identity);
   }
-
 
   /**
    * Record an access on a cached element by ID. Exposes ElementCache.touchById

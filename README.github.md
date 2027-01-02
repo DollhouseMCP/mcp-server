@@ -83,7 +83,7 @@
 
 Import Claude Skills into the DollhouseMCP ecosystem for enhanced version control, deployment across hundreds of AI platforms that support MCP servers, security validation against hundreds of attack vectors, and integration with personas, templates, agents, and memories. Convert DollhouseMCP Skills to Claude Skills when you need compatibility with Claude-specific environments that cannot run DollhouseMCP.
 
-→ **[Complete Skills Converter Guide](docs/guides/SKILLS_CONVERTER.md)** – Lossless round-trip translation in both directions with CLI reference and examples
+→ **[Complete Skills Converter Guide](docs/guides/skills-converter.md)** – Lossless round-trip translation in both directions with CLI reference and examples
 
 → Use the DollhouseMCP **skill-converter** skill to convert directly from chat on LLMs with command-line access like Claude Code, Cursor, Gemini Code Assist, etc.
 
@@ -251,6 +251,8 @@ Expanding memory capabilities
 
 DollhouseMCP is designed for natural language interaction. Just describe what you want in plain English - you don't need to be overly specific, the system will figure it out.
 
+Your assistant sends these requests for you when you ask in plain English. The examples below show what it sends, so you can see what happens. Each one starts with the default CRUDE tool name, followed by the request. In single mode, the tool name is `mcp_aql` for every request. Collection operations use their own parameter names, so the examples do not all use `element_type`.
+
 ### Importing from the Community Collection
 
 **Natural Language Examples:**
@@ -260,11 +262,11 @@ DollhouseMCP is designed for natural language interaction. Just describe what yo
 - `"Search for Python development skills"`
 - `"Find templates for technical documentation"`
 
-**Direct Commands (if you prefer):**
-```bash
-browse_collection type="personas"
-search_collection "creative writing"
-install_content "personas/storyteller.md"
+**MCP-AQL requests**
+```text
+mcp_aql_read {"operation": "browse_collection", "params": {"section": "library", "type": "personas"}}
+mcp_aql_read {"operation": "search_collection", "params": {"query": "creative writing"}}
+mcp_aql_create {"operation": "install_collection_content", "params": {"path": "library/personas/storyteller.md"}}
 ```
 
 ### Managing Your Portfolio
@@ -276,12 +278,12 @@ install_content "personas/storyteller.md"
 - `"Create a backup of my elements"`
 - `"Search my portfolio for marketing templates"`
 
-**Direct Commands (if you prefer):**
-```bash
-portfolio_status
-list_elements type="personas"
-sync_portfolio
-search_portfolio "marketing"
+**MCP-AQL requests**
+```text
+mcp_aql_read {"operation": "portfolio_status"}
+mcp_aql_read {"operation": "list_elements", "params": {"element_type": "persona"}}
+mcp_aql_create {"operation": "sync_portfolio", "params": {"direction": "push", "dry_run": true}}
+mcp_aql_read {"operation": "search_portfolio", "params": {"query": "marketing"}}
 ```
 
 ### Working with Elements
@@ -295,14 +297,22 @@ search_portfolio "marketing"
 - `"Create a new persona for customer support"`
 - `"Edit the email template to be more formal"`
 
-**Direct Commands (if you prefer):**
-```bash
-activate_element "code-reviewer" type="personas"
-get_active_elements
-deactivate_element type="personas"
-get_element_details "data-analyst" type="skills"
-create_element type="personas" name="customer-support"
+**MCP-AQL requests**
+```text
+mcp_aql_read {"operation": "activate_element", "params": {"element_name": "code-reviewer", "element_type": "persona"}}
+mcp_aql_read {"operation": "get_active_elements"}
+mcp_aql_read {"operation": "deactivate_element", "params": {"element_type": "persona", "element_name": "code-reviewer"}}
+mcp_aql_read {"operation": "get_element_details", "params": {"element_name": "data-analyst", "element_type": "skill"}}
+mcp_aql_create {"operation": "create_element", "params": {"element_name": "customer-support", "element_type": "persona", "description": "Customer support specialist", "instructions": "Help customers resolve product issues with clear steps."}}
 ```
+
+### Recovering from a blocking allowlist
+
+If an active element’s allowlist blocks the Dollhouse read tool, you can still make two recovery calls. Use `mcp_aql_read` in CRUDE mode or `mcp_aql` in single mode.
+
+First, send `get_active_elements` without arguments for a summary of active elements. If authorized, send `deactivate_element` separately for the element that supplies the allowlist or its immediate owning ensemble in the active policy. Include only its exact `element_name` and singular `element_type`.
+
+This exception does not cover expanded instructions, batches or extra inputs. Other permission checks still apply. See [allowlist recovery](docs/guides/migration-from-legacy-tools.md#allowlists).
 
 ### Complete Workflow Example
 
@@ -484,10 +494,10 @@ Now you can enable/disable different configurations in Claude Desktop as needed!
 
 ### ✅ Verify Installation
 
-After configuring and restarting Claude Desktop, test with:
+After configuring and restarting Claude Desktop, list your personas through `mcp_aql_read` (or `mcp_aql` in single mode).
 
 ```
-list_elements type="personas"
+mcp_aql_read {"operation": "list_elements", "params": {"element_type": "persona"}}
 ```
 
 You should see your available personas. If not, check the [Troubleshooting](#-troubleshooting) section.
@@ -504,20 +514,20 @@ Use the `DOLLHOUSE_PORTFOLIO_DIR` environment variable to customize this locatio
 
 ## 🚀 Quick Start
 
-Once installed, try these commands in Claude:
+These requests go to `mcp_aql_read`. In single mode, send them to `mcp_aql`.
 
-```bash
+```text
 # Browse available personas
-list_elements type="personas"
+mcp_aql_read {"operation": "list_elements", "params": {"element_type": "persona"}}
 
 # Activate a persona
-activate_element name="creative-writer" type="personas"
+mcp_aql_read {"operation": "activate_element", "params": {"element_name": "creative-writer", "element_type": "persona"}}
 
 # Browse the community collection
-browse_collection type="personas"
+mcp_aql_read {"operation": "browse_collection", "params": {"section": "library", "type": "personas"}}
 
 # Search for specific content
-search_collection query="python" type="skills"
+mcp_aql_read {"operation": "search_collection_enhanced", "params": {"query": "python", "elementType": "skills"}}
 ```
 
 > **📘 New User?** Follow our [Roundtrip Workflow Guide](docs/guides/roundtrip-workflow-user-guide.md) for a complete walkthrough of discovering, customizing, and sharing AI elements with the community.
@@ -709,45 +719,35 @@ For detailed architecture documentation, see [Architecture Guide](docs/architect
 
 ## 🔌 MCP-AQL Interface
 
-DollhouseMCP uses **MCP-AQL** (Model Context Protocol - Agent Query Language) to expose its tools efficiently. Instead of 42 individual tools consuming ~29,600 tokens, MCP-AQL consolidates operations into semantic endpoints.
+DollhouseMCP uses **MCP-AQL** (Model Context Protocol - Agent Query Language) to expose its tools efficiently. Discrete mode, which exposed one tool per operation, has been removed. MCP-AQL groups all operations into a few endpoint tools.
 
 ### Endpoint Modes
 
-| Mode | Endpoints | Tokens | Reduction |
-|------|-----------|--------|-----------|
-| **CRUDE** (Recommended) | 5 | ~4,314 | 85% fewer tokens |
-| **Single** | 1 | ~1,100 | 96% fewer tokens |
+| Mode | Endpoints | Tokens |
+|------|-----------|--------|
+| **CRUDE mode** (Recommended) | 5 | ~4,600 |
+| **Single mode** | 1 | ~900 |
+
+The token figures are the sizes of the tool definitions, measured with the `cl100k_base` tokenizer. Your client's own accounting may differ.
 
 **We recommend CRUDE mode** for most deployments. The five semantic endpoints (Create, Read, Update, Delete, Execute) provide:
 
-- **Host-level permission control** — MCP hosts like Claude Code can set different approval policies per endpoint (e.g., auto-approve `mcp_aql_read`, require confirmation for `mcp_aql_delete`). This lets you grant LLMs appropriate access levels based on operation risk.
-- **Clear operation categorization** — Operations are grouped by their side effects (read-only, additive, destructive)
+- **Host-level permission control** — MCP hosts like Claude Code can set different approval policies per endpoint (e.g., require confirmation for `mcp_aql_delete`). This lets you grant LLMs appropriate access levels based on operation risk.
+- **Clear operation grouping** — Each endpoint groups operations by effect. The read endpoint also carries activation and configuration operations.
 - **Better error messages** — Semantic endpoint mismatches provide actionable guidance
-- **85% token reduction** — Only ~4,300 tokens vs ~29,600 for discrete tools
 
-Use Single mode only when working with severely constrained context windows where every token matters.
+Use single mode only when working with severely constrained context windows where every token matters.
 
 ### Configuration
 
-DollhouseMCP uses two environment variables to control the interface:
+You choose the endpoint mode with one environment variable.
 
-#### Level 1: Interface Mode (`MCP_INTERFACE_MODE`)
-
-Chooses which tool interface style to expose:
+#### Endpoint Mode (`MCP_AQL_ENDPOINT_MODE`)
 
 | Value | Description | Token Cost |
 |-------|-------------|------------|
-| `mcpaql` | MCP-AQL consolidated interface (default) | See Level 2 |
-| `discrete` | ~40 individual tools (legacy) | ~29,600 tokens |
-
-#### Level 2: Endpoint Mode (`MCP_AQL_ENDPOINT_MODE`)
-
-**Only applies when `MCP_INTERFACE_MODE=mcpaql` (the default)**
-
-| Value | Description | Token Cost |
-|-------|-------------|------------|
-| `crude` | 5 CRUDE endpoints (default, recommended) | ~4,300 tokens |
-| `single` | 1 unified endpoint | ~1,100 tokens |
+| `crude` | 5 CRUDE endpoints (default, recommended) | ~4,600 tokens |
+| `single` | 1 unified endpoint | ~900 tokens |
 
 #### Examples
 
@@ -757,9 +757,6 @@ Chooses which tool interface style to expose:
 
 # Minimal tokens: MCP-AQL with single endpoint
 MCP_AQL_ENDPOINT_MODE=single
-
-# Legacy: Discrete individual tools
-MCP_INTERFACE_MODE=discrete
 ```
 
 #### Claude Desktop Configuration
@@ -778,14 +775,14 @@ MCP_INTERFACE_MODE=discrete
 }
 ```
 
-> **⚠️ Migration Note:** Earlier documentation incorrectly showed `MCP_INTERFACE_MODE=crude`. If you have this in your config, change it to `MCP_AQL_ENDPOINT_MODE=crude`. The `MCP_INTERFACE_MODE` variable only accepts `mcpaql` or `discrete`.
+> **⚠️ Migration Note:** `MCP_INTERFACE_MODE` and `MCP_AQL_MODE` have been removed. The MCP server refuses to start with `MCP_INTERFACE_MODE=discrete`. Review permission rules before removing it. Other values and `MCP_AQL_MODE` produce warnings. Delete them and use `MCP_AQL_ENDPOINT_MODE`. See [Upgrading from discrete mode](docs/guides/migration-from-legacy-tools.md).
 
 ### CRUDE Endpoints
 
 | Endpoint | Purpose | Example Operations |
 |----------|---------|-------------------|
-| `mcp_aql_create` | Add new data | `create_element`, `activate_element`, `import_element` |
-| `mcp_aql_read` | Query data | `list_elements`, `get_element`, `search`, `introspect` |
+| `mcp_aql_create` | Add new data | `create_element`, `import_element` |
+| `mcp_aql_read` | Query data, activate elements, manage configuration | `list_elements`, `get_element`, `activate_element`, `search`, `introspect` |
 | `mcp_aql_update` | Modify data | `edit_element` |
 | `mcp_aql_delete` | Remove data | `delete_element`, `clear` |
 | `mcp_aql_execute` | Runtime operations | `execute_agent`, `complete_execution` |
@@ -802,7 +799,8 @@ MCP_INTERFACE_MODE=discrete
   element_type: "skill",
   params: {
     element_name: "CodeReviewer",
-    description: "Reviews code for quality"
+    description: "Reviews code for quality",
+    instructions: "Check the proposed changes for correctness and missing tests."
   }
 }
 
@@ -870,7 +868,7 @@ For complete MCP-AQL documentation including all operations, introspection, and 
 - **Issues**: [GitHub Issues](https://github.com/DollhouseMCP/mcp-server/issues)
 - **Discussions**: [GitHub Discussions](https://github.com/DollhouseMCP/mcp-server/discussions)
 
-For detailed troubleshooting, see [Troubleshooting Guide](docs/troubleshooting/).
+For detailed troubleshooting, see [Troubleshooting Guide](docs/guides/troubleshooting.md).
 
 ## 🤝 Contributing
 
@@ -1087,7 +1085,7 @@ For detailed guidelines, see [CONTRIBUTING.md](CONTRIBUTING.md).
   - CLI: `dollhouse convert from-anthropic` / `to-anthropic`
   - Automatic format detection and metadata enrichment
   - 100% fidelity roundtrip conversion
-  - Comprehensive documentation in `docs/guides/SKILLS_CONVERTER.md`
+  - Comprehensive documentation in `docs/guides/skills-converter.md`
 
 - **DollhouseMCP Primacy Messaging**
   - README section establishing timeline (July 2025 vs October 2025)
@@ -1258,7 +1256,7 @@ The initial implementation incorrectly used lowercase for `mcpName`, causing a v
     - Use `DOLLHOUSE_TELEMETRY_NO_REMOTE=true` to force local-only even when telemetry is enabled
     - Set `DOLLHOUSE_TELEMETRY=false` (or leave it unset) to disable everything
   - GDPR compliant - fully opt-in by design
-  - See [docs/privacy/OPERATIONAL_TELEMETRY.md](docs/privacy/OPERATIONAL_TELEMETRY.md) for complete privacy policy
+  - See [docs/guides/telemetry.md](docs/guides/telemetry.md) for complete privacy policy
   - Future incentive program planned for community contributors
 
 - **MCP Resources Support** (#1360) - Future-proof implementation of MCP Resources protocol
@@ -1833,7 +1831,7 @@ For the complete license text, see [LICENSE](LICENSE).
 
 If you have questions about the license or what you can do with DollhouseMCP:
 
-- **Documentation**: [License FAQ](../LICENSE)
+- **Documentation**: [License](LICENSE)
 - **GitHub Issue**: Open an issue with the `license` label
 - **Discussions**: Ask in [GitHub Discussions](https://github.com/DollhouseMCP/mcp-server/discussions)
 

@@ -586,6 +586,39 @@ describe('FileConfirmationStore', () => {
 
       expect(store2.getCliApproval(CLI_RETAINED)?.toolInputDetail).toBeUndefined();
     });
+
+    describe.each([
+      ['digest', { toolInputDigest: { command: 'npm test' }, toolInputHash: 'static:hash' }],
+      ['legacy toolInput', { toolInput: { command: 'npm test' } }],
+    ] as const)('restored entry_point in the %s branch', (_branch, shape) => {
+      const restore = async (entryPoint: string) => {
+        const persisted = {
+          version: 1, sessionId: TEST_SESSION_ID, lastUpdated: new Date().toISOString(), confirmations: [],
+          cliApprovals: [['cli-entry', {
+            requestId: 'cli-entry', toolName: 'Bash', ...shape, entry_point: entryPoint,
+            riskLevel: 'moderate', riskScore: 40, irreversible: false, requestedAt: new Date().toISOString(),
+            consumed: false, scope: 'single', denyReason: 'test',
+          }]],
+          cliSessionApprovals: [], permissionPromptActive: false,
+        };
+        const store2 = new FileConfirmationStore(
+          createMockFileOps({ readFileResult: JSON.stringify(persisted) }), TEST_STATE_DIR, TEST_SESSION_ID, auditResolver);
+        await store2.initialize();
+        const restored = store2.getCliApproval('cli-entry');
+        expect(restored?.toolName).toBe('Bash');
+        return restored;
+      };
+
+      it.each(['discrete_tool', 'legacy_unknown_entry'])('drops the removed or unknown entry point %s', async entryPoint => {
+        const restored = await restore(entryPoint);
+        expect(restored?.entry_point).toBeUndefined();
+        expect(restored).not.toHaveProperty('entry_point');
+      });
+
+      it.each(['mcp_aql_execute', 'mcp_aql', 'promoted_tool', 'legacy_tool_args'])('keeps the supported entry point %s', async entryPoint => {
+        expect((await restore(entryPoint))?.entry_point).toBe(entryPoint);
+      });
+    });
   });
 });
 

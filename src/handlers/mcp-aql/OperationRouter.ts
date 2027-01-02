@@ -1,18 +1,27 @@
 /**
  * Operation Router for MCP-AQL
  *
- * Maps MCP operations to CRUD endpoints (CREATE, READ, UPDATE, DELETE)
+ * Maps MCP operations to CRUDE endpoints (CREATE, READ, UPDATE, DELETE, EXECUTE)
  * and their corresponding handler implementations.
  *
  * This routing table enables the unified MCP-AQL endpoint to dispatch
  * operations to the appropriate handlers based on their semantic meaning.
  */
 
+// Hook risk follows requested changes. Incidental cache, metrics and audit maintenance do not count.
+const readOnlyConfigActions = new Set(['get', 'export', 'wizard']);
+
+/** Only known reads are safe. A new setting or action must not silently bypass approval. */
+export function isConfigRead(operation: string, params: Record<string, unknown> = {}): boolean {
+  if (operation === 'portfolio_config') return Object.keys(params).length === 0;
+  return operation === 'dollhouse_config' && typeof params.action === 'string' && readOnlyConfigActions.has(params.action);
+}
+
 export type CRUDEndpoint = 'CREATE' | 'READ' | 'UPDATE' | 'DELETE' | 'EXECUTE';
 
 /**
  * Handler reference in dot notation format: "Module.method"
- * Examples: "ElementCRUD.create", "Memory.addEntry", "Agent.execute"
+ * Examples: "ElementCRUD.create", "Memory.addEntry", "Execute.execute"
  *
  * The format is resolved by MCPAQLHandler to actual manager method calls.
  * @see src/handlers/mcp-aql/MCPAQLHandler.ts for resolution logic
@@ -38,15 +47,11 @@ export interface OperationRoute {
 /**
  * Complete mapping of MCP operations to their CRUDE endpoints and handlers.
  *
- * Endpoint semantics (CRUDE = CRUD + Execute):
- * - CREATE: Operations that create new state (readOnly: false, destructive: false)
- * - READ: Operations that only read existing state (readOnly: true, destructive: false)
- * - UPDATE: Operations that modify existing state (readOnly: false, destructive: true)
- * - DELETE: Operations that remove state (readOnly: false, destructive: true)
- * - EXECUTE: Operations for runtime execution lifecycle (readOnly: false, destructive: false, stateful: true)
+ * Endpoint names group operations for routing. See ENDPOINT_SAFETY in types.ts
+ * for published hints. All five endpoints can change or overwrite state.
  */
 export const OPERATION_ROUTES: Record<string, OperationRoute> = {
-  // ===== CREATE endpoint (readOnly: false, destructive: false) =====
+  // ===== CREATE endpoint =====
   create_element: {
     endpoint: 'CREATE',
     handler: 'ElementCRUD.create',
@@ -183,7 +188,7 @@ export const OPERATION_ROUTES: Record<string, OperationRoute> = {
     description: 'Safe-trigger the full danger zone verification pipeline for testing purposes',
   },
 
-  // ===== READ endpoint (readOnly: true, destructive: false) =====
+  // ===== READ endpoint =====
   // Unified search operation (Issue #243)
   search: {
     endpoint: 'READ',
@@ -251,7 +256,7 @@ export const OPERATION_ROUTES: Record<string, OperationRoute> = {
     description: 'Get a high-level map of all server capabilities grouped by user intent',
   },
 
-  // ===== UPDATE endpoint (readOnly: false, destructive: true) =====
+  // ===== UPDATE endpoint =====
   edit_element: {
     endpoint: 'UPDATE',
     handler: 'ElementCRUD.edit',
@@ -263,7 +268,7 @@ export const OPERATION_ROUTES: Record<string, OperationRoute> = {
     description: 'Upgrade element from v1 single-body to v2 dual-field format (instructions + content)',
   },
 
-  // ===== DELETE endpoint (readOnly: false, destructive: true) =====
+  // ===== DELETE endpoint =====
   delete_element: {
     endpoint: 'DELETE',
     handler: 'ElementCRUD.delete',
@@ -524,7 +529,7 @@ export function getRoute(operation: string, routes: Readonly<Record<string, Oper
 /**
  * Get all operations that map to a specific CRUD endpoint.
  *
- * @param endpoint - The CRUD endpoint ('CREATE', 'READ', 'UPDATE', 'DELETE')
+ * @param endpoint - The CRUDE endpoint ('CREATE', 'READ', 'UPDATE', 'DELETE', 'EXECUTE')
  * @returns Array of operation names that map to this endpoint
  *
  * @example

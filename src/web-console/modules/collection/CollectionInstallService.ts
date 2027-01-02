@@ -121,7 +121,7 @@ export class CollectionInstallService {
 
     try {
       store.assertOperationBinding?.();
-      const record = await store.create({ writeIntent: 'authoring',
+      const record = await store.create({ writeIntent: 'import',
         userId: auth.userId,
         type,
         name: validated.name,

@@ -12,8 +12,7 @@ export const MAX_COMPACT_BYTES = 4096;
 // The installed hook and the server share a closed vocabulary. A signed reply
 // can identify active elements but must never carry free-form transcript text.
 export const COMPACT_TEXT = Object.freeze({
-  mcpaql: 'Recover instructions with { operation: "get_active_elements", params: { include_instructions: true } }.',
-  discrete: 'Recover instructions with get_active_elements({ include_instructions: true }).',
+  instructions: 'Recover instructions with { operation: "get_active_elements", params: { include_instructions: true } }.',
   restricted: 'Summary only. Expanded instruction recovery is restricted by policy.',
   empty: 'No active elements in the permitted scope.',
   omitted: '[Active element list truncated]',

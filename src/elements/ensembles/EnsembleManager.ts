@@ -35,8 +35,7 @@ import { isValidCondition } from './conditionEvaluator.js';
 import type { ElementValidationResult } from '../../types/elements/IElement.js';
 import { ElementType } from '../../portfolio/types.js';
 import { toSingularLabel } from '../../utils/elementTypeNormalization.js';
-import type { ElementManagerDeps } from '../base/BaseElementManager.js';
-import { BaseElementManager } from '../base/BaseElementManager.js';
+import { BaseElementManager, type DefinitionIntent, type ElementManagerDeps } from '../base/BaseElementManager.js';
 import { SecurityMonitor } from '../../security/securityMonitor.js';
 import { logger } from '../../utils/logger.js';
 import {
@@ -800,7 +799,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
    * @param metadata - Partial metadata for the ensemble
    * @returns Promise resolving to new Ensemble instance
    */
-  async create(metadata: Partial<EnsembleMetadata> & { instructions?: string; content?: string }): Promise<Ensemble> {
+  async create(metadata: Partial<EnsembleMetadata> & { instructions?: string; content?: string }, intent?: DefinitionIntent): Promise<Ensemble> {
     // Use specialized validator for input validation
     // Note: element_type resolution is handled by the handler layer before calling create().
     // Elements should already have element_type set when they arrive here.
@@ -813,7 +812,7 @@ export class EnsembleManager extends BaseElementManager<Ensemble> {
       resourceLimits,
       allowNested: metadata.allowNested,
       maxNestingDepth: metadata.maxNestingDepth
-    });
+    }, intent);
 
     if (!validationResult.isValid) {
       throw new Error(`Validation failed: ${validationResult.errors.join(', ')}`);

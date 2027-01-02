@@ -1,3 +1,5 @@
+import { formatOperationCall } from '../../../src/utils/operationCall.js';
+import { env } from '../../../src/config/env.js';
 import { generateCompactRecovery, generatePrescriptiveDigest, ActiveElementSummary } from '../../../src/server/PrescriptiveDigest.js';
 
 describe('PrescriptiveDigest', () => {
@@ -6,20 +8,51 @@ describe('PrescriptiveDigest', () => {
     const manifest = { elements: [element], truncated: false };
 
     it('uses all policy contributors without injecting their names or actions', () => {
-      const current = generateCompactRecovery(manifest, [], 'discrete');
-      expect(current.additionalContext).toContain('get_active_elements({ include_instructions: true })');
+      const current = generateCompactRecovery(manifest, []);
+      expect(current.additionalContext).toContain('{ operation: "get_active_elements", params: { include_instructions: true } }');
       const restricted = generateCompactRecovery(manifest, [{
         type: 'agent', name: 'inactive-contributor',
         metadata: { gatekeeper: { externalRestrictions: { description: 'private', allowPatterns: ['Read:*'] } } },
-      }], 'discrete');
+      }]);
       expect(restricted.policyRevision).not.toBe(current.policyRevision);
       expect(restricted.additionalContext).toContain('Summary only');
       expect(restricted.additionalContext).not.toMatch(/include_instructions|inactive-contributor|deactivate_element|private/);
     });
 
+    it.each(['crude', 'single'])('checks the selected endpoint and carried rules in %s mode', mode => {
+      const settings = env as unknown as Record<string, unknown>;
+      const original = settings.MCP_AQL_ENDPOINT_MODE;
+      try {
+        settings.MCP_AQL_ENDPOINT_MODE = mode;
+        const endpoint = mode === 'single' ? 'mcp_aql' : 'mcp_aql_read';
+        const active = formatOperationCall('get_active_elements');
+        const expanded = formatOperationCall('get_active_elements', { include_instructions: true });
+        const deactivate = formatOperationCall('deactivate_element', { element_type: '<type>', element_name: '<name>' });
+        expect(generateCompactRecovery(manifest, []).additionalContext).toContain(expanded);
+        const digest = generatePrescriptiveDigest([{
+          type: 'skill', name: 'guard', metadata: { gatekeeper: { externalRestrictions: {
+            description: 'Guard', allowPatterns: ['Read:*'],
+          } } },
+        }]);
+        expect(digest).toContain(`On ${endpoint} send ${active}`);
+        expect(digest).toContain(deactivate);
+        expect(digest).not.toContain('include_instructions');
+        const recover = (tool: string) => generateCompactRecovery(manifest, [{
+          type: 'skill', name: 'guard', metadata: { gatekeeper: { externalRestrictions: {
+            description: 'Guard', denyPatterns: ['mcp__dollhousemcp__' + tool],
+          } } },
+        }]).additionalContext;
+        expect(recover(endpoint)).toContain('Summary only');
+        expect(recover(mode === 'single' ? 'mcp_aql_read' : 'mcp_aql')).toContain('include_instructions: true');
+        expect(recover('get_active_elements')).toContain('Summary only');
+      } finally {
+        settings.MCP_AQL_ENDPOINT_MODE = original;
+      }
+    });
+
     it('bounds complete entries and reserves the directive and revision', () => {
       const elements = Array.from({ length: 64 }, (_, i) => ({ ...element, id: 'a-'.repeat(100) + i }));
-      const { additionalContext, policyRevision } = generateCompactRecovery({ elements, truncated: false }, [], 'mcpaql');
+      const { additionalContext, policyRevision } = generateCompactRecovery({ elements, truncated: false }, []);
       expect(additionalContext).toContain('list truncated');
       expect(additionalContext).toContain(policyRevision);
       expect(additionalContext).toContain('include_instructions: true');
@@ -31,7 +64,7 @@ describe('PrescriptiveDigest', () => {
       { id: 'ghp_' + 'X'.repeat(36) }, { id: 'dhh1_' + 'x'.repeat(43) },
       { version: '1.0.0\nunsafe' }, { type: 'skill\nunsafe' },
     ])('rejects unsafe metadata', fields => {
-      expect(() => generateCompactRecovery({ ...manifest, elements: [{ ...element, ...fields }] }, [], 'mcpaql')).toThrow('Unsafe recovery identity');
+      expect(() => generateCompactRecovery({ ...manifest, elements: [{ ...element, ...fields }] }, [])).toThrow('Unsafe recovery identity');
     });
   });
 
@@ -83,11 +116,6 @@ describe('PrescriptiveDigest', () => {
       expect(digest).toContain('include_instructions: true');
       expect(digest.length).toBeLessThanOrEqual(330);
       expect(elements[0].type).toBe('skill');
-    });
-
-    it('uses the direct argument for discrete tools', () => {
-      const digest = generatePrescriptiveDigest([{ type: 'ensemble', name: 'team' }], 'discrete');
-      expect(digest).toContain('get_active_elements({ include_instructions: true })');
     });
 
     it('should handle all element types', () => {

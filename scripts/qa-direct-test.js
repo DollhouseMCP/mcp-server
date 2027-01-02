@@ -16,7 +16,9 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import {
   QA_MODE_CONTRACTS,
   createIsolatedQaEnvironment,
+  forEachSequentially,
   timestampForFilename,
+  validateExpectedRefusal,
   validateToolCallResult,
   validateToolSurface,
   withTimeout,
@@ -135,11 +137,35 @@ async function runMode(contract) {
     });
     console.log(`  ${surface.success ? 'PASS' : 'FAIL'} tools/list (${surface.names.length} tools)`);
 
-    for (const call of contract.calls) {
+    await forEachSequentially(contract.calls, async (call) => {
       const result = await runCall(client, call);
       tests.push(result);
       console.log(`  ${result.success ? 'PASS' : 'FAIL'} ${call.label}`);
-    }
+    });
+
+    await forEachSequentially(contract.refusals, async (call) => {
+      const refusalStartedAt = Date.now();
+      let outcome;
+      try {
+        const result = await withTimeout(
+          client.callTool({ name: call.tool, arguments: call.arguments }),
+          TOOL_CALL_TIMEOUT_MS,
+          `${call.tool} refusal call`,
+        );
+        outcome = { kind: 'resolved', result };
+      } catch (error) {
+        outcome = { kind: 'rejected', error };
+      }
+      const validation = validateExpectedRefusal(call, outcome);
+      tests.push({
+        test: `tools/call refused: ${call.label}`,
+        tool: call.tool,
+        success: validation.success,
+        error: validation.error,
+        duration_ms: elapsed(refusalStartedAt),
+      });
+      console.log(`  ${validation.success ? 'PASS' : 'FAIL'} refused: ${call.label}`);
+    });
   } catch (error) {
     tests.push({
       test: 'connect and initialize MCP session',
@@ -200,9 +226,9 @@ export async function runDirectQa() {
   const modeResults = [];
 
   console.log('Starting direct MCP SDK mode-matrix QA');
-  for (const contract of QA_MODE_CONTRACTS) {
+  await forEachSequentially(QA_MODE_CONTRACTS, async (contract) => {
     modeResults.push(await runMode(contract));
-  }
+  });
 
   const { report, reportPath } = await writeReport(modeResults, startedAt);
   console.log(`\nDirect QA: ${report.summary.successful_tests}/${report.summary.total_tests} checks passed`);

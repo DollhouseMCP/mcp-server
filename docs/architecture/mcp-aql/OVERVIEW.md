@@ -8,8 +8,7 @@ applies_to: PR #292 (MCP-AQL Single Endpoint)
 
 > **MCP-AQL** (Model Context Protocol - Agent Query Language) is a unified interface
 > that consolidates 50+ discrete MCP tools into 5 CRUDE endpoints (Create, Read,
-> Update, Delete, Execute), providing ~96% token reduction while maintaining full
-> functionality.
+> Update, Delete, Execute) while maintaining full functionality.
 
 ## Table of Contents
 
@@ -78,28 +77,17 @@ graph TB
 
 MCP-AQL extends traditional CRUD with an **EXECUTE** endpoint, creating the CRUDE pattern:
 
-| Endpoint | Safety | Description | Example Operations |
+| Endpoint | Effect | Description | Example Operations |
 |----------|--------|-------------|-------------------|
-| **CREATE** | Non-destructive | Additive operations that create new state | `create_element`, `import_element`, `activate_element` |
-| **READ** | Read-only | Safe operations that query state | `list_elements`, `get_element`, `search`, `introspect` |
+| **CREATE** | Creates or replaces data | Mirror pulls can delete local elements | `create_element`, `import_element`, `record_execution_step` |
+| **READ** | Queries and activation | Read or activate elements and manage configuration | `list_elements`, `get_element`, `activate_element`, `get_execution_state` |
 | **UPDATE** | Modifying | Operations that modify existing state | `edit_element` |
 | **DELETE** | Destructive | Operations that remove state | `delete_element`, `clear` |
-| **EXECUTE** | Stateful | Runtime lifecycle operations | `execute_agent`, `get_execution_state`, `complete_execution` |
+| **EXECUTE** | Stateful | Runtime lifecycle operations | `execute_agent`, `continue_execution`, `complete_execution` |
 
 ### Permission Flags
 
-Each endpoint has defined permission characteristics:
-
-```typescript
-// From src/handlers/mcp-aql/Gatekeeper.ts:67-73
-private static readonly ENDPOINT_PERMISSIONS: Record<CRUDEndpoint, EndpointPermissions> = {
-  CREATE: { readOnly: false, destructive: false },
-  READ: { readOnly: true, destructive: false },
-  UPDATE: { readOnly: false, destructive: true },
-  DELETE: { readOnly: false, destructive: true },
-  EXECUTE: { readOnly: false, destructive: true },  // Potentially destructive
-};
-```
+The server publishes `readOnlyHint: false` and `destructiveHint: true` for all five tools and the unified tool. The source is `ENDPOINT_SAFETY` in `src/handlers/mcp-aql/types.ts`. These hints cover all operations on a tool. Even READ can change session state through activation or overwrite settings through `dollhouse_config`.
 
 ### Why CRUDE not CRUD?
 
@@ -110,33 +98,35 @@ The EXECUTE endpoint was added because agent execution operations:
 
 ```mermaid
 graph LR
-    subgraph "CRUD (Element Definitions)"
-        C[Create]
-        R[Read]
-        U[Update]
-        D[Delete]
-    end
-
-    subgraph "EXECUTE (Runtime Lifecycle)"
-        E1[execute_agent]
-        E2[get_execution_state]
+    subgraph CREATE
+        C[create_element]
         E3[record_execution_step]
+    end
+    subgraph READ
+        A[activate_element]
+        E2[get_execution_state]
+    end
+    subgraph EXECUTE
+        E1[execute_agent]
         E4[complete_execution]
         E5[continue_execution]
     end
 
-    C --> E1
+    C --> A
+    A --> E1
     E1 --> E2
     E2 --> E3
     E3 --> E4
     E3 --> E5
 ```
 
+A typical agent run touches three endpoints. If the agent does not exist yet, create it with `create_element` (create). Activating it first with `activate_element` (read) is optional, and an existing agent can be started by name. Start it with `execute_agent` (execute). While it runs, record each step with `record_execution_step` (create) and read progress with `get_execution_state` (read). Finish with `complete_execution` or `abort_execution` (execute).
+
 ---
 
 ## Endpoint Modes
 
-MCP-AQL supports two operational modes, configurable via `MCP_INTERFACE_MODE`:
+MCP-AQL supports two operational modes, configurable via `MCP_AQL_ENDPOINT_MODE`:
 
 ### CRUDE Mode (Default)
 
@@ -155,8 +145,6 @@ mcp_aql_execute - EXECUTE operations
 - Endpoint-level permission control
 - Client can choose which endpoints to expose
 
-**Token Cost:** ~4,314 tokens for tool registration
-
 ### Single Mode
 
 Exposes 1 unified endpoint that routes internally:
@@ -166,11 +154,9 @@ mcp_aql - All operations through single entry point
 ```
 
 **Advantages:**
-- Minimal token footprint (~1,100 tokens)
+- Minimal token footprint (see [Token Efficiency](#token-efficiency))
 - Simpler client integration
 - Server-side routing enforcement
-
-**Token Cost:** ~1,100 tokens for tool registration
 
 ```mermaid
 graph TB
@@ -199,15 +185,14 @@ graph TB
 
 ## Token Efficiency
 
-### Token Reduction Analysis
+### Tool definition size
 
-Empirical measurements from Claude Code MCP tool listing:
+The size of the tool definitions in each mode, measured with the `cl100k_base` tokenizer. A client's own accounting may differ:
 
-| Configuration | Tool Registrations | Measured Tokens | Reduction |
-|--------------|-------------------|-----------------|-----------|
-| Discrete Tools | 42 | **~29,592** | — |
-| CRUDE Mode | 5 endpoints | **~4,314** | 85% |
-| Single Mode | 1 endpoint | **~1,100** | 96% |
+| Configuration | Tool Registrations | Measured Tokens |
+|--------------|-------------------|-----------------|
+| CRUDE Mode | 5 endpoints | **about 4,600** |
+| Single Mode | 1 endpoint | **about 900** |
 
 ### How LLMs Discover Operations
 
@@ -341,15 +326,15 @@ sequenceDiagram
 
 ### Batch Request Flow
 
-MCP-AQL supports batch operations for executing multiple operations in a single request:
+A batch sends several operations in one request. The operations run in the order you list them, and every operation must belong to the endpoint that receives the batch. A batch can hold up to 50 operations. Single mode does not accept a batch, so send each operation there as its own request.
+
+The example below creates two elements through `mcp_aql_create`.
 
 ```typescript
-// Batch request format
-{
+mcp_aql_create {
   operations: [
-    { operation: "create_element", params: { ... } },
-    { operation: "create_element", params: { ... } },
-    { operation: "activate_element", params: { ... } }
+    { operation: "create_element", element_type: "persona", params: { element_name: "Editor", description: "Writing assistant", instructions: "Help revise drafts." } },
+    { operation: "create_element", element_type: "skill", params: { element_name: "Proofread", description: "Review drafts", content: "Check spelling and grammar." } }
   ]
 }
 
@@ -358,11 +343,18 @@ MCP-AQL supports batch operations for executing multiple operations in a single 
   success: true,
   results: [
     { index: 0, operation: "create_element", result: { success: true, data: ... } },
-    { index: 1, operation: "create_element", result: { success: true, data: ... } },
-    { index: 2, operation: "activate_element", result: { success: true, data: ... } }
+    { index: 1, operation: "create_element", result: { success: true, data: ... } }
   ],
-  summary: { total: 3, succeeded: 3, failed: 0 }
+  summary: { total: 2, succeeded: 2, failed: 0 }
 }
+```
+
+A batch has no rollback, and `success: true` at the top level does not mean every operation worked. Check each indexed result and the succeeded and failed totals. A batch that mixes endpoints can partly succeed: the server runs the operations that match and reports the others as failed. The server rejects a batch that is too large or that contains an `integration_request` or an integration management write.
+
+Activating the persona is a read-endpoint operation, so it is a separate request:
+
+```typescript
+mcp_aql_read { operation: "activate_element", element_type: "persona", params: { element_name: "Editor" } }
 ```
 
 ---

@@ -1,30 +1,27 @@
-import { INTEGRATION_MANAGEMENT_OPERATIONS, isIntegrationManagementOperation } from './IntegrationManagementOperations.js';
+import { integrationEndpoint } from './IntegrationManagementOperations.js';
 import { OPERATION_ROUTES, getRoute, type CRUDEndpoint, type OperationRoute } from './OperationRouter.js';
 import { ALL_OPERATION_SCHEMAS, getOperationSchema, type OperationDef, type ParamSchema, type ParamType } from './OperationSchema.js';
 import { getIntegrationTools, getIntegrationReadTools, getIntegrationManagementTools } from '../../server/tools/IntegrationTools.js';
-import type { ToolHandler } from '../types/ToolTypes.js';
+import type { IntegrationInvocationContext } from '../../security/IntegrationEntryPoint.js';
 import type { AuthorizedIntegrationGateway, AuthorizedIntegrationOperationCatalog } from '../../web-console/modules/integrations/AuthorizedIntegrationGateway.js';
 
-const INTEGRATION_READ_NAMES: Readonly<Record<string, string>> = {
-  list_operations: 'list_integration_operations',
-  describe_operation: 'describe_integration_operation',
-};
+export type IntegrationOperationHandler = (args: unknown, context: IntegrationInvocationContext) => Promise<any>;
 
 /** A fixed operation set for one handler. Shared route/schema tables stay unchanged. */
 export class OperationRegistry {
   readonly routes: Readonly<Record<string, OperationRoute>>;
   readonly schemas: Readonly<Record<string, OperationDef>>;
-  private readonly integrationHandlers = new Map<string, ToolHandler>();
+  private readonly integrationHandlers = new Map<string, IntegrationOperationHandler>();
 
   constructor(catalog?: AuthorizedIntegrationOperationCatalog, gateway?: AuthorizedIntegrationGateway) {
     const routes = { ...OPERATION_ROUTES };
     const schemas = { ...ALL_OPERATION_SCHEMAS };
     const tools = [
       ...(catalog ? [...getIntegrationReadTools(catalog), ...getIntegrationManagementTools(catalog, this)] : []),
-      ...(gateway ? getIntegrationTools(gateway, undefined, false) : []),
+      ...(gateway ? getIntegrationTools(gateway) : []),
     ];
     for (const { tool, handler } of tools) {
-      const name = INTEGRATION_READ_NAMES[tool.name] ?? tool.name;
+      const name = tool.name;
       const endpoint = integrationEndpoint(name);
       const description = tool.description ?? name;
       const params: ParamSchema = {};
@@ -55,7 +52,7 @@ export class OperationRegistry {
     return this.integrationHandlers.has(operation) ? this.getSchema(operation) : getOperationSchema(operation);
   }
 
-  getIntegrationHandler(operation: string): ToolHandler | undefined {
+  getIntegrationHandler(operation: string): IntegrationOperationHandler | undefined {
     return this.integrationHandlers.get(operation);
   }
 
@@ -65,9 +62,3 @@ export class OperationRegistry {
 }
 
 export const BASE_OPERATION_REGISTRY = new OperationRegistry();
-
-function integrationEndpoint(name: string): CRUDEndpoint {
-  if (name === 'integration_request') return 'EXECUTE';
-  if (isIntegrationManagementOperation(name)) return INTEGRATION_MANAGEMENT_OPERATIONS[name].endpoint;
-  return 'READ';
-}

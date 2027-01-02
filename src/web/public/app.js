@@ -77,7 +77,7 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
   const GITHUB_BASE = `https://github.com/${REPO}/blob/${BRANCH}`;
 
   // ── Constants ──────────────────────────────────────────────────────────────
-  const BRANCH_CHECK_CONCURRENCY = 8;   // max parallel HEAD requests
+
   const SEARCH_DEBOUNCE_MS       = 150; // ms delay before search fires
   const PORTFOLIO_MAX_DEPTH      = 3;   // max directory recursion depth
   const FILE_READ_CONCURRENCY    = 20;  // parallel file reads for portfolio loading
@@ -208,29 +208,6 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
         timestamp: new Date().toISOString(),
       });
     }
-  }
-
-  // ── Branch availability check ──────────────────────────────────────────────
-
-  async function checkBranchAvailability() {
-    // Probe each element's path; mark unavailable ones so the grid can show them dimmed.
-    // Uses HEAD requests in parallel, capped at 8 concurrent to avoid rate limits.
-    const CONCURRENCY = BRANCH_CHECK_CONCURRENCY;
-    const queue = allElements.filter(el => !el._local);
-    let dirty = false;
-
-    async function probe(el) {
-      try {
-        const res = await fetch(`${RAW_BASE}/${el.path}`, { method: 'HEAD' });
-        if (!res.ok) { el._unavailable = true; dirty = true; }
-      } catch { el._unavailable = true; dirty = true; }
-    }
-
-    while (queue.length) {
-      await Promise.all(queue.splice(0, CONCURRENCY).map(probe));
-    }
-
-    if (dirty) renderResults(); // re-render with unavailable badges applied
   }
 
   // ── Stats bar ──────────────────────────────────────────────────────────────
@@ -463,24 +440,21 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
 
     grid.innerHTML = pageItems.map((el, i) => {
       const idx = pageStart + i; // absolute index into filteredElements
-      const unavailable = el._unavailable;
       const compSummary = renderComponentSummary(el);
       return `
       <article
         class="element-card"
         data-index="${idx}"
         data-type="${escapeAttr(el.type)}"
-        ${unavailable ? 'data-unavailable=""' : ''}
         role="listitem button"
         tabindex="0"
-        aria-label="${unavailable ? 'Unavailable: ' : 'View '}${escapeHtml(el.name)}"
+        aria-label="View ${escapeHtml(el.name)}"
       >
         <div class="card-header">
           <h3 class="card-title">${escapeHtml(el.name)}</h3>
           <div class="card-badges">
             <span class="type-badge" data-type="${escapeAttr(el.type)}">${capitalize(el.type)}</span>
             ${el._local ? '<span class="source-badge">LOCAL</span>' : ''}
-            ${unavailable ? '<span class="unavailable-badge">unavailable</span>' : ''}
           </div>
           <span class="card-expand-icon" aria-hidden="true">▾</span>
         </div>
@@ -568,7 +542,7 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
       } else {
         btn.textContent = '…';
         fetch(`${RAW_BASE}/${el.path}`)
-          .then(r => r.ok ? r.text() : Promise.reject(r.status))
+          .then(r => r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`)))
           .then(content => { downloadFile(el.name, content); btn.textContent = prev; })
           .catch(() => { btn.textContent = '✗'; setTimeout(() => { btn.textContent = prev; }, 1500); });
       }
@@ -586,7 +560,7 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
       // Don't collapse when clicking inside expanded content
       if (e.target.closest('.card-inline-detail')) return;
       toggleInlineExpand(card, el).catch(reportActionError);
-    } else if (!card.dataset.unavailable) {
+    } else {
       openElementAt(idx);
     }
   }
@@ -820,14 +794,9 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
 
       if (element._content) {
         content = element._content;
-      } else if (element._local) {
-        const res = await DollhouseAuth.apiFetch(`/api/elements/${element.path}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        structured = data;
-        content = data.raw;
       } else {
-        const res = await DollhouseAuth.apiFetch(`/api/collection/content/${element.path}`);
+        const route = element._local ? 'elements' : 'collection/content';
+        const res = await DollhouseAuth.apiFetch(`/api/${route}/${element.path}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         structured = data;
@@ -1123,7 +1092,7 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
     'REMEMBER','NOTE','IMPORTANT','CRITICAL',
   ];
   const DIRECTIVE_PATTERN = new RegExp(
-    `^(${DIRECTIVE_KEYWORDS.join('|')})(\\s)`, 'i'
+    String.raw`^(${DIRECTIVE_KEYWORDS.join('|')})(\s)`, 'i'
   );
 
   function renderInstructions(text) {
@@ -1137,7 +1106,7 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
     // Detect directives in a single pass — cache match results
     const parsed = paragraphs.map(p => {
       const trimmed = p.trim();
-      const match = trimmed.match(DIRECTIVE_PATTERN);
+      const match = DIRECTIVE_PATTERN.exec(trimmed);
       return { trimmed, match };
     });
 
@@ -1319,10 +1288,9 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
       const enumValues = Array.isArray(d.enum) && d.enum.length
         ? `<div class="detail-param-enum">${d.enum.map(v => detailPill(v, 'pill-meta')).join(' ')}</div>`
         : '';
-      const defaultVal = d.default === undefined ? ''
-        : Array.isArray(d.default)
-          ? `<span class="detail-pill">default: ${escapeHtml(d.default.join(', '))}</span>`
-          : `<span class="detail-pill">default: ${escapeHtml(String(d.default))}</span>`;
+      const value = Array.isArray(d.default) ? d.default.join(', ') : d.default;
+      const defaultVal = value === undefined ? ''
+        : `<span class="detail-pill">default: ${escapeHtml(String(value))}</span>`;
       return `<div class="detail-param">
         <div class="detail-param-header">
           <span class="detail-param-name">${escapeHtml(name)}</span>
@@ -1589,7 +1557,7 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
     const isListView = grid.dataset.view === 'list';
     if (isListView) {
       toggleInlineExpand(card, el).catch(reportActionError);
-    } else if (!card.dataset.unavailable) {
+    } else {
       openElementAt(idx);
     }
   }
@@ -1650,21 +1618,16 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
       await navigator.clipboard.writeText(text);
       btn.textContent = 'Copied!';
     } catch {
-      // Fallback for non-https contexts
-      try {
-        const ta = Object.assign(document.createElement('textarea'), {
-          value: text,
-          style: 'position:fixed;opacity:0;top:-9999px'
-        });
-        document.body.appendChild(ta);
-        ta.select();
-        // NOSONAR - Intentional fallback for non-HTTPS contexts where Clipboard API is unavailable
-        document.execCommand('copy');
-        ta.remove();
-        btn.textContent = 'Copied!';
-      } catch {
-        btn.textContent = 'Copy failed';
-      }
+      // Without clipboard permission, leave the text selected for manual copy.
+      const field = document.createElement('textarea');
+      field.readOnly = true;
+      field.value = text;
+      field.setAttribute('aria-label', 'Select and copy element content');
+      field.addEventListener('blur', () => field.remove(), { once: true });
+      btn.after(field);
+      field.focus();
+      field.select();
+      btn.textContent = 'Ready to copy';
     }
     setTimeout(() => { btn.textContent = original; }, 2000);
   }
@@ -1792,7 +1755,7 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
     if (name.endsWith('.yaml') || name.endsWith('.yml') || (type === 'agent' && !content.trimStart().startsWith('---'))) {
       try {
         const fm = safeParseYaml(content) || {};
-        return { frontmatter: typeof fm === 'object' && fm !== null ? fm : {}, body: '' };
+        return { frontmatter: typeof fm === 'object' ? fm : {}, body: '' };
       } catch {
         return { frontmatter: {}, body: '' };
       }
@@ -1838,7 +1801,8 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
       fileEntries.sort((a, b) => b.path.localeCompare(a.path));
 
       // Read files in parallel batches; update UI every batch so progress is visible
-      for (let i = 0; i < fileEntries.length; i += FILE_READ_CONCURRENCY) {
+      async function readBatch(i) {
+        if (i >= fileEntries.length) return;
         const batch = fileEntries.slice(i, i + FILE_READ_CONCURRENCY);
         await Promise.all(batch.map(async ({ name, handle, path }) => {
           try {
@@ -1864,7 +1828,9 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
         allElements = [...collectionElements, ...localElements];
         if (btn) btn.textContent = `📁 Loading… (${localElements.length})`;
         try { applyFilters(); } catch { /* non-fatal */ }
+        return readBatch(i + FILE_READ_CONCURRENCY);
       }
+      await readBatch(0);
     } catch { /* subdir may not exist — skip silently */ }
   }
 
@@ -1889,10 +1855,11 @@ globalThis.DollhouseConsoleUI.clearBanner = function(bannerId) {
 
       localElements = [];
 
-      for (const [subdirName, type] of Object.entries(SINGULAR_TYPE)) {
+      await Object.entries(SINGULAR_TYPE).reduce(async (previous, [subdirName, type]) => {
+        await previous;
         const extensions = TYPE_EXTENSIONS[subdirName] || ['.md'];
-        await loadTypeDirectory(dirHandle, subdirName, type, extensions, btn);
-      }
+        return loadTypeDirectory(dirHandle, subdirName, type, extensions, btn);
+      }, Promise.resolve());
 
       finalizePortfolioUI(btn);
     } catch (err) {

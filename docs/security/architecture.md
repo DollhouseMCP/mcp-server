@@ -32,7 +32,7 @@ The remaining areas are rigorous implementations of established security practic
 
 ### Security Invariants
 
-1. **Session isolation**: Each MCP client connection gets a separate Gatekeeper session. Confirmations are in-memory only -- crash equals fresh session.
+1. **Session isolation**: Each MCP client connection gets a separate Gatekeeper session. Single-use confirmations stay in memory. A configured store can save and restore explicitly recorded session confirmations, and automatic confirmation creates no grant.
 2. **Fail-closed**: Unknown operations default to `CONFIRM_SINGLE_USE`. Safety evaluation failures pause the agent. Corrupt persistence files start fresh.
 3. **Non-elevatable destructive operations**: `delete_element`, `execute_agent`, `abort_execution`, and `clear` have `canBeElevated: false` -- no element policy can auto-approve them.
 4. **Verification codes never reach the LLM**: Display codes are shown via OS-native dialog and stripped before the directive is returned.
@@ -59,9 +59,9 @@ The `PermissionLevel` enum defines four access tiers:
 
 | Level | Behavior | Use Case |
 |-------|----------|----------|
-| `AUTO_APPROVE` | Immediate execution, no confirmation | Read operations, verification flows |
-| `CONFIRM_SESSION` | Confirm once, auto-approve for session | Create operations, execution lifecycle |
-| `CONFIRM_SINGLE_USE` | Confirm every instance | Delete, update, execute_agent |
+| `AUTO_APPROVE` | Approved without a confirmation step | Read operations, verification flows |
+| `CONFIRM_SESSION` | The server confirms the call itself. An approval recorded with `confirm_operation` can cover later calls to the same operation | Create operations, execution lifecycle |
+| `CONFIRM_SINGLE_USE` | The server confirms the call itself. An approval recorded with `confirm_operation` covers one matching call and is then used up | Delete, update, execute_agent |
 | `DENY` | Blocked entirely | Element policy violations, scope restrictions |
 
 ### 1.2 Enforcement Pipeline
@@ -70,9 +70,9 @@ The `Gatekeeper.enforce()` method processes each request through four layers:
 
 **Layer 1 -- Route Validation:** Verifies the operation exists in the routing table and is called via the correct CRUD endpoint. Calling `delete_element` via `mcp_aql_read` is a security violation.
 
-**Layer 2 -- Element Policy Resolution:** Evaluates active elements' `gatekeeper` metadata policies. Resolution order: deny (highest) > confirm > allow > route default. The `allowElementPolicyOverrides` config flag provides an operator kill switch to bypass this layer entirely.
+**Layer 2 -- Element Policy Resolution:** Evaluates active elements' `gatekeeper` metadata policies. Resolution order: a deny wins, then a blocking type restriction, then confirm, then an eligible allow, then the route default. The `allowElementPolicyOverrides` config flag provides an operator kill switch to bypass this layer entirely.
 
-**Layer 3 -- Session Confirmations:** Checks cached approvals from prior `confirm_operation` calls. `CONFIRM_SESSION` approvals persist for the connection lifetime. `CONFIRM_SINGLE_USE` approvals are consumed after one use (check-then-delete, safe due to Node.js single-threaded model).
+**Layer 3 -- Session Confirmations:** Checks approvals saved by earlier `confirm_operation` calls. A saved `CONFIRM_SESSION` approval can cover later calls, including calls with other arguments, until it is evicted or revoked. A `CONFIRM_SINGLE_USE` approval covers one matching action (the same operation, type and arguments) and is consumed by it, even if the call then fails (check-then-delete, safe due to Node.js single-threaded model). A configured store can save and restore session-level approvals. Single-use approvals are not persisted.
 
 **Layer 4 -- Default Policy:** Falls back to the operation's default permission level derived from its endpoint routing or explicit override.
 
@@ -80,16 +80,18 @@ The `Gatekeeper.enforce()` method processes each request through four layers:
 
 Default permission levels are derived from the operation's CRUD endpoint:
 
-| Endpoint | Default Level | Rationale |
-|----------|---------------|-----------|
-| `READ` | `AUTO_APPROVE` | Read-only, no side effects |
-| `CREATE` | `CONFIRM_SESSION` | Additive, safe once approved |
-| `UPDATE` | `CONFIRM_SINGLE_USE` | Modifies existing data |
-| `DELETE` | `CONFIRM_SINGLE_USE` | Destructive |
-| `EXECUTE` | `CONFIRM_SINGLE_USE` | Unpredictable side effects |
+| Endpoint | Level | Default behavior |
+|----------|-------|------------------|
+| `mcp_aql_read` | `AUTO_APPROVE` | No confirmation needed |
+| `mcp_aql_create` | `CONFIRM_SESSION` | Confirmed by the server, no prompt |
+| `mcp_aql_update` | `CONFIRM_SINGLE_USE` | Confirmed by the server, no prompt |
+| `mcp_aql_delete` | `CONFIRM_SINGLE_USE` | Confirmed by the server, no prompt |
+| `mcp_aql_execute` | `CONFIRM_SINGLE_USE` | Confirmed by the server, no prompt |
+
+By default the server supplies the confirmation for these four endpoints, waits for no one, and saves nothing for later calls. A few operations have their own setting. The server's other checks and the client's prompts still apply.
 
 Operations that deviate from their endpoint default are listed in `OPERATION_POLICY_OVERRIDES` (in `OperationPolicies.ts`). Examples:
-- `confirm_operation` and `verify_challenge` are on EXECUTE/CREATE but override to `AUTO_APPROVE` to prevent infinite confirmation loops.
+- `confirm_operation` and `verify_challenge` are on EXECUTE/CREATE but override to `AUTO_APPROVE`, so that confirming an operation does not itself require confirmation.
 - `delete_element` matches its endpoint default but sets `canBeElevated: false`.
 - `execute_agent` is `CONFIRM_SINGLE_USE` with `canBeElevated: false` -- no element can auto-approve agent execution.
 
@@ -126,9 +128,13 @@ Policy resolution across multiple active elements:
 - **Allow overrides route default**: An element can elevate an operation from `CONFIRM_SESSION` to `AUTO_APPROVE`, but only if `canBeElevated` is true.
 - **Scope restrictions**: Operations can be limited to specific element types via `allowedTypes`/`blockedTypes`.
 
-### 1.5 Nuclear Sandbox
+### 1.5 Blocking explicit confirmation
 
-When an element places `confirm_operation` in its `deny` list, it creates a "nuclear sandbox" -- the human-in-the-loop confirmation path is itself blocked, preventing any confirmation from being recorded. This effectively locks the session to read-only operations for any operation that requires confirmation. The `findConfirmDenyingElement()` function detects this state.
+When an element lists `confirm_operation` in `deny`, the server refuses direct calls to that operation while the element is active. A direct call is a `confirm_operation` request that a client sends itself. The server's own automatic confirmation does not use it, so ordinary calls still follow their own rules, and approvals already saved are not erased.
+
+Two things are lost while the denial is in place. A client cannot record an approval, which also stops it from clearing matching recent agent blocks through that call. And the one-time local override for denied `list_elements`, `search_elements` and `query_elements` requests (see [Local one-time policy overrides](#local-one-time-policy-overrides)) is unavailable. If you are authorized, you can still deactivate the denying element, and `release_deadlock` still works after verification.
+
+The `findConfirmDenyingElement()` function detects this state. It returns the name and type of the first matching element, and the server names that element in the error it returns for the refused call. The function sends no notification by itself.
 
 ### 1.6 Agent Tool Policy Translation
 
@@ -164,7 +170,7 @@ The grant binds to the session, actor, portfolio target, exact parameters, and e
 | `strictness` | `STANDARD` | Verification strictness level (MINIMAL/STANDARD/ELEVATED/MAXIMUM) |
 | `verificationTimeoutMs` | 60000 | Timeout for verification prompts |
 | `enableAuditLogging` | `true` | Whether decisions are logged to SecurityMonitor |
-| `maxSessionConfirmations` | 100 | LRU cap for cached confirmations |
+| `maxSessionConfirmations` | 100 | Cap on saved session confirmations. At capacity, the earliest saved entry is evicted first, and reading an entry does not refresh its place |
 | `allowElementPolicyOverrides` | `true` | Operator kill switch for element policy layer |
 | `requireDangerZoneVerification` | `true` | Whether danger zone operations need extra verification |
 
@@ -173,7 +179,7 @@ The grant binds to the session, actor, portfolio target, exact parameters, and e
 Certain operations must never be gated by element policies to prevent cascading confirmation loops. Two related sets enforce this:
 
 - **Ungatable operations** (`verify_challenge`, `approve_cli_permission`, `permission_prompt`): Stripped from all element policy lists (allow, confirm, deny) during deserialization by `sanitizeGatekeeperPolicy()`.
-- **Gatekeeper infrastructure operations** (ungatable + `confirm_operation`): Skip Layer 2 (element policy resolution) during `enforce()` via the `skipElementPolicies` flag. `confirm_operation` is preserved in deny lists because it enables the nuclear sandbox pattern.
+- **Gatekeeper infrastructure operations** (ungatable + `confirm_operation`): Skip Layer 2 (element policy resolution) during `enforce()` via the `skipElementPolicies` flag. `confirm_operation` is preserved in deny lists. See 1.5 for the effect of denying it.
 
 ---
 
@@ -467,13 +473,36 @@ For Bash rules, `*` and `?` can span literal line breaks inside simple single- o
 
 ### 6.6 Gatekeeper-Essential Operations
 
-The `permission_prompt` handler exempts `confirm_operation`, `verify_challenge`, `permission_prompt`, `introspect`, `approve_cli_permission`, and read-only state operations from element deny patterns. It also exempts the default `get_active_elements` summary. Requests with `include_instructions: true` remain subject to CLI restrictions. Gatekeeper applies element type restrictions to expanded members and unfiltered instruction reads.
+For a standalone call on a configured Dollhouse MCP server, the permission hook treats these operations as essential and normally skips active elements’ external tool rules:
 
-If an external allowlist omits the Dollhouse READ tool, send separate requests to the configured Dollhouse server. Use `get_active_elements` without instructions to find the active name and type. The parameterless `get_effective_cli_policies` and `get_permission_authority` calls can help diagnose the restriction. To remove an allowlist contributor, request `deactivate_element` with its exact `element_type` and `params.element_name`. Explicit external denies, confirmations and server authorization still apply to removal. Activation checks recovery before publishing the policy. Batches, instruction reads, details, activation and other servers receive no recovery exception.
+- `confirm_operation`, `verify_challenge`, `permission_prompt`, `approve_cli_permission` and `get_pending_cli_approvals`
+- `release_deadlock`, `request_policy_override` and `request_blocked_agent_reset`
+- `introspect`, `get_execution_state` and `get_gathered_data`
 
-An active ensemble can continue supplying a member's policy after you deactivate that member. In that case, deactivate the owning ensemble. Gatekeeper checks the member's name and type against the current session's policy contributors.
+Ownership checks still apply. The server independently authorizes the operation.
 
-Before activating or restoring an ensemble, Gatekeeper checks whether the combined policies permit removal of the ensemble. This check includes every member in the definition, even those skipped during activation. For example, a member skill with `allowedTypes: [skill]` prevents removal of its owner. Use `allowedTypes: [skill, ensemble]` if the skill should permit both removals.
+#### Recovering when an allowlist omits the read tool
+
+Use `mcp_aql_read` in CRUDE mode or `mcp_aql` in single mode. The server does not register the other mode’s tool, so a call to it cannot run. The hook recognizes `mcp_aql_read` for recovery in either mode, but recognizes `mcp_aql` for recovery only in single mode.
+
+Send two separate requests to the running read tool:
+
+1. Send `{ operation: "get_active_elements" }` for active names and types. This summary is essential. It also qualifies with `include_instructions: false` in `params` or a singular `element_type` filter, or both. Put the type at the top level or in `params`, never both.
+2. If authorized, send a request such as `{ operation: "deactivate_element", params: { element_type: "ensemble", element_name: "coordinator" } }`. Use the exact name and singular type of the current session’s allowlist contributor or its immediate owning ensemble in the active policy. Put `element_name` in `params` and supply the type once. A policy from an executing agent does not by itself qualify the agent for this exception.
+
+Removal can pass a missing allowlist entry. Explicit endpoint denies, scope restrictions, confirmations and server authorization still apply. An ensemble can retain a member’s policy after the member is deactivated. In that case, target the immediate owning ensemble in the active policy.
+
+Only the CRUDE read tool also lets `get_effective_cli_policies` and `get_permission_authority` pass a missing allowlist entry. Send each without parameters. In single mode the allowlist must permit the tool for these diagnostics.
+
+These recovery exceptions do not cover other servers, batches, extra inputs, expanded instruction reads, element details or activation. With element policy overrides enabled, the server checks type restrictions before loading instructions for expanded members or unfiltered reads.
+
+#### Carried rules and activation checks
+
+The hook skips carried rules for standalone essential operations and for a standalone `get_active_elements` request with `include_instructions` absent or false. The stricter summary rules above determine whether the request can also pass the current endpoint’s allowlist.
+
+For a standalone removal, the hook skips a deny or confirmation carried from a retired tool name when the request removes that rule’s contributor or an owning ensemble, including a nested owner. This does not exempt an executing agent’s policy or another independent contributor’s deny. Two independently activated elements can therefore block each other’s removal.
+
+Before activation or restore, the server checks the proposed element or ensemble definition, including members skipped during activation. It checks operation denies on the summary and removal, type restrictions on removal and current endpoint rules. A confirmation can permit recovery. The check skips carried rules and does not combine independent active elements. For example, a member’s `allowedTypes: [skill]` blocks removal of its ensemble. Use `allowedTypes: [skill, ensemble]` if both types should be permitted.
 
 ---
 
@@ -591,7 +620,7 @@ Persistence can be disabled via `DOLLHOUSE_ACTIVATION_PERSISTENCE=false` for eph
 | Cascading confirmation loops | 1 | Infrastructure operations skip element policy layer (Issue #758) | `src/handlers/mcp-aql/policies/ElementPolicies.ts` |
 | Dangerous CLI tool execution | 6 | Static classification, dangerous/blocked pattern lists, risk scoring | `src/handlers/mcp-aql/policies/ToolClassification.ts` |
 | Shell injection via bash commands | 5, 6 | `CommandValidator` allowlists, `classifyBashCommand()` pattern matching | `src/security/commandValidator.ts` |
-| Cross-session confirmation leakage | 1 | In-memory only session state, no disk persistence of confirmations | `src/handlers/mcp-aql/GatekeeperSession.ts` |
+| Cross-session confirmation leakage | 1 | Each connection has its own Gatekeeper session. A configured store can save and restore session-level approvals, and single-use approvals are not persisted | `src/handlers/mcp-aql/GatekeeperSession.ts` |
 | Activation store path injection | 8 | Session ID regex validation, Unicode normalization, type allowlist | `src/services/ActivationStore.ts` |
 | Race conditions in file operations | 5 | Resource-based file locking, atomic write-rename, timeout protection | `src/security/fileLockManager.ts` |
 | Runaway agent execution | 3 | Step limits, risk thresholds, safety tier escalation, pattern matching | `src/elements/agents/autonomyEvaluator.ts` |

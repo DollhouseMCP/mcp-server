@@ -5,6 +5,8 @@
  * addressing the type confusion between CrudResponse and MCP response formats.
  */
 
+import { ElementMessages } from '../../utils/elementMessages.js';
+import { formatOperationCall } from '../../utils/operationCall.js';
 import { CrudResponse } from '../../types/CrudResponse.js';
 import { ElementType } from '../../portfolio/PortfolioManager.js';
 import { getElementTypeLabel } from './helpers.js';
@@ -108,11 +110,11 @@ export function formatSimpleErrorResponse(message: string): McpToolResponse {
 export function formatNotFoundError(
   type: ElementType,
   name: string,
-  listCommand?: string
+  listOperation?: 'list_elements'
 ): McpToolResponse {
   const typeLabel = getElementTypeLabel(type);
-  const suggestion = listCommand
-    ? `Use \`${listCommand}\` to see available ${getElementTypeLabel(type, { plural: true })}.`
+  const suggestion = listOperation === 'list_elements'
+    ? ElementMessages.listAvailable(type)
     : `Check the ${typeLabel} name and try again.`;
 
   return formatErrorResponse(
@@ -137,7 +139,7 @@ export function formatUnavailableElementError(
   return formatErrorResponse(
     `${typeLabel.charAt(0).toUpperCase() + typeLabel.slice(1)} Unavailable`,
     `The ${typeLabel} "${name}" could not be read${locationHint}: ${clientSafeReason}`,
-    'Retry the request. Run `query_logs level="error"` for details.'
+    `Retry the request. Run \`${formatOperationCall('query_logs', { level: 'error' })}\` for details.`
   );
 }
 
@@ -153,7 +155,7 @@ export function formatUnreadableElementError(
   return formatErrorResponse(
     `${typeLabel.charAt(0).toUpperCase() + typeLabel.slice(1)} Invalid`,
     `The ${typeLabel} "${name}" exists on disk but failed to load${locationHint}: ${clientSafeReason}`,
-    'Fix the file manually or re-create the element. Run `query_logs level="error"` for details.'
+    `Fix the file manually or re-create the element. Run \`${formatOperationCall('query_logs', { level: 'error' })}\` for details.`
   );
 }
 

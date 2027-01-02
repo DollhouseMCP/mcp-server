@@ -193,11 +193,26 @@ describe('Gatekeeper Session Isolation (Issue #1947)', () => {
 });
 
 describe('GatekeeperSession.initialize() restore', () => {
+  it('binds inspection, consumption and revocation to the canonical action', () => {
+    const session = new GatekeeperSession();
+    const args = { tab: 'setup' };
+    session.recordConfirmation('open_setup', PermissionLevel.CONFIRM_SINGLE_USE, undefined, args);
+    expect(session.peekConfirmation('open_installer', undefined, args)).toBeDefined();
+    expect(session.checkConfirmation('open_installer', undefined, {})).toBeUndefined();
+    expect(session.checkConfirmation('open_installer', undefined, { params: args })).toBeDefined();
+    expect(session.checkConfirmation('open_setup', undefined, { params: args })).toBeUndefined();
+    session.recordConfirmation('open_installer', PermissionLevel.CONFIRM_SESSION);
+    expect(session.checkConfirmation('open_setup')?.operation).toBe('open_setup');
+    expect(session.revokeConfirmation('open_dollhouse_setup')).toBe(true);
+    expect(session.peekConfirmation('open_installer')).toBeUndefined();
+  });
+
   it('restores confirmations from IConfirmationStore', async () => {
     const mockStore = {
       initialize: jest.fn<() => Promise<void>>().mockResolvedValue(),
       persist: jest.fn<() => Promise<void>>().mockResolvedValue(),
       getAllConfirmations: jest.fn().mockReturnValue([
+        { operation: 'open_installer', confirmedAt: new Date().toISOString(), permissionLevel: 'CONFIRM_SESSION', useCount: 0 },
         { operation: 'create_element', confirmedAt: new Date().toISOString(), permissionLevel: 'CONFIRM_SESSION', useCount: 1 },
         { operation: 'delete_element', confirmedAt: new Date().toISOString(), permissionLevel: 'CONFIRM_SESSION', useCount: 0, elementType: 'skill' },
       ]),
@@ -225,6 +240,8 @@ describe('GatekeeperSession.initialize() restore', () => {
     const session = new GatekeeperSession(undefined, 100, undefined, mockStore, TEST_SESSION_ID);
     await session.initialize();
 
+    expect(session.peekConfirmation('open_setup')).toBeUndefined();
+    expect(session.peekConfirmation('open_installer')).toBeUndefined();
     // Verify confirmations restored
     expect(session.checkConfirmation('create_element')).toBeDefined();
     expect(session.checkConfirmation('delete_element', 'skill')).toBeDefined();

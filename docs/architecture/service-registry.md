@@ -479,7 +479,7 @@ All element managers extend `BaseElementManager` and provide CRUD operations for
 **Purpose:** Provides build metadata (version, git SHA, platform, dependencies)
 **Scope:** Singleton
 **Dependencies:** None
-**Used By:** BuildInfoTools
+**Used By:** `get_build_info` in `src/handlers/mcp-aql/SchemaDispatcher.ts`
 **File:** `src/services/BuildInfoService.ts`
 
 #### `PerformanceMonitor` (also in Caching)

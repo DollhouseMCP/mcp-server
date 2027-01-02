@@ -794,6 +794,6 @@ The `condition` field is only used when an element has `activation: conditional`
 ## Related Documentation
 
 - [Element Types Reference](../reference/element-types.md) - All element types
-- [Tool List](../reference/tool-list.md) - MCP tools for ensembles
+- [Operations quick reference](llm-quick-reference.md) - MCP-AQL operations for ensembles
 - [Portfolio Setup Guide](./portfolio-setup-guide.md) - Portfolio organization
 - [Element Architecture](../architecture/element-architecture.md) - Technical details

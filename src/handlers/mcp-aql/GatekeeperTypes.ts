@@ -276,6 +276,8 @@ export interface GatekeeperAuditEntry {
   sessionId: string;
   /** Operation that was checked */
   operation: string;
+  /** Original request spelling before alias resolution. */
+  requestedOperation?: string;
   /** CRUD endpoint used */
   endpoint: CRUDEndpoint;
   /** Element type if applicable */

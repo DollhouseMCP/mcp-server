@@ -4,6 +4,8 @@
 **Date:** 2026-01-03
 **Authors:** DollhouseMCP Team
 
+> **2027-01-01 update.** The endpoint names describe routing. All five tools and the unified tool now advertise `readOnlyHint: false` and `destructiveHint: true`. READ includes activation and configuration writes. CREATE includes imports that can overwrite data and mirror pulls that can delete local elements. The table below records the original decision.
+
 ## Context
 
 When designing the unified MCP-AQL (Model Context Protocol - Agent Query Language) interface, we needed to decide how to categorize and organize operations for LLM consumption. The traditional CRUD (Create, Read, Update, Delete) model was considered, but we chose to extend it.

@@ -7,7 +7,8 @@
 
 import { describe, it, expect } from '@jest/globals';
 import { PermissionGuard } from '../../../../src/handlers/mcp-aql/PermissionGuard.js';
-import type { CRUDEndpoint } from '../../../../src/handlers/mcp-aql/OperationRouter.js';
+import { type CRUDEndpoint, OPERATION_ROUTES } from '../../../../src/handlers/mcp-aql/OperationRouter.js';
+import { ENDPOINT_SAFETY } from '../../../../src/handlers/mcp-aql/types.js';
 
 describe('PermissionGuard', () => {
   describe('validate()', () => {
@@ -184,13 +185,13 @@ describe('PermissionGuard', () => {
       it('should include permission reason in error for CREATE violation', () => {
         expect(() => {
           PermissionGuard.validate('create_element', 'READ');
-        }).toThrow(/additive, non-destructive nature/);
+        }).toThrow(/creation, import or synchronization role/);
       });
 
       it('should include permission reason in error for READ violation', () => {
         expect(() => {
           PermissionGuard.validate('get_element', 'CREATE');
-        }).toThrow(/read-only, safe nature/);
+        }).toThrow(/query, activation or configuration role/);
       });
 
       it('should include permission reason in error for UPDATE violation', () => {
@@ -208,37 +209,10 @@ describe('PermissionGuard', () => {
   });
 
   describe('getPermissions()', () => {
-    it('should return correct permissions for CREATE endpoint', () => {
-      const permissions = PermissionGuard.getPermissions('CREATE');
-      expect(permissions).toEqual({
-        readOnly: false,
-        destructive: false,
+    it.each(['CREATE', 'READ', 'UPDATE', 'DELETE', 'EXECUTE'] as const)(
+      'uses conservative hints for %s', endpoint => {
+        expect(PermissionGuard.getPermissions(endpoint)).toEqual({ readOnly: false, destructive: true });
       });
-    });
-
-    it('should return correct permissions for READ endpoint', () => {
-      const permissions = PermissionGuard.getPermissions('READ');
-      expect(permissions).toEqual({
-        readOnly: true,
-        destructive: false,
-      });
-    });
-
-    it('should return correct permissions for UPDATE endpoint', () => {
-      const permissions = PermissionGuard.getPermissions('UPDATE');
-      expect(permissions).toEqual({
-        readOnly: false,
-        destructive: true,
-      });
-    });
-
-    it('should return correct permissions for DELETE endpoint', () => {
-      const permissions = PermissionGuard.getPermissions('DELETE');
-      expect(permissions).toEqual({
-        readOnly: false,
-        destructive: true,
-      });
-    });
 
     it('should return the same object reference for repeated calls', () => {
       const perm1 = PermissionGuard.getPermissions('READ');
@@ -258,18 +232,10 @@ describe('PermissionGuard', () => {
       });
     });
 
-    it('should ensure only READ endpoint is marked as readOnly', () => {
-      expect(PermissionGuard.getPermissions('CREATE').readOnly).toBe(false);
-      expect(PermissionGuard.getPermissions('READ').readOnly).toBe(true);
-      expect(PermissionGuard.getPermissions('UPDATE').readOnly).toBe(false);
-      expect(PermissionGuard.getPermissions('DELETE').readOnly).toBe(false);
-    });
-
-    it('should ensure UPDATE and DELETE endpoints are marked as destructive', () => {
-      expect(PermissionGuard.getPermissions('CREATE').destructive).toBe(false);
-      expect(PermissionGuard.getPermissions('READ').destructive).toBe(false);
-      expect(PermissionGuard.getPermissions('UPDATE').destructive).toBe(true);
-      expect(PermissionGuard.getPermissions('DELETE').destructive).toBe(true);
+    it('agrees with the published endpoint safety map', () => {
+      for (const endpoint of Object.values(OPERATION_ROUTES).map(route => route.endpoint)) {
+        expect(PermissionGuard.getPermissions(endpoint)).toEqual(ENDPOINT_SAFETY['mcp_aql_' + endpoint.toLowerCase()]);
+      }
     });
   });
 });

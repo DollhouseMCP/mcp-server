@@ -26,6 +26,7 @@
  * See docs/architecture/memory-autoload-architectures.md for detailed comparison.
  */
 
+import { formatOperationCall } from '../utils/operationCall.js';
 import type { CollectionFailure } from '../elements/base/CollectionReport.js';
 import { PortfolioManager, ElementType } from '../portfolio/PortfolioManager.js';
 import { MigrationManager } from '../portfolio/MigrationManager.js';
@@ -282,7 +283,7 @@ export class ServerStartup {
     } else if (errorMessage.includes('EACCES') || errorMessage.includes('permission')) {
       logger.warn('[ServerStartup] Tip: Check file permissions for ~/.dollhouse/portfolio/memories/');
     } else if (errorMessage.includes('YAML') || errorMessage.includes('parse')) {
-      logger.warn('[ServerStartup] Tip: Check YAML syntax in memory files. Use dollhouse validate to diagnose.');
+      logger.warn(`[ServerStartup] Tip: Check YAML syntax in memory files. Use ${formatOperationCall('validate_element', { element_name: '<memory name>', element_type: 'memory' })} to diagnose.`);
     }
   }
 

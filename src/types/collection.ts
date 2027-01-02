@@ -2,6 +2,8 @@
  * Type definitions for collection functionality
  */
 
+export const COLLECTION_SECTIONS: readonly string[] = Object.freeze(['library', 'showcase', 'catalog']);
+
 export interface CollectionContent {
   name: string;
   path: string;

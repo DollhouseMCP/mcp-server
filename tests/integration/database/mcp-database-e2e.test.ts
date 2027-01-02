@@ -116,7 +116,6 @@ describe('MCP Database E2E Tests', () => {
         NODE_ENV: 'test',
         DOLLHOUSE_PORTFOLIO_DIR: testDir,
         DOLLHOUSE_SESSION_ID: 'db-e2e-test',
-        MCP_INTERFACE_MODE: 'mcpaql',
         DOLLHOUSE_WEB_CONSOLE: 'false',
         DOLLHOUSE_STORAGE_BACKEND: 'database',
         DOLLHOUSE_DATABASE_URL: DB_URL,

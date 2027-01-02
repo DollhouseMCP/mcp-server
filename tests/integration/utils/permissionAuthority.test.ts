@@ -13,7 +13,7 @@ import {
 
 const host = 'claude-code';
 const start = Date.parse('2026-04-17T14:00:00.000Z');
-const forced = getDollhouseMcpServerNames().map(name => `mcp__${name}__mcp_aql_execute*`);
+const forced = getDollhouseMcpServerNames().flatMap(name => [`mcp__${name}__mcp_aql_execute*`, `mcp__${name}__mcp_aql`]);
 const baseline = { allow: ['Read'], ask: ['Bash', 'Write'], deny: ['Delete'] };
 const extra = { custom: { nested: ['keep'] } };
 const hooks = { PreToolUse: [{ matcher: 'Read', hooks: [] }] };

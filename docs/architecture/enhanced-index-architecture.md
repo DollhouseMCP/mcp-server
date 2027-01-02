@@ -21,7 +21,7 @@ The Enhanced Capability Index powers semantic discovery inside DollhouseMCP. It 
 - `src/portfolio/RelationshipManager.ts` – builds and queries relationship graphs (similarity, dependencies, complements, etc.).
 - `src/portfolio/types/IndexTypes.ts` – defines the YAML schema (metadata, elements, relationships, verb triggers).
 - `src/handlers/EnhancedIndexHandler.ts` – MCP-facing façade that normalizes input, calls the manager, and formats textual responses with persona indicators.
-- `src/server/tools/EnhancedIndexTools.ts` – registers MCP tool definitions and validates request payloads.
+- `src/server/tools/MCPAQLTools.ts` – defines the MCP-AQL tools.
 
 ---
 
@@ -100,14 +100,14 @@ All element identifiers use the canonical `type/name` format and are normalized 
 ---
 
 ## MCP Tool Surface
-`src/handlers/EnhancedIndexHandler.ts` adapts the manager for client requests. It validates Unicode, normalizes parameters, and formats output with persona indicators. The corresponding MCP tools are registered in `src/server/tools/EnhancedIndexTools.ts`:
+`src/handlers/EnhancedIndexHandler.ts` adapts the manager for client requests. It validates Unicode, normalizes parameters, and formats output with persona indicators. The corresponding operations are defined in `src/handlers/mcp-aql/OperationSchema.ts`:
 
 - `find_similar_elements`
 - `get_element_relationships`
 - `search_by_verb`
 - `get_relationship_stats`
 
-When adding new developer-facing capabilities, implement the logic in the handler first, then expose it through a new tool definition (adding schema validation and documentation). Update `docs/reference/api-reference.md` to keep the public surface current.
+When adding new developer-facing capabilities, implement the logic in the handler first, then expose it through an MCP-AQL operation with a parameter schema. Update `docs/reference/api-reference.md` to keep the public surface current.
 
 ---
 

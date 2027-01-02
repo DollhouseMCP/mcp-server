@@ -4,38 +4,25 @@ This directory contains Docker-based integration tests for DollhouseMCP.
 
 ## Available Test Scripts
 
-### 1. `integration-tests.sh` - Discrete Tool Tests
+### 1. `mcp-aql-integration-tests.sh` - MCP-AQL CRUDE Tests
 
-Tests the individual MCP tools (`list_elements`, `create_element`, etc.) in a Docker container with Claude Code.
-
-```bash
-# Build the Docker image first
-docker build -f docker/test-configs/Dockerfile.claude-testing -t claude-dollhouse-test .
-
-# Run the tests
-ANTHROPIC_API_KEY=your-key ./tests/scripts/docker/integration-tests.sh
-```
-
-### 2. `mcp-aql-integration-tests.sh` - MCP-AQL CRUD Tests
-
-Tests the consolidated MCP-AQL endpoints (`mcp_aql_create`, `mcp_aql_read`, `mcp_aql_update`, `mcp_aql_delete`) in a Docker container.
+Tests the consolidated MCP-AQL endpoints (`mcp_aql_create`, `mcp_aql_read`, `mcp_aql_update`, `mcp_aql_delete`, `mcp_aql_execute`) in a Docker container.
 
 **Issue:** #230
 
-### 3. `mcp-aql-behavior-tests.sh` - LLM Behavior Tests
+### 2. `mcp-aql-behavior-tests.sh` - LLM Behavior Tests
 
 Tests how LLMs interact with MCP-AQL tools: query structure, introspection flow, and endpoint selection.
 
 **Issue:** #235
 
 ```bash
-# Run behavior tests in CRUD mode (default)
+# Run behavior tests in CRUDE mode (default)
 ./tests/scripts/docker/mcp-aql-behavior-tests.sh
 
 # Run in different modes
-MCP_AQL_TEST_MODE=crud ./tests/scripts/docker/mcp-aql-behavior-tests.sh    # 4 CRUD endpoints
+MCP_AQL_TEST_MODE=crud ./tests/scripts/docker/mcp-aql-behavior-tests.sh    # 5 CRUDE endpoints
 MCP_AQL_TEST_MODE=single ./tests/scripts/docker/mcp-aql-behavior-tests.sh  # Single unified endpoint
-MCP_AQL_TEST_MODE=all ./tests/scripts/docker/mcp-aql-behavior-tests.sh     # Classic + MCP-AQL
 
 # Enable verbose output to see raw LLM responses
 MCP_AQL_VERBOSE=true ./tests/scripts/docker/mcp-aql-behavior-tests.sh
@@ -48,9 +35,8 @@ MCP_AQL_NATURAL=true MCP_AQL_VERBOSE=true ./tests/scripts/docker/mcp-aql-behavio
 
 | Mode | Tools Available | Purpose |
 |------|-----------------|---------|
-| `crud` | `mcp_aql_create`, `mcp_aql_read`, `mcp_aql_update`, `mcp_aql_delete` | Test CRUD endpoint selection |
+| `crud` | `mcp_aql_create`, `mcp_aql_read`, `mcp_aql_update`, `mcp_aql_delete`, `mcp_aql_execute` | Test CRUDE endpoint selection |
 | `single` | `mcp_aql` | Test single unified endpoint routing |
-| `all` | Classic tools + MCP-AQL | Test tool preference behavior |
 
 #### Behavior Test Suites
 
@@ -61,7 +47,6 @@ MCP_AQL_NATURAL=true MCP_AQL_VERBOSE=true ./tests/scripts/docker/mcp-aql-behavio
 | 3. Query Structure | Validate MCP-AQL query format (operation, elementType, params) |
 | 4. CRUD Endpoint Selection | Verify correct endpoint chosen for each operation type |
 | 5. Single Endpoint Routing | Test operation routing through unified endpoint |
-| 6. Tool Preference | Compare classic vs MCP-AQL tool selection |
 
 ```bash
 # Build the Docker image first
@@ -86,7 +71,7 @@ MCP_AQL_ERROR_LINES=50 ./tests/scripts/docker/mcp-aql-integration-tests.sh
 |----------|---------|-------------|
 | `ANTHROPIC_API_KEY` | (required) | Anthropic API key for Claude |
 | `MCP_AQL_TEST_IMAGE` | `claude-dollhouse-test` | Docker image to use |
-| `MCP_AQL_TEST_MODE` | `crud` | Test mode: `crud`, `single`, or `all` |
+| `MCP_AQL_TEST_MODE` | `crud` | Test mode: `crud` or `single` |
 | `MCP_AQL_VERBOSE` | `false` | Show raw LLM output |
 | `MCP_AQL_VERBOSE_LINES` | `100` | Lines to show in verbose mode |
 | `MCP_AQL_TIMEOUT` | `60` | Timeout per test in seconds |
@@ -99,7 +84,7 @@ MCP_AQL_ERROR_LINES=50 ./tests/scripts/docker/mcp-aql-integration-tests.sh
 
 | Suite | Description |
 |-------|-------------|
-| 1. Tool Discovery | Verify all 4 CRUD endpoints are registered |
+| 1. Tool Discovery | Verify all 5 CRUDE endpoints are registered |
 | 2. READ Operations | Test `list_elements`, `get_active_elements`, `search_elements` |
 | 3. CREATE Operations | Test `create_element`, `activate_element` |
 | 4. UPDATE Operations | Test `edit_element` |
@@ -110,7 +95,7 @@ MCP_AQL_ERROR_LINES=50 ./tests/scripts/docker/mcp-aql-integration-tests.sh
 
 ### Note on `deactivate_element`
 
-\* `deactivate_element` is categorized as a **READ operation** (`mcp_aql_read`), not DELETE. This is because deactivation only changes in-memory session state — it does **not** modify any files on disk. The element remains fully intact; only its "active" status in the current session changes. This matches the MCP-AQL endpoint safety annotations where READ operations are non-destructive.
+\* `deactivate_element` routes through `mcp_aql_read` and changes session state. READ also includes configuration writes. Check the operation and its arguments before granting access.
 
 ## Prerequisites
 
@@ -147,8 +132,8 @@ If neither is available, tests will run without timeout protection (a warning is
 
 ## Configuration Files
 
-- `docker/test-configs/mcp-aql-config.json` - MCP-AQL CRUD mode (4 endpoints)
-- `docker/test-configs/mcp-aql-all-config.json` - All tools mode (classic + MCP-AQL)
+- `docker/test-configs/mcp-aql-config.json` - MCP-AQL CRUDE mode (5 endpoints)
+- `docker/test-configs/mcp-aql-all-config.json` - MCP-AQL CRUDE endpoints (default endpoint mode)
 - `docker/test-configs/mcp-aql-single-config.json` - Single endpoint mode
 - `docker/test-configs/Dockerfile.claude-testing` - Docker image for testing
 - `docker/test-configs/docker-compose.test.yml` - Docker Compose for tests

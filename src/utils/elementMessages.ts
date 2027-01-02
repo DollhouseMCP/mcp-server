@@ -19,7 +19,9 @@
  * - Better i18n support if needed later
  */
 
+import { getMcpAqlReadTool } from '../config/env.js';
 import { ElementType } from '../portfolio/types.js';
+import { formatOperationCall } from './operationCall.js';
 
 /**
  * Get human-readable label for element type (singular form)
@@ -48,6 +50,13 @@ function getElementLabelCapitalized(elementType: ElementType): string {
  * Standardized message templates for element operations
  */
 export const ElementMessages = {
+  /** Separate requests keep recovery scoped to one allowlist contributor. */
+  allowlistRecovery(): string {
+    const summary = formatOperationCall('get_active_elements');
+    const removal = formatOperationCall('deactivate_element', { element_type: '<type>', element_name: '<name>' });
+    return `On ${getMcpAqlReadTool()} send ${summary}. If authorized, separately send ${removal}.`;
+  },
+
   /**
    * Element not found error message
    * @param elementType - Type of element
@@ -57,6 +66,16 @@ export const ElementMessages = {
   notFound(elementType: ElementType, identifier: string): string {
     const label = getElementLabelCapitalized(elementType);
     return `${label} '${identifier}' not found`;
+  },
+
+  /**
+   * Suggestion pointing at the listing call for one element type
+   * @param elementType - Type of element to list
+   * @returns A suggestion with the listing request
+   */
+  listAvailable(elementType: ElementType): string {
+    const label = getElementLabel(elementType);
+    return `Use ${formatOperationCall('list_elements', { element_type: label })} to see available ${elementType}.`;
   },
 
   /**

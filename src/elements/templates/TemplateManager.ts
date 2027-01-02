@@ -15,7 +15,7 @@ import { sanitizeInput } from '../../security/InputValidator.js';
 import { ELEMENT_FILE_EXTENSIONS, canonicalElementName, defaultElementName } from '../../storage/ElementNameKeys.js';
 import { UnicodeValidator } from '../../security/validators/unicodeValidator.js';
 import { logger } from '../../utils/logger.js';
-import { BaseElementManager, ElementManagerDeps, type MemberActivationFence } from '../base/BaseElementManager.js';
+import { BaseElementManager, type DefinitionIntent, ElementManagerDeps, type MemberActivationFence } from '../base/BaseElementManager.js';
 import { Template, TemplateMetadata } from './Template.js';
 import { TriggerValidationService } from '../../services/validation/TriggerValidationService.js';
 import { ValidationService } from '../../services/validation/ValidationService.js';
@@ -138,13 +138,13 @@ export class TemplateManager extends BaseElementManager<Template> {
     content?: string;
     instructions?: string;
     metadata?: Partial<TemplateMetadata>;
-  }): Promise<Template> {
+  }, intent?: DefinitionIntent): Promise<Template> {
     // Use specialized validator for input validation
     const validationResult = await this.validateAuthoredCreate(data, {
       name: data.name,
       description: data.description,
       content: data.content
-    });
+    }, intent);
 
     if (!validationResult.isValid) {
       throw new Error(`Validation failed: ${validationResult.errors.join(', ')}`);

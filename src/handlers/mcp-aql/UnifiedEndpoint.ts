@@ -3,8 +3,7 @@ import { integrationInvocationContext, type IntegrationInvocationContext } from 
  * UnifiedEndpoint - Single unified MCP-AQL endpoint handler (Issue #196)
  *
  * This handler provides a single `mcp_aql` endpoint as an alternative to the
- * 4 CRUD endpoints for users who want minimal token footprint (~300-400 tokens
- * vs ~943 tokens for 4 endpoints).
+ * five CRUDE endpoints.
  *
  * ARCHITECTURE:
  * - Single entry point for all MCP-AQL operations
@@ -15,7 +14,7 @@ import { integrationInvocationContext, type IntegrationInvocationContext } from 
  * USE CASES:
  * - Multi-server deployments where token budget is constrained
  * - Clients that prefer simpler tool interfaces
- * - Integration scenarios where 4 endpoints create complexity
+ * - Integration scenarios where five endpoints create complexity
  *
  * SECURITY:
  * - All operations pass through PermissionGuard.validate()
@@ -37,7 +36,7 @@ import { SecurityMonitor } from '../../security/securityMonitor.js';
  * on the operation name.
  *
  * SECURITY NOTE:
- * Unlike the 4-endpoint mode where the client chooses which endpoint to call,
+ * Unlike the five-endpoint mode where the client chooses which endpoint to call,
  * in single-endpoint mode the server determines the appropriate handler
  * based on the operation name. This means:
  * 1. The client cannot bypass security by calling the wrong endpoint
@@ -187,22 +186,24 @@ export class UnifiedEndpoint {
 }
 
 /**
- * Get all available operations with their endpoint mappings.
+ * Show representative operations grouped by endpoint.
  * This is useful for documentation and help text.
  *
- * @returns Map of operation names to their CRUDE endpoints
+ * @returns Markdown help for the unified endpoint
  */
 export function getOperationHelp(): string {
   return `
 ## MCP-AQL Unified Endpoint Operations (CRUDE)
 
-### CREATE Operations (additive, non-destructive)
+### CREATE Operations (imports and mirror pulls can overwrite or delete data)
 - create_element: Create a new element
 - import_element: Import an element from exported data
 - addEntry: Add an entry to a memory element
-- activate_element: Activate an element for use in session
+- record_execution_step: Record execution progress
 
-### READ Operations (safe, read-only)
+### READ Operations (queries, activation and configuration changes)
+- activate_element: Activate an element for use in session
+- get_execution_state: Query current execution state
 - list_elements: List elements with filtering and pagination
 - get_element: Retrieve a single element by name
 - get_element_details: Get detailed information about an element
@@ -223,8 +224,6 @@ export function getOperationHelp(): string {
 
 ### EXECUTE Operations (runtime lifecycle, potentially destructive)
 - execute_agent: Start execution of an agent
-- get_execution_state: Query current execution state
-- record_execution_step: Record execution progress
 - complete_execution: Signal successful completion
 - continue_execution: Resume from saved state
 - abort_execution: Abort a running execution

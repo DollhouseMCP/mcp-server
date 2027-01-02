@@ -1,3 +1,4 @@
+import { formatOperationCall } from '../../utils/operationCall.js';
 import { logger } from '../../utils/logger.js';
 import { GatekeeperErrorCode } from './GatekeeperTypes.js';
 import { normalizeMCPAQLElementType, type ElementType, type OperationInput } from './types.js';
@@ -112,7 +113,7 @@ export function validateExecutionElementName(
       `(the name of the agent/executable element whose execution state you want to inspect). ` +
       `Use the same element_name you passed to execute_agent. ` +
       `Retry with: { operation: "get_execution_state", params: { element_name: "code-reviewer", includeDecisionHistory: true } }. ` +
-      `If you're unsure which name to use, call introspect for "get_execution_state" or list active agents first.`
+      `If you're unsure which name to use, call ${formatOperationCall('introspect', { query: 'operations', name: 'get_execution_state' })} or list active agents first.`
     );
   }
 
@@ -120,7 +121,7 @@ export function validateExecutionElementName(
     `Missing required parameter 'element_name'. Expected: string ` +
     `(the name of the agent/executable element for ${operationName}). ` +
     `If this is part of an existing execution lifecycle, reuse the same element_name you passed to execute_agent. ` +
-    `If you're unsure which name to use, call introspect for "${operationName}" or list active agents first.`
+    `If you're unsure which name to use, call ${formatOperationCall('introspect', { query: 'operations', name: operationName })} or list active agents first.`
   );
 }
 

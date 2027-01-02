@@ -950,6 +950,10 @@ function resolveImportElementDetails(exportPackage: Record<string, unknown>): Im
   throw new Error('Invalid export package: missing element data');
 }
 
+export function parseImportDetails(data: unknown): ImportElementDetails {
+  return resolveImportElementDetails(parseImportPackage(data));
+}
+
 async function assertImportTargetAvailable(
   handler: HandlerRegistry['elementCRUD'],
   elementName: string,
@@ -984,8 +988,7 @@ async function handleImportElement(
   const handler = registry.elementCRUD;
 
   const overwrite = mappedParams.overwrite as boolean | undefined;
-  const exportPackage = parseImportPackage(mappedParams.data);
-  const { elementType, elementName, elementData } = resolveImportElementDetails(exportPackage);
+  const { elementType, elementName, elementData } = parseImportDetails(mappedParams.data);
   await assertImportTargetAvailable(handler, elementName, elementType, overwrite);
 
   // Create the element
@@ -996,7 +999,7 @@ async function handleImportElement(
     content: elementData.content as string | undefined,
     instructions: elementData.instructions as string | undefined,
     metadata: elementData.metadata as Record<string, unknown> | undefined,
-  }, 'typed');
+  }, 'typed', 'import');
 }
 
 function applyOperationNormalizer(
@@ -1084,7 +1087,7 @@ export class SchemaDispatcher {
     registry: HandlerRegistry,
     input: OperationInput | undefined,
     operations: OperationRegistry,
-    context?: IntegrationInvocationContext
+    context: IntegrationInvocationContext
   ): Promise<unknown> {
     // Get schema definition
     const schema = operations.getDispatchSchema(operation);

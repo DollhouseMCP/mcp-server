@@ -11,6 +11,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
 
 jest.unstable_mockModule('../../../src/config/env.js', () => ({
+  getMcpAqlEndpointMode: () => 'crude',
   env: {
     // 8 bytes of hex = 4 actual bytes, well below the 32-byte minimum.
     DOLLHOUSE_AUDIT_HMAC_SECRET: 'abcd1234',

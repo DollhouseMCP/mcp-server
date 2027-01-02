@@ -6,14 +6,12 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 type ProtocolServer = McpServer['server'];
 import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { ToolRegistry } from '../handlers/ToolRegistry.js';
-// import { getUserTools } from './tools/UserTools.js'; // DEPRECATED - replaced by dollhouse_config
-// import { getConfigTools } from './tools/ConfigTools.js'; // DEPRECATED - replaced by dollhouse_config
+import { normalizeArgumentsUnicode } from '../security/validators/normalizeArgumentsUnicode.js';
 import { UnicodeValidator } from '../security/validators/unicodeValidator.js';
 import { SecurityMonitor } from '../security/securityMonitor.js';
 import { logger } from '../utils/logger.js';
 import { BestEffortDelivery } from '../logging/BestEffortDelivery.js';
 import { LRUCache } from '../cache/LRUCache.js';
-import { env } from '../config/env.js';
 import { getValidatedToolCacheTTL } from '../config/performance-constants.js';
 import { generatePrescriptiveDigest } from './PrescriptiveDigest.js';
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
@@ -145,14 +143,13 @@ export class ServerSetup {
    * After context compaction, the LLM loses active element instructions;
    * this digest tells it how to recover them. Best-effort — never fails a response.
    */
-  private async appendPrescriptiveDigest(response: any, toolName: string): Promise<void> {
-    if (!this.elementCrudHandler || toolName === 'get_active_elements') return;
+  private async appendPrescriptiveDigest(response: any): Promise<void> {
+    if (!this.elementCrudHandler) return;
     try {
       // Advisory: the digest may share an overlapping report; enforcement reads its own, fresh.
       const report = await this.elementCrudHandler.getActiveElementsForPolicyReport({ allowCoalescing: true });
       if (report.items.length === 0 && report.complete) return;
-      // Promoted integration and remote tools can appear in either interface.
-      const digest = generatePrescriptiveDigest(report.items, env.MCP_INTERFACE_MODE);
+      const digest = generatePrescriptiveDigest(report.items);
       const failures = report.failures.map(failure => `${failure.type}: ${failure.reference ?? 'collection'}: ${failure.reason}`);
       if (response?.content?.[0]?.type === 'text') {
         response.content[0].text += '\n\n' + digest;
@@ -194,7 +191,7 @@ export class ServerSetup {
 
           const response = await handler(normalizedArgs);
 
-          await this.appendPrescriptiveDigest(response, name);
+          await this.appendPrescriptiveDigest(response);
 
           return response;
         } catch (error) {
@@ -213,44 +210,19 @@ export class ServerSetup {
     });
   }
   
-  /**
-   * Recursively normalize Unicode in all string values within arguments
-   */
-  private normalizeArgumentsUnicode(args: any, toolName: string): any {
-    if (args === null || args === undefined) {
-      return args;
-    }
-    
-    if (typeof args === 'string') {
-      const result = UnicodeValidator.normalize(args);
-      if (result.detectedIssues && result.detectedIssues.length > 0) {
+  private normalizeArgumentsUnicode(args: unknown, toolName: string) {
+    return normalizeArgumentsUnicode(args, (text, isKey) => {
+      const result = UnicodeValidator.normalize(text);
+      if (!isKey && result.detectedIssues?.length) {
         logger.warn(`Unicode security issues detected in tool ${toolName}:`, {
           issues: result.detectedIssues,
           severity: result.severity
         });
       }
       return result.normalizedContent;
-    }
-    
-    if (Array.isArray(args)) {
-      return args.map(item => this.normalizeArgumentsUnicode(item, toolName));
-    }
-    
-    if (typeof args === 'object') {
-      const normalized: any = {};
-      for (const [key, value] of Object.entries(args)) {
-        // Normalize both keys and values to prevent Unicode attacks in property names
-        const normalizedKey = typeof key === 'string' ? 
-          UnicodeValidator.normalize(key).normalizedContent : key;
-        normalized[normalizedKey] = this.normalizeArgumentsUnicode(value, toolName);
-      }
-      return normalized;
-    }
-    
-    // For non-string primitive types, return as-is
-    return args;
+    });
   }
-  
+
   /**
    * Get the tool discovery cache
    */

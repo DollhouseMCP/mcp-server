@@ -7,6 +7,9 @@
  * - Not-found refusals and gatekeeper/restriction warnings
  */
 
+import { textResponse } from '../textResponse.js';
+import { ElementMessages } from '../../utils/elementMessages.js';
+import { formatOperationCall } from '../../utils/operationCall.js';
 import { ElementNotFoundError } from '../../utils/ErrorHandler.js';
 import { MCPResponse } from './ElementActivationStrategy.js';
 import { getPermissionHookStatus } from '../../utils/permissionHooks.js';
@@ -21,7 +24,7 @@ function recoveryGuidance(name: string, gatekeeper: ElementGatekeeperPolicy): st
     evaluateCliToolPolicy(tool, {}, [policy]).behavior === 'deny');
   const lines = [];
   if (blocked.length) lines.push(`> This policy limits or blocks ${blocked.join(', ')}. Check the required paths and patterns.`);
-  lines.push('> Check that your reply helper has a scoped allow pattern. To recover, call `get_active_elements` without instructions, then `deactivate_element` with the active type and name, each in a separate request.');
+  lines.push(`> Check that your reply helper has a scoped allow pattern. ${ElementMessages.allowlistRecovery()}`);
   return lines;
 }
 
@@ -42,7 +45,7 @@ export abstract class BaseActivationStrategy {
    * @returns MCP-formatted error response
    */
   protected createErrorResponse(message: string): MCPResponse {
-    return this.textResponse(message);
+    return textResponse(message);
   }
 
   /**
@@ -51,17 +54,7 @@ export abstract class BaseActivationStrategy {
    * @returns MCP-formatted success response
    */
   protected createSuccessResponse(message: string): MCPResponse {
-    return this.textResponse(message);
-  }
-
-  /** The one text response both builders return; MCP-AQL success comes from not throwing. */
-  private textResponse(message: string): MCPResponse {
-    return {
-      content: [{
-        type: "text",
-        text: message
-      }]
-    };
+    return textResponse(message);
   }
 
   /**
@@ -115,13 +108,13 @@ export abstract class BaseActivationStrategy {
     if (requireApproval?.length) {
       parts.push(`> Requires approval for: ${requireApproval.join(', ')} risk tools`);
     }
-    parts.push('> Use `get_effective_cli_policies` to see combined policy state.');
+    parts.push(`> Use \`${formatOperationCall('get_effective_cli_policies')}\` to see combined policy state.`);
     if (hookStatus.installed) {
       parts.push(`> Permission hook detected for ${hookStatus.host ?? 'this client'}. Enforcement depends on using that client configuration.`);
     } else {
       parts.push(
         '> No permission hook detected. These policies are not automatically enforced unless the CLI is launched with `--permission-prompt-tool`.',
-        '> Run `open_setup` and reinstall to wire automatic enforcement.',
+        `> Run \`${formatOperationCall('open_setup')}\` and reinstall to wire automatic enforcement.`,
       );
     }
     return parts.join('\n');

@@ -15,7 +15,8 @@ import {
   PermissionLevel,
   GatekeeperErrorCode,
 } from '../../../../src/handlers/mcp-aql/Gatekeeper.js';
-import type { CRUDEndpoint } from '../../../../src/handlers/mcp-aql/OperationRouter.js';
+import { type CRUDEndpoint, OPERATION_ROUTES } from '../../../../src/handlers/mcp-aql/OperationRouter.js';
+import { ENDPOINT_SAFETY } from '../../../../src/handlers/mcp-aql/types.js';
 import { GatekeeperSession } from '../../../../src/handlers/mcp-aql/GatekeeperSession.js';
 import { GatekeeperConfig } from '../../../../src/handlers/mcp-aql/GatekeeperConfig.js';
 import {
@@ -32,6 +33,11 @@ const legacyGatekeeper: {
 } = Gatekeeper;
 
 describe('Gatekeeper', () => {
+  // Clean up security events after each test to prevent pollution
+  afterEach(() => {
+    SecurityMonitor.clearAllEventsForTesting();
+  });
+
   it('keeps the effective permission table when changing how approvals are collected', () => {
     const names = new Set([
       ...Object.keys(BASE_OPERATION_REGISTRY.routes),
@@ -128,11 +134,6 @@ upgrade_element: UPDATE CONFIRM_SINGLE_USE
 validate_element: READ AUTO_APPROVE
 verify_challenge: CREATE AUTO_APPROVE override"
 `);
-  });
-
-  // Clean up security events after each test to prevent pollution
-  afterEach(() => {
-    SecurityMonitor.clearAllEventsForTesting();
   });
 
   describe('Static validate() - backward compatibility with PermissionGuard', () => {
@@ -281,13 +282,13 @@ verify_challenge: CREATE AUTO_APPROVE override"
       it('should include permission reason in error for CREATE violation', () => {
         expect(() => {
           legacyGatekeeper.validate('create_element', 'READ');
-        }).toThrow(/additive, non-destructive nature/);
+        }).toThrow(/creation, import or synchronization role/);
       });
 
       it('should include permission reason in error for READ violation', () => {
         expect(() => {
           legacyGatekeeper.validate('get_element', 'CREATE');
-        }).toThrow(/read-only, safe nature/);
+        }).toThrow(/query, activation or configuration role/);
       });
 
       it('should include permission reason in error for UPDATE violation', () => {
@@ -305,37 +306,10 @@ verify_challenge: CREATE AUTO_APPROVE override"
   });
 
   describe('getPermissions()', () => {
-    it('should return correct permissions for CREATE endpoint', () => {
-      const permissions = Gatekeeper.getPermissions('CREATE');
-      expect(permissions).toEqual({
-        readOnly: false,
-        destructive: false,
+    it.each(['CREATE', 'READ', 'UPDATE', 'DELETE', 'EXECUTE'] as const)(
+      'uses conservative hints for %s', endpoint => {
+        expect(Gatekeeper.getPermissions(endpoint)).toEqual({ readOnly: false, destructive: true });
       });
-    });
-
-    it('should return correct permissions for READ endpoint', () => {
-      const permissions = Gatekeeper.getPermissions('READ');
-      expect(permissions).toEqual({
-        readOnly: true,
-        destructive: false,
-      });
-    });
-
-    it('should return correct permissions for UPDATE endpoint', () => {
-      const permissions = Gatekeeper.getPermissions('UPDATE');
-      expect(permissions).toEqual({
-        readOnly: false,
-        destructive: true,
-      });
-    });
-
-    it('should return correct permissions for DELETE endpoint', () => {
-      const permissions = Gatekeeper.getPermissions('DELETE');
-      expect(permissions).toEqual({
-        readOnly: false,
-        destructive: true,
-      });
-    });
 
     it('should return the same object reference for repeated calls', () => {
       const perm1 = Gatekeeper.getPermissions('READ');
@@ -461,6 +435,21 @@ verify_challenge: CREATE AUTO_APPROVE override"
         }, BASE_OPERATION_REGISTRY);
         expect(decision.allowed).toBe(true);
         expect(decision.policySource).toBe('session_confirmation');
+      });
+
+      it('checks denials before consuming a canonical approval through another spelling', () => {
+        const activeElements = [{ type: 'skill', name: 'review', metadata: { name: 'review',
+          gatekeeper: { confirm: ['open_installer'] } } }];
+        const input = { operation: 'open_setup', endpoint: 'READ' as const, activeElements };
+        const alias = { ...input, operation: 'open_installer' };
+        expect(gatekeeper.enforce(input, BASE_OPERATION_REGISTRY).confirmationPending).toBe(true);
+        gatekeeper.recordConfirmation(input.operation, PermissionLevel.CONFIRM_SINGLE_USE);
+        const deny = { type: 'skill', name: 'block', metadata: { name: 'block', gatekeeper: { deny: ['open_setup'] } } };
+        expect(gatekeeper.enforce({ ...alias, activeElements: [...activeElements, deny] }, BASE_OPERATION_REGISTRY))
+          .toMatchObject({ allowed: false, permissionLevel: PermissionLevel.DENY });
+        expect(gatekeeper.enforce(alias, BASE_OPERATION_REGISTRY))
+          .toMatchObject({ allowed: true, policySource: 'session_confirmation' });
+        expect(gatekeeper.enforce(input, BASE_OPERATION_REGISTRY).confirmationPending).toBe(true);
       });
 
       it('preserves a one-shot default through element confirm, inspection and intervening deny', () => {
@@ -977,18 +966,10 @@ verify_challenge: CREATE AUTO_APPROVE override"
       });
     });
 
-    it('should ensure only READ endpoint is marked as readOnly', () => {
-      expect(Gatekeeper.getPermissions('CREATE').readOnly).toBe(false);
-      expect(Gatekeeper.getPermissions('READ').readOnly).toBe(true);
-      expect(Gatekeeper.getPermissions('UPDATE').readOnly).toBe(false);
-      expect(Gatekeeper.getPermissions('DELETE').readOnly).toBe(false);
-    });
-
-    it('should ensure UPDATE and DELETE endpoints are marked as destructive', () => {
-      expect(Gatekeeper.getPermissions('CREATE').destructive).toBe(false);
-      expect(Gatekeeper.getPermissions('READ').destructive).toBe(false);
-      expect(Gatekeeper.getPermissions('UPDATE').destructive).toBe(true);
-      expect(Gatekeeper.getPermissions('DELETE').destructive).toBe(true);
+    it('agrees with the published endpoint safety map', () => {
+      for (const endpoint of Object.values(OPERATION_ROUTES).map(route => route.endpoint)) {
+        expect(Gatekeeper.getPermissions(endpoint)).toEqual(ENDPOINT_SAFETY['mcp_aql_' + endpoint.toLowerCase()]);
+      }
     });
 
     it('should log audit events to SecurityMonitor for denied operations', () => {

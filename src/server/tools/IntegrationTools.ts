@@ -1,7 +1,7 @@
-import { env } from '../../config/env.js';
+import type { IntegrationInvocationContext } from '../../security/IntegrationEntryPoint.js';
 import { describeIntegrationInvocation, describeIntegrationSkillStatus, integrationDescribeToolDescription, integrationCallGuidance, formatIntegrationGuidance } from './IntegrationInvocation.js';
 import { hasIntegrationRequestKeys } from '../../security/IntegrationRequestEnvelope.js';
-import type { OperationRegistry } from '../../handlers/mcp-aql/OperationRegistry.js';
+import type { IntegrationOperationHandler, OperationRegistry } from '../../handlers/mcp-aql/OperationRegistry.js';
 import { INTEGRATION_MANAGEMENT_OPERATIONS, type IntegrationManagementOperation } from '../../handlers/mcp-aql/IntegrationManagementOperations.js';
 import type { ToolDefinition, ToolHandler } from '../../handlers/types/ToolTypes.js';
 import { IntegrationRequestError } from '../../web-console/modules/integrations/IntegrationRequestGateway.js';
@@ -21,7 +21,7 @@ import type {
   IntegrationPolicyDenial,
 } from '../../web-console/modules/integrations/AuthorizedIntegrationGateway.js';
 
-const PROVIDER_DESCRIPTION = 'Integration provider id.';
+const PROVIDER_PROPERTY = { type: 'string', description: 'Integration provider id.' } as const;
 const MAX_REMOTE_SCHEMA_DEPTH = 12;
 const MAX_REMOTE_SCHEMA_NODES = 1_024;
 const MAX_REMOTE_SCHEMA_KEYS = 128;
@@ -38,20 +38,15 @@ const REMOTE_SCHEMA_ANNOTATION_KEYS = new Set([
 
 export function getIntegrationTools(
   gateway: AuthorizedIntegrationGateway,
-  operationCatalog?: AuthorizedIntegrationOperationCatalog | null,
-  includeCatalogTools = true,
-): Array<{ tool: ToolDefinition; handler: ToolHandler }> {
-  const tools: Array<{ tool: ToolDefinition; handler: ToolHandler }> = [{
+): Array<{ tool: ToolDefinition; handler: IntegrationOperationHandler }> {
+  return [{
     tool: {
       name: 'integration_request',
-      description: `Call a connected REST integration through ${integrationCallGuidance('integration_request')}${env.MCP_INTERFACE_MODE === 'discrete' ? '' : ' with operation and nested params'}. Writes require exact-input approval by default. Credentials are injected server-side and never returned.`,
+      description: `Call a connected REST integration through ${integrationCallGuidance('integration_request')} with operation and nested params. Writes require exact-input approval by default. Credentials are injected server-side and never returned.`,
       inputSchema: {
         type: 'object',
         properties: {
-          provider: {
-            type: 'string',
-            description: PROVIDER_DESCRIPTION,
-          },
+          provider: { ...PROVIDER_PROPERTY },
           method: {
             type: 'string',
             enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
@@ -76,19 +71,19 @@ export function getIntegrationTools(
         destructiveHint: true,
       },
     },
-    handler: async (args: unknown, context) => {
+    handler: async (args: unknown, context: IntegrationInvocationContext) => {
       try {
         const request = readArgs(args);
         const outcome = await gateway.request(request, context);
         if (!outcome.ok) return policyDenialResponse(outcome);
-        return textResponse({
+        return jsonResponse({
           ok: true,
           result: outcome.result,
           approvalContext: outcome.approvalContext,
         });
       } catch (error) {
         if (error instanceof IntegrationRequestError) {
-          return textResponse({
+          return jsonResponse({
             ok: false,
             error: {
               code: error.code,
@@ -101,25 +96,21 @@ export function getIntegrationTools(
       }
     },
   }];
-  if (operationCatalog) {
-    if (includeCatalogTools) tools.push(...getIntegrationOperationTools(operationCatalog), ...getIntegrationReadTools(operationCatalog));
-  }
-  return tools;
 }
 
 /** Internal operation registrations, never standalone tools. */
-export function getIntegrationManagementTools(catalog: AuthorizedIntegrationOperationCatalog, operations: OperationRegistry): Array<{ tool: ToolDefinition; handler: ToolHandler }> {
+export function getIntegrationManagementTools(catalog: AuthorizedIntegrationOperationCatalog, operations: OperationRegistry): Array<{ tool: ToolDefinition; handler: IntegrationOperationHandler }> {
   return (Object.keys(INTEGRATION_MANAGEMENT_OPERATIONS) as IntegrationManagementOperation[]).map(name => {
     const definition = INTEGRATION_MANAGEMENT_OPERATIONS[name];
     const spec = definition.resource === 'openapi_spec';
     const update = definition.action === 'update';
-    const properties: Record<string, object> = { provider: { type: 'string', description: PROVIDER_DESCRIPTION } };
+    const properties: Record<string, object> = { provider: { ...PROVIDER_PROPERTY } };
     if (spec) {
       properties.spec = { type: 'object', description: 'OpenAPI 3.x JSON object. Spec writes never persist a skill.' };
       properties.source_url = { type: 'string', description: 'Optional HTTPS source URL.' };
       if (update) properties.expected_spec_hash = { type: 'string', description: formatIntegrationGuidance('Optional current specHash from list_integration_operations; mismatches fail without writes.') };
     } else {
-      properties.skill_name = { type: 'string', description: 'Exact target skill name; defaults to the generated name. For a new revision use create_integration_skill with a different name.' };
+      properties.skill_name = { type: 'string', description: formatIntegrationGuidance('Exact target skill name; defaults to the generated name. For a new revision use create_integration_skill with a different name.') };
       if (update) properties.expected_content_hash = { type: 'string', description: 'Optional content_hash from a successful skill write or current_content_hash from a conflict response; mismatches fail without writes.' };
     }
     return {
@@ -141,7 +132,7 @@ export function getIntegrationManagementTools(catalog: AuthorizedIntegrationOper
               ...(input.expected_content_hash === undefined ? {} : { expectedContentHash: input.expected_content_hash as string }),
             }, operations);
           if (!outcome.ok) return policyDenialResponse(outcome, integrationCallGuidance(name));
-          return textResponse({ ok: true, result: outcome.result, approvalContext: outcome.approvalContext });
+          return jsonResponse({ ok: true, result: outcome.result, approvalContext: outcome.approvalContext });
         } catch (error) {
           if (error instanceof IntegrationOperationCatalogError) return catalogErrorResponse(error);
           throw error;
@@ -155,16 +146,16 @@ function validateManagementInput(input: Record<string, unknown>, operation: Inte
   const definition = INTEGRATION_MANAGEMENT_OPERATIONS[operation];
   if (Object.hasOwn(input, 'regenerate_skill')) {
     throw new IntegrationOperationCatalogError('integration_separate_skill_write_required',
-      `Spec and skill writes are separate. Use mcp_aql_${definition.action} / ${definition.action}_integration_skill with provider and optional skill_name.`, 400);
+      `Spec and skill writes are separate. Use ${definition.action}_integration_skill with provider and optional skill_name.`, 400);
   }
   const unknown = Object.keys(input).find(key => key !== 'fields' && !Object.hasOwn(properties, key));
   if (unknown) throw new IntegrationOperationCatalogError('integration_management_invalid_input',
-    `Unsupported parameter ${unknown}. Use mcp_aql_${definition.action} / ${operation} with ${Object.keys(properties).join(', ')}; no upsert, overwrite or force behavior is supported.`, 400);
+    `Unsupported parameter ${unknown}. Use ${operation} with ${Object.keys(properties).join(', ')}; no upsert, overwrite or force behavior is supported.`, 400);
   if (input.expected_spec_hash !== undefined && (typeof input.expected_spec_hash !== 'string' || !/^[a-f0-9]{64}$/u.test(input.expected_spec_hash))) {
-    throw new IntegrationOperationCatalogError('integration_spec_invalid_hash', 'Use mcp_aql_update / update_integration_spec with provider, spec and expected_spec_hash from mcp_aql_read / list_integration_operations.', 400);
+    throw new IntegrationOperationCatalogError('integration_spec_invalid_hash', 'Use update_integration_spec with provider, spec and expected_spec_hash from list_integration_operations.', 400);
   }
   if (input.expected_content_hash !== undefined && (typeof input.expected_content_hash !== 'string' || !/^[a-f0-9]{64}$/u.test(input.expected_content_hash))) {
-    throw new IntegrationOperationCatalogError('integration_skill_invalid_hash', 'Use mcp_aql_update / update_integration_skill with provider, skill_name and a lowercase SHA-256 expected_content_hash from content_hash in a successful skill write or current_content_hash in a conflict response.', 400);
+    throw new IntegrationOperationCatalogError('integration_skill_invalid_hash', 'Use update_integration_skill with provider, skill_name and a lowercase SHA-256 expected_content_hash from content_hash in a successful skill write or current_content_hash in a conflict response.', 400);
   }
 }
 
@@ -194,120 +185,19 @@ export async function getRemoteMcpBridgeTools(
   return remoteTools.map(remoteTool => remoteMcpToolRegistration(remoteTool, bridge, usedNames));
 }
 
-function getIntegrationOperationTools(
-  operationCatalog: AuthorizedIntegrationOperationCatalog,
-): Array<{ tool: ToolDefinition; handler: ToolHandler }> {
-  return [
-    {
-      tool: {
-        name: 'ingest_openapi_spec',
-        description: 'Validate, normalize, and store an OpenAPI spec for a user-owned integration descriptor. Optionally regenerates the bounded derived skill helper.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            provider: {
-              type: 'string',
-              description: PROVIDER_DESCRIPTION,
-            },
-            spec: {
-              type: 'object',
-              description: 'OpenAPI 3.x JSON object.',
-            },
-            source_url: {
-              type: 'string',
-              description: 'Optional HTTPS source URL for the spec.',
-            },
-            regenerate_skill: {
-              type: 'boolean',
-              description: 'Regenerate the derived editable skill helper after storing the spec.',
-            },
-          },
-          required: ['provider', 'spec'],
-        },
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-        },
-      },
-      handler: async (args: unknown) => {
-        try {
-          const input = readObject(args);
-          const outcome = await operationCatalog.ingestOpenApiSpec({
-            provider: readRequiredString(input.provider, 'provider'),
-            spec: readRequiredRecord(input.spec, 'spec'),
-            sourceUrl: readOptionalString(input.source_url, 'source_url'),
-            regenerateSkill: input.regenerate_skill === true,
-          });
-          if (!outcome.ok) return policyDenialResponse(outcome, 'ingest_openapi_spec');
-          return textResponse({
-            ok: true,
-            result: outcome.result,
-          });
-        } catch (error) {
-          if (error instanceof IntegrationOperationCatalogError) {
-            return catalogErrorResponse(error);
-          }
-          throw error;
-        }
-      },
-    },
-    {
-      tool: {
-        name: 'regenerate_integration_skill',
-        description: 'Regenerate the bounded editable skill helper from the stored OpenAPI spec and currently granted scopes.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            provider: {
-              type: 'string',
-              description: PROVIDER_DESCRIPTION,
-            },
-          },
-          required: ['provider'],
-        },
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-        },
-      },
-      handler: async (args: unknown) => {
-        try {
-          const input = readObject(args);
-          const outcome = await operationCatalog.regenerateSkill({
-            provider: readRequiredString(input.provider, 'provider'),
-          });
-          if (!outcome.ok) return policyDenialResponse(outcome, 'regenerate_integration_skill');
-          return textResponse({
-            ok: true,
-            result: outcome.result,
-          });
-        } catch (error) {
-          if (error instanceof IntegrationOperationCatalogError) {
-            return catalogErrorResponse(error);
-          }
-          throw error;
-        }
-      },
-    },
-  ];
-}
-
-/** Shared READ adapters for discrete tools and configured MCP-AQL operations. */
+/** MCP-AQL READ operation adapters for integration discovery. */
 export function getIntegrationReadTools(
   operationCatalog: AuthorizedIntegrationOperationCatalog,
-): Array<{ tool: ToolDefinition; handler: ToolHandler }> {
+): Array<{ tool: ToolDefinition; handler: IntegrationOperationHandler }> {
   return [
     {
       tool: {
-        name: 'list_operations',
+        name: 'list_integration_operations',
         description: 'List OpenAPI-derived operations available for a connected integration. The stored spec is the contract; generated skill text is only a bounded helper projection.',
         inputSchema: {
           type: 'object',
           properties: {
-            provider: {
-              type: 'string',
-              description: PROVIDER_DESCRIPTION,
-            },
+            provider: { ...PROVIDER_PROPERTY },
             include_unavailable: {
               type: 'boolean',
               description: 'Include operations unavailable under the currently granted scopes.',
@@ -327,7 +217,7 @@ export function getIntegrationReadTools(
       handler: async (args: unknown) => {
         try {
           const input = readObject(args);
-          return textResponse({
+          return jsonResponse({
             ok: true,
             result: describeIntegrationSkillStatus(await operationCatalog.listOperations({
               provider: readRequiredString(input.provider, 'provider'),
@@ -345,15 +235,12 @@ export function getIntegrationReadTools(
     },
     {
       tool: {
-        name: 'describe_operation',
+        name: 'describe_integration_operation',
         description: integrationDescribeToolDescription(),
         inputSchema: {
           type: 'object',
           properties: {
-            provider: {
-              type: 'string',
-              description: PROVIDER_DESCRIPTION,
-            },
+            provider: { ...PROVIDER_PROPERTY },
             operation_id: {
               type: 'string',
               description: `Operation id from ${integrationCallGuidance('list_integration_operations')}.`,
@@ -369,7 +256,7 @@ export function getIntegrationReadTools(
       handler: async (args: unknown) => {
         try {
           const input = readObject(args);
-          return textResponse({
+          return jsonResponse({
             ok: true,
             result: describeIntegrationInvocation(await operationCatalog.describeOperation({
               provider: readRequiredString(input.provider, 'provider'),
@@ -430,7 +317,7 @@ function promotedToolRegistration(
           // normal list-changed notification. The attempted call fails closed;
           // it never rebinds an old tool name to a mutated descriptor/spec.
           invalidateTool(toolName);
-          return textResponse({
+          return jsonResponse({
             ok: false,
             error: {
               code: 'integration_promoted_tool_stale',
@@ -452,7 +339,7 @@ function promotedToolRegistration(
         };
         const outcome = await gateway.request(request, { entry_point: 'promoted_tool' });
         if (!outcome.ok) {
-          return textResponse({
+          return jsonResponse({
             ok: false,
             error: approvalRetryError(outcome, toolName),
             approvalRequest: outcome.approvalRequest,
@@ -463,7 +350,7 @@ function promotedToolRegistration(
             },
           });
         }
-        return textResponse({
+        return jsonResponse({
           ok: true,
           result: outcome.result,
           approvalContext: outcome.approvalContext,
@@ -475,7 +362,7 @@ function promotedToolRegistration(
         });
       } catch (error) {
         if (error instanceof IntegrationRequestError) {
-          return textResponse({
+          return jsonResponse({
             ok: false,
             error: {
               code: error.code,
@@ -515,13 +402,13 @@ function remoteMcpToolRegistration(
           arguments: args,
         });
         if (!outcome.ok) return policyDenialResponse(outcome, toolName);
-        return textResponse({
+        return jsonResponse({
           ok: true,
           result: outcome.result,
         });
       } catch (error) {
         if (error instanceof IntegrationRemoteMcpBridgeError) {
-          return textResponse({
+          return jsonResponse({
             ok: false,
             error: {
               code: error.code,
@@ -744,7 +631,7 @@ function approvalRetryError(denial: IntegrationPolicyDenial, retryCall: string) 
 }
 
 function policyDenialResponse(denial: IntegrationPolicyDenial, retryCall = integrationCallGuidance('integration_request')) {
-  return textResponse({
+  return jsonResponse({
     ok: false,
     error: approvalRetryError(denial, retryCall),
     approvalRequest: denial.approvalRequest,
@@ -752,7 +639,7 @@ function policyDenialResponse(denial: IntegrationPolicyDenial, retryCall = integ
   });
 }
 
-function textResponse(value: unknown) {
+function jsonResponse(value: unknown) {
   return {
     content: [{
       type: 'text',
@@ -762,7 +649,7 @@ function textResponse(value: unknown) {
 }
 
 function catalogErrorResponse(error: IntegrationOperationCatalogError) {
-  return textResponse({
+  return jsonResponse({
     ok: false,
     error: {
       code: error.code,

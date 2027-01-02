@@ -1,3 +1,5 @@
+import { resolveOperationName } from '../OperationRouter.js';
+import { retiredNotices } from './RetiredTools.js';
 /**
  * Element Policies
  *
@@ -12,6 +14,7 @@
  * 4. Operation default permission (fallback)
  */
 
+import { formatOperationCall } from '../../../utils/operationCall.js';
 import { type OperationRegistry } from '../OperationRegistry.js';
 import {
   PermissionLevel,
@@ -46,6 +49,8 @@ export interface ActiveElement {
   name: string;
   metadata: ElementMetadataWithPolicy;
   executionIdentity?: PersistedActivationIdentity;
+  /** Rule-free owners from this session's live snapshot, for standalone deactivation only. */
+  recoveryOwners?: ActiveElement[];
 }
 
 export interface GatekeeperPolicyDiagnostics {
@@ -110,14 +115,20 @@ function applyScopeRestriction(
   return true;
 }
 
+/** Stored names can predate canonical spelling. Never interpret them as globs. */
+function matchesOperation(names: string[] | undefined, operation: string, routes: OperationRegistry['routes']): boolean {
+  return names?.some(name => resolveOperationName(name, routes) === operation) ?? false;
+}
+
 function applyConfirmPolicy(
   state: ElementPolicyResolutionState,
   element: ActiveElement,
   policy: ElementGatekeeperPolicy,
   operation: string,
+  routes: OperationRegistry['routes'],
 ): void {
   if (state.scopeBlocked
-      || !policy.confirm?.includes(operation)
+      || !matchesOperation(policy.confirm, operation, routes)
       || state.permissionLevel === PermissionLevel.DENY) return;
 
   state.permissionLevel = state.defaultLevel === PermissionLevel.CONFIRM_SINGLE_USE
@@ -133,9 +144,10 @@ function applyAllowPolicy(
   element: ActiveElement,
   policy: ElementGatekeeperPolicy,
   operation: string,
+  routes: OperationRegistry['routes'],
 ): void {
   if (state.scopeBlocked
-      || !policy.allow?.includes(operation)
+      || !matchesOperation(policy.allow, operation, routes)
       || !canOperationBeElevated(operation)) return;
 
   if (state.confirmedByElement) {
@@ -173,6 +185,7 @@ export function resolveElementPolicy(
   targetElementType: string | undefined,
   operations: OperationRegistry
 ): ElementPolicyResult {
+  operation = resolveOperationName(operation, operations.routes);
   const defaultLevel = getDefaultPermissionLevel(operation, operations);
   const state: ElementPolicyResolutionState = {
     defaultLevel,
@@ -186,7 +199,7 @@ export function resolveElementPolicy(
     const policy = element.metadata.gatekeeper;
     if (!policy) continue;
 
-    if (policy.deny?.includes(operation)) {
+    if (matchesOperation(policy.deny, operation, operations.routes)) {
       return {
         permissionLevel: PermissionLevel.DENY,
         sourceElement: element.name,
@@ -197,8 +210,8 @@ export function resolveElementPolicy(
     }
 
     if (applyScopeRestriction(state, element, policy, targetElementType)) continue;
-    applyConfirmPolicy(state, element, policy, operation);
-    applyAllowPolicy(state, element, policy, operation);
+    applyConfirmPolicy(state, element, policy, operation, operations.routes);
+    applyAllowPolicy(state, element, policy, operation, operations.routes);
   }
 
   if (state.scopeBlocked) {
@@ -226,13 +239,15 @@ function createDenyDecision(
   targetElementType?: string,
 ): GatekeeperDecision {
   const { permissionLevel, sourceElement, scopeBlocked } = result;
+  const agentName = sourceElement ?? '<agent name>';
+  const abortCall = formatOperationCall('abort_execution', { element_name: agentName });
   if (scopeBlocked) {
     return {
       allowed: false,
       permissionLevel,
       errorCode: GatekeeperErrorCode.SCOPE_RESTRICTION,
       reason: `Operation "${operation}" is not allowed on element type "${targetElementType}" due to scope restrictions in active element "${sourceElement}"`,
-      suggestion: `If "${sourceElement}" is an executing agent, call abort_execution for it. Otherwise, deactivate the element or use a different element type`,
+      suggestion: `If "${sourceElement}" is an executing agent, call ${abortCall}. Otherwise, deactivate the element or use a different element type`,
       policySource: 'element_policy',
       sourceIdentity: result.sourceIdentity,
     };
@@ -243,7 +258,7 @@ function createDenyDecision(
     permissionLevel,
     errorCode: GatekeeperErrorCode.ELEMENT_POLICY_VIOLATION,
     reason: `Operation "${operation}" is blocked by active element "${sourceElement}"'s deny policy`,
-    suggestion: `If "${sourceElement}" is an executing agent, call abort_execution for it. Otherwise, deactivate the element to proceed`,
+    suggestion: `If "${sourceElement}" is an executing agent, call ${abortCall}. Otherwise, deactivate the element to proceed`,
     policySource: 'element_policy',
     sourceIdentity: result.sourceIdentity,
   };
@@ -474,17 +489,25 @@ export function getGatekeeperAuthoringErrors(record: Record<string, unknown> | u
   return getGatekeeperAuthoringIssues(record).map(issue => issue.message);
 }
 
+function policyIssuePath(error: unknown): string {
+  return error instanceof Error && 'policyPath' in error && typeof error.policyPath === 'string' ? error.policyPath : '';
+}
+
 /** Retain parser-owned field locations for authored policy refusals. */
-export function getGatekeeperAuthoringIssues(record: Record<string, unknown> | undefined): {path: string; message: string}[] {
+export function getGatekeeperAuthoringIssues(record: Record<string, unknown> | undefined, authored?: Record<string, unknown>): {path: string; message: string}[] {
   if (!record || typeof record !== 'object') return [];
   const issues: {path: string; message: string}[] = [];
   if (Object.hasOwn(record, 'externalRestrictions')) issues.push({path:'externalRestrictions',
     message:'Invalid gatekeeper policy: externalRestrictions must be nested under gatekeeper.externalRestrictions'});
   if (record.gatekeeper !== undefined) {
     try {
-      parseElementPolicy({gatekeeper:record.gatekeeper});
+      const policy = parseElementPolicy({gatekeeper:record.gatekeeper});
+      const fields = (authored?.gatekeeper as ElementGatekeeperPolicy | undefined)?.externalRestrictions;
+      if (fields) issues.push(...retiredNotices(policy?.externalRestrictions)
+        .filter(n => n.explicit && Object.hasOwn(fields, n.field))
+        .map(n => ({ path: 'gatekeeper.externalRestrictions.' + n.field, message: n.message })));
     } catch (error) {
-      const field = error instanceof Error && 'policyPath' in error && typeof error.policyPath === 'string' ? error.policyPath : '';
+      const field = policyIssuePath(error);
       issues.push({path:field ? `gatekeeper.${field}` : 'gatekeeper', message:error instanceof Error ? error.message : String(error)});
     }
   }
@@ -859,7 +882,7 @@ function getGatekeeperFixGuidance(message: string): string | undefined {
   }
 
   if (message.includes('must be an array') || message.includes('must contain only strings')) {
-    return 'Use YAML arrays of strings, for example denyPatterns: ["Bash:rm *"] or allow: ["read_*"].';
+    return 'Use YAML arrays of strings, for example denyPatterns: ["Bash:rm *"] or allow: ["list_elements"].';
   }
 
   if (message.includes('scopeRestrictions must be an object')) {

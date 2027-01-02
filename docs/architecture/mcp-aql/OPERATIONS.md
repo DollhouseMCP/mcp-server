@@ -139,7 +139,7 @@ interface OperationFailure {
 
 ## CREATE Operations
 
-CREATE operations are additive and non-destructive.
+CREATE includes sync operations. Mirror pulls can delete local elements.
 
 ### create_element
 
@@ -292,7 +292,7 @@ Add an entry to a memory element.
 
 ## READ Operations
 
-READ operations are safe and read-only.
+READ includes activation and configuration writes that change session state or settings.
 
 ### list_elements
 

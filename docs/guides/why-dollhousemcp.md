@@ -184,14 +184,7 @@ By collapsing dozens of individual MCP tools into 5 typed endpoints (Create, Rea
 - **Introspection as capability discovery**: The LLM doesn't need to know every operation at startup. It discovers available operations via `introspect`, reducing token overhead and eliminating stale tool definitions.
 - **Audit granularity**: Every operation passes through the same dispatch pipeline, so logging, gatekeeper enforcement, and telemetry apply uniformly.
 
-The CRUDE endpoint model maps naturally to permission levels:
-- **Create** → `CONFIRM_SESSION` (confirm once per session)
-- **Read** → `AUTO_APPROVE` (safe, no side effects)
-- **Update** → `CONFIRM_SINGLE_USE` (confirm every time)
-- **Delete** → `CONFIRM_SINGLE_USE` (cannot be elevated)
-- **Execute** → `CONFIRM_SINGLE_USE` (agent execution, highest scrutiny)
-
-This means the *shape of the API itself* encodes security policy.
+READ defaults to `AUTO_APPROVE`, CREATE to `CONFIRM_SESSION`, and UPDATE, DELETE and EXECUTE to `CONFIRM_SINGLE_USE`. Individual operations and active elements can change these defaults, but the server itself confirms ordinary pending calls for that dispatch alone. Human approval requires a host prompt, a permission hook or a separate approval process, as described in the [Gatekeeper confirmation model](../security/gatekeeper-confirmation-model.md).
 
 ---
 

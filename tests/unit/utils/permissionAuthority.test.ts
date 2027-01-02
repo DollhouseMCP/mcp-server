@@ -1,3 +1,4 @@
+import { authorityWarnings } from '../../../src/handlers/mcp-aql/GatekeeperHandler.js';
 import { env } from '../../../src/config/env.js';
 import { afterEach, beforeEach, describe, expect, it } from '@jest/globals';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -14,7 +15,8 @@ import {
 describe('permissionAuthority', () => {
   const settings = env as unknown as Record<string, unknown>;
   const previousServerName = settings.DOLLHOUSE_MCP_SERVER_NAME;
-  const forced = ['mcp__dollhousemcp__mcp_aql_execute*', 'mcp__DollhouseMCP__mcp_aql_execute*'];
+  const forced = ['mcp__dollhousemcp__mcp_aql_execute*', 'mcp__dollhousemcp__mcp_aql',
+    'mcp__DollhouseMCP__mcp_aql_execute*', 'mcp__DollhouseMCP__mcp_aql'];
   const now = new Date('2026-04-17T14:00:00.000Z');
   let tempHome: string;
   let settingsPath: string;
@@ -34,6 +36,40 @@ describe('permissionAuthority', () => {
   afterEach(async () => {
     settings.DOLLHOUSE_MCP_SERVER_NAME = previousServerName;
     await rm(tempHome, { recursive: true, force: true });
+  });
+
+  it('reports removed managed rules only at sync and hides rule text from remote sessions', async () => {
+    const retired = 'mcp__dollhousemcp__get_agent_state';
+    await sync({ combinedDenyPatterns: [retired] });
+    const before = await readPermissionAuthorityState(tempHome);
+    const owner = { userId: 'owner', sessionId: 'local', tenantId: null, createdAt: Date.now(), transport: 'stdio' as const };
+    expect(authorityWarnings(before, owner).warnings?.join(' ')).toContain(retired);
+    expect(authorityWarnings(before, { ...owner, transport: 'http' }).warnings).toEqual(['Review Claude Code permission settings locally.']);
+    const after = await setPermissionAuthorityMode({ homeDir: tempHome, host: 'claude-code', mode: 'authoritative', now, policies: {} });
+    expect(after.warnings?.join(' ')).toContain('Removed from Claude Code settings');
+    expect(after.warnings?.join(' ')).toContain(retired);
+    expect((await readPermissionAuthorityState(tempHome)).warnings?.join(' ') ?? '').not.toContain(retired);
+  });
+
+  it('flags dead host rules on read and sync while preserving the host entry', async () => {
+    settings.DOLLHOUSE_MCP_SERVER_NAME = 'personal';
+    const deny = ['mcp__personal__get_agent_state'];
+    await writeFile(settingsPath, JSON.stringify({ permissions: { deny } }));
+    const initial = await readPermissionAuthorityState(tempHome);
+    expect(initial.warnings?.join(' ')).toContain('get_execution_state');
+    expect(initial.warnings?.join(' ')).toContain('no longer matches anything and must be rewritten');
+    expect(initial.warnings?.join(' ')).not.toContain('The hook checks');
+    const result = await setPermissionAuthorityMode({ homeDir: tempHome, host: 'claude-code', mode: 'authoritative',
+      policies: { combinedAllowPatterns: ['mcp__personal__delete_element'] } });
+    expect(result.warnings?.join(' ')).toContain('delete_element via mcp_aql_delete');
+    expect(JSON.parse(await readFile(settingsPath, 'utf8')).permissions.deny).toEqual(deny);
+  });
+
+  it('does not warn about the managed endpoint asks at sync or read', async () => {
+    const result = await setPermissionAuthorityMode({ homeDir: tempHome, host: 'claude-code', mode: 'authoritative', policies: {} });
+    expect(JSON.parse(await readFile(settingsPath, 'utf8')).permissions.ask).toEqual(expect.arrayContaining(forced));
+    expect(result.warnings).toBeUndefined();
+    expect((await readPermissionAuthorityState(tempHome)).warnings).toBeUndefined();
   });
 
   it('defaults to shared mode when no state file exists', async () => {
@@ -81,6 +117,74 @@ describe('permissionAuthority', () => {
     expect(written._dollhousePermissionAuthority.hiddenAllows).toEqual([]);
   });
 
+  it.each(['user', 'managed'])('suppresses %s grants only against mandatory MCP asks and releases cleanly', async owner => {
+    settings.DOLLHOUSE_MCP_SERVER_NAME = 'PersonalTools';
+    const conflicts = ['mcp__dollhousemcp__*', 'mcp__DollhouseMCP__mcp_aql*', 'mcp__*__mcp_aql',
+      'mcp__DollhouseMCP__mcp_aql_execute', 'mcp__PersonalTools__mcp_aql_execute*', 'mcp__PersonalTools__*',
+      'mcp__PersonalTools__mcp_aql', 'mcp__PersonalTools__mcp_aql_execute_more*'];
+    const grants = ['First', ...conflicts, 'mcp__other__*', 'mcp__PersonalTools__mcp_aql_read'];
+    const raw = JSON.stringify({ permissions: { allow: owner === 'user' ? grants : [] } }, null, 2);
+    await writeFile(settingsPath, raw);
+    const policies = { combinedAllowPatterns: owner === 'managed' ? grants : [] };
+    const written = await sync(policies);
+    expect(written.permissions.ask).toEqual([...forced, 'mcp__PersonalTools__mcp_aql_execute*', 'mcp__PersonalTools__mcp_aql']);
+    expect(written.permissions.allow).toEqual(['First', 'mcp__other__*', 'mcp__PersonalTools__mcp_aql_read']);
+    expect(written._dollhousePermissionAuthority.hiddenAllows).toEqual(owner === 'user' ? conflicts : []);
+    expect(await sync(policies)).toEqual(written);
+    await setPermissionAuthorityMode({ homeDir: tempHome, host: 'claude-code', mode: 'off', now });
+    expect(await readFile(settingsPath, 'utf8')).toBe(raw);
+  });
+
+  it.each(['combinedConfirmPatterns', 'combinedDenyPatterns'] as const)(
+    'keeps the previous handling of user and managed allows against element %s', async key => {
+      const allow = ['Bash', 'Read*', 'Edit:file', 'Exact', 'mcp__other__*'];
+      await writeFile(settingsPath, JSON.stringify({ permissions: { allow } }));
+      const rules = ['Bash:rm -rf*', 'Read:private', 'Edit:*', 'Exact', 'mcp__other__tool', 'Write:file', 'Fetch:*'];
+      const written = await sync({ [key]: rules, combinedAllowPatterns: ['Write*', 'Fetch:item'] });
+      expect(written.permissions.allow).toEqual(['Bash', 'Read*', 'Edit:file', 'mcp__other__*', 'Write*']);
+      expect(written.permissions[key === 'combinedConfirmPatterns' ? 'ask' : 'deny']).toEqual(expect.arrayContaining(rules));
+      expect(written._dollhousePermissionAuthority.hiddenAllows).toEqual(['Exact']);
+      expect((await sync()).permissions.allow).toEqual(allow);
+    });
+
+  it('recovers a user grant hidden by an earlier broad overlap check', async () => {
+    const baseline = { allow: ['Bash'], ask: [], deny: [] };
+    const raw = JSON.stringify({ permissions: baseline });
+    await writeFile(settingsPath, raw);
+    await sync();
+    const added = { allow: [], ask: forced, deny: ['Bash:rm -rf*'] };
+    await writeFile(settingsPath, JSON.stringify({
+      permissions: added,
+      _dollhousePermissionAuthority: {
+        version: 2, host: 'claude-code', syncedAt: now.toISOString(), baseline, added, hiddenAllows: ['Bash'],
+      },
+    }));
+    const updated = await sync({ combinedDenyPatterns: added.deny });
+    expect(updated.permissions).toEqual({ ...added, allow: ['Bash'] });
+    expect(updated._dollhousePermissionAuthority.hiddenAllows).toEqual([]);
+    await setPermissionAuthorityMode({ homeDir: tempHome, host: 'claude-code', mode: 'off', now });
+    expect(await readFile(settingsPath, 'utf8')).toBe(raw);
+  });
+
+  it('reads a prior v2 export with overlapping grants and re-applies ownership on sync', async () => {
+    const baseline = { allow: ['mcp__dollhousemcp__*'], ask: [], deny: [] };
+    const raw = JSON.stringify({ permissions: baseline });
+    await writeFile(settingsPath, raw);
+    await sync();
+    const added = { allow: ['mcp__DollhouseMCP__mcp_aql*'], ask: forced, deny: [] };
+    await writeFile(settingsPath, JSON.stringify({
+      permissions: { ...added, allow: [...baseline.allow, ...added.allow] },
+      _dollhousePermissionAuthority: {
+        version: 2, host: 'claude-code', syncedAt: now.toISOString(), baseline, added, hiddenAllows: [],
+      },
+    }));
+    const updated = await sync({ combinedAllowPatterns: added.allow });
+    expect(updated.permissions.allow).toEqual([]);
+    expect(updated._dollhousePermissionAuthority.hiddenAllows).toEqual(baseline.allow);
+    await setPermissionAuthorityMode({ homeDir: tempHome, host: 'claude-code', mode: 'shared', now });
+    expect(await readFile(settingsPath, 'utf8')).toBe(raw);
+  });
+
   it('ranks deny above ask above allow, including default, legacy and configured execute aliases', async () => {
     settings.DOLLHOUSE_MCP_SERVER_NAME = 'PersonalTools';
     const configured = 'mcp__PersonalTools__mcp_aql_execute*';
@@ -90,14 +194,14 @@ describe('permissionAuthority', () => {
       combinedDenyPatterns: ['Triple', configured, 'Triple'],
     });
     expect(written.permissions).toEqual({
-      allow: [], ask: ['Double', ...forced], deny: ['Triple', configured],
+      allow: [], ask: ['Double', ...forced, 'mcp__PersonalTools__mcp_aql'], deny: ['Triple', configured],
     });
     expect(written._dollhousePermissionAuthority.added).toEqual(written.permissions);
   });
 
   it('asks for all server aliases even when the snapshot allows them', async () => {
     settings.DOLLHOUSE_MCP_SERVER_NAME = 'PersonalTools';
-    const aliases = [...forced, 'mcp__PersonalTools__mcp_aql_execute*'];
+    const aliases = [...forced, 'mcp__PersonalTools__mcp_aql_execute*', 'mcp__PersonalTools__mcp_aql'];
     const written = await sync({ combinedAllowPatterns: aliases });
     expect(written.permissions).toEqual({ allow: [], ask: aliases, deny: [] });
   });

@@ -118,15 +118,17 @@ LLM Request
 
 ### Endpoint Classification
 
-Operations are classified by the CRUDE protocol (see [ADR-001](./ADR-001-CRUDE-PROTOCOL.md)):
+Operations are classified by the CRUDE protocol (see [ADR-001](./ADR-001-CRUDE-PROTOCOL.md)).
 
-| Endpoint | Safety Level | Operations |
-|----------|--------------|------------|
-| `mcp_aql_create` | Additive | create_element, import_element, activate_element, addEntry |
-| `mcp_aql_read` | Safe | list_elements, get_element, search, introspect, render |
-| `mcp_aql_update` | Modifying | edit_element |
-| `mcp_aql_delete` | Destructive | delete_element, clear |
-| `mcp_aql_execute` | Non-idempotent | execute_agent, get_execution_state |
+All five endpoints can change or overwrite state. Counts cover the built-in routes in `OPERATION_ROUTES`.
+
+| Endpoint | Count | Characteristics | Example operations |
+|----------|-------|-----------------|--------------------|
+| `mcp_aql_create` | 17 | Creation, import and synchronization | `create_element`, `import_element`, `addEntry`, `record_execution_step` |
+| `mcp_aql_read` | 47 | Queries, activation and configuration | `list_elements`, `activate_element`, `deactivate_element`, `get_execution_state` |
+| `mcp_aql_update` | 2 | Modifies existing state | `edit_element`, `upgrade_element` |
+| `mcp_aql_delete` | 3 | Removes state | `delete_element`, `clear` |
+| `mcp_aql_execute` | 8 | Runtime lifecycle, non-idempotent (includes `confirm_operation`) | `execute_agent`, `complete_execution`, `confirm_operation` |
 
 ## Adding New Operations
 

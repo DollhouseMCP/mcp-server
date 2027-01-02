@@ -21,7 +21,9 @@
  * @see Issue #247 - Schema-driven operation definitions
  */
 
+import { formatOperationCall } from '../../utils/operationCall.js';
 import type { CRUDEndpoint } from './OperationRouter.js';
+import { COLLECTION_SECTIONS } from '../../types/collection.js';
 import { env } from '../../config/env.js';
 
 // ============================================================================
@@ -47,6 +49,8 @@ export type ParamType =
 export interface ParamDef {
   /** Parameter type for validation */
   type: ParamType;
+  /** Allowed values for introspection and examples. */
+  enum?: readonly string[];
   /** Whether the parameter is required (default: false) */
   required?: boolean;
   /** Default value if not provided */
@@ -240,6 +244,16 @@ const SRC = {
  *  or an array of strings (e.g. element selectors, fields-to-include). */
 const TYPE_STRING_OR_STRING_ARRAY = 'string | string[]';
 
+function collectionContent(method: string, description: string) {
+  return {
+    handler: 'collectionHandler',
+    method,
+    category: CATEGORY.COMMUNITY,
+    optional: true,
+    params: { path: { type: 'string', required: true, description } },
+  } as const;
+}
+
 /**
  * Collection operations schema
  *
@@ -259,11 +273,11 @@ export const COLLECTION_OPERATIONS: OperationSchemaMap = {
     description: 'Browse the DollhouseMCP community collection by section and type',
     optional: true,
     params: {
-      section: { type: 'string', description: 'Collection section to browse' },
+      section: { type: 'string', enum: COLLECTION_SECTIONS, description: 'Collection section to browse' },
       type: { type: 'string', description: 'Element type filter' },
     },
     returns: { name: 'CollectionBrowseResult', kind: 'object', description: 'Browseable collection sections and items' },
-    examples: ['{ operation: "browse_collection", params: { section: "personas" } }'],
+    examples: ['{ operation: "browse_collection", params: { section: "library", type: "personas" } }'],
   },
   search_collection: {
     endpoint: 'READ',
@@ -288,22 +302,21 @@ export const COLLECTION_OPERATIONS: OperationSchemaMap = {
     argBuilder: 'spread',
     params: {
       query: { type: 'string', required: true, description: DESC.SEARCH_QUERY },
+      elementType: { type: 'unknown', description: 'Element type filter (truthy values converted to text, otherwise omitted)' },
+      category: { type: 'unknown', description: 'Category filter (truthy values converted to text, otherwise omitted)' },
+      page: { type: 'unknown', description: 'Page number, 1-indexed (a number; numeric strings are accepted)' },
+      pageSize: { type: 'unknown', description: 'Results per page, 1–100, default 25 (a number; numeric strings are accepted)' },
+      sortBy: { type: 'unknown', description: 'relevance, name or date; other values fall back to relevance' },
     },
     returns: { name: 'EnhancedSearchResult', kind: 'object', description: 'Paginated search results with metadata' },
-    examples: ['{ operation: "search_collection_enhanced", params: { query: "assistant", limit: 10 } }'],
+    examples: ['{ operation: "search_collection_enhanced", params: { query: "assistant", pageSize: 10 } }'],
   },
   get_collection_content: {
     endpoint: 'READ',
-    handler: 'collectionHandler',
-    method: 'getCollectionContent',
-    category: CATEGORY.COMMUNITY,
+    ...collectionContent('getCollectionContent', 'Content path in collection'),
     description: 'Get detailed information about content from the collection',
-    optional: true,
-    params: {
-      path: { type: 'string', required: true, description: 'Content path in collection' },
-    },
     returns: { name: 'CollectionContent', kind: 'object', description: 'Full content and metadata for collection item' },
-    examples: ['{ operation: "get_collection_content", params: { path: "personas/creative-writer.md" } }'],
+    examples: ['{ operation: "get_collection_content", params: { path: "library/personas/creative-writer.md" } }'],
   },
   get_collection_cache_health: {
     endpoint: 'READ',
@@ -318,16 +331,10 @@ export const COLLECTION_OPERATIONS: OperationSchemaMap = {
   },
   install_collection_content: {
     endpoint: 'CREATE',
-    handler: 'collectionHandler',
-    method: 'installContent',
-    category: CATEGORY.COMMUNITY,
+    ...collectionContent('installContent', 'Content path to install'),
     description: 'Install an element from the collection to your local portfolio',
-    optional: true,
-    params: {
-      path: { type: 'string', required: true, description: 'Content path to install' },
-    },
     returns: { name: 'InstallResult', kind: 'object', description: 'Installation result with element name, type, and local file path' },
-    examples: ['{ operation: "install_collection_content", params: { path: "personas/creative-writer.md" } }'],
+    examples: ['{ operation: "install_collection_content", params: { path: "library/personas/creative-writer.md" } }'],
   },
   submit_collection_content: {
     endpoint: 'CREATE',
@@ -340,7 +347,7 @@ export const COLLECTION_OPERATIONS: OperationSchemaMap = {
       content: { type: 'string', required: true, description: 'Content to submit' },
     },
     returns: { name: 'SubmitResult', kind: 'object', description: 'Submission result with GitHub PR URL and status message' },
-    examples: ['{ operation: "submit_collection_content", params: { content: "personas/my-persona" } }'],
+    examples: ['{ operation: "submit_collection_content", params: { content: "my-persona" } }'],
   },
 } as const;
 
@@ -393,7 +400,7 @@ export const AUTH_OPERATIONS: OperationSchemaMap = {
       client_id: { type: 'string', description: 'OAuth client ID' },
     },
     returns: { name: 'OAuthConfig', kind: 'object', description: 'OAuth configuration status' },
-    examples: ['{ operation: "configure_oauth", params: { client_id: "your-client-id" } }'],
+    examples: ['{ operation: "configure_oauth", params: { client_id: "Ov23liABCDEFGHIJKLMN" } }'],
   },
   oauth_helper_status: {
     endpoint: 'READ',
@@ -533,7 +540,7 @@ export const INTROSPECTION_OPERATIONS: OperationSchemaMap = {
     handler: 'elementCRUD', // Uses IntrospectionResolver directly
     method: '__capabilities__', // Special marker for capabilities
     category: 'System Introspection',
-    description: 'Get a high-level map of all server capabilities grouped by user intent. Returns brief descriptions of every available operation organized by category. Use introspect for full details on any specific operation.',
+    description: `Get a high-level map of all server capabilities grouped by user intent. Returns brief descriptions of every available operation organized by category. For one operation's parameters, examples and permissions, call ${formatOperationCall('introspect', { query: 'operations', name: '<operation>' })}.`,
     params: {
       category: { type: 'string', description: 'Filter to a specific category name. Omit to see all categories.' },
     },
@@ -558,11 +565,11 @@ export const PERSONA_OPERATIONS: OperationSchemaMap = {
     description: 'Import a persona from a file path or JSON string',
     optional: true,
     params: {
-      source: { type: 'string', required: true, description: 'File path or JSON string' },
+      source: { type: 'string', required: true, description: 'JSON string or file path on the server. A full path is safest.' },
       overwrite: { type: 'boolean', description: 'Overwrite existing persona' },
     },
     returns: { name: 'ImportResult', kind: 'object', description: 'Import status and persona info' },
-    examples: ['{ operation: "import_persona", params: { source: "/path/to/persona.md", overwrite: true } }'],
+    examples: ['{ operation: "import_persona", params: { source: "persona.md", overwrite: true } }'],
   },
 } as const;
 
@@ -582,15 +589,15 @@ export const CONFIG_OPERATIONS: OperationSchemaMap = {
     params: {
       action: { type: 'string', required: true, description: 'get, set, delete, reset, export, import, wizard' },
       setting: { type: 'string' },
-      value: { type: 'string' },
+      value: { type: 'unknown', description: 'Native setting value validated against the configuration path.' },
       section: { type: 'string' },
       format: { type: 'string' },
       data: { type: 'string' },
     },
     returns: { name: 'ConfigResult', kind: 'object', description: 'Configuration operation result' },
     examples: [
-      '{ operation: "dollhouse_config", params: { action: "get", setting: "debug" } }',
-      '{ operation: "dollhouse_config", params: { action: "set", setting: "logLevel", value: "verbose" } }',
+      '{ operation: "dollhouse_config", params: { action: "get", setting: "autoLoad.enabled" } }',
+      '{ operation: "dollhouse_config", params: { action: "set", setting: "display.indicator.style", value: "minimal" } }',
     ],
   },
   convert_skill_format: {
@@ -721,8 +728,8 @@ export const PORTFOLIO_OPERATIONS: OperationSchemaMap = {
     argBuilder: 'named',
     paramStyle: 'snakeToCamel',
     params: {
-      direction: { type: 'string', default: 'push', description: 'Sync direction: push or pull' },
-      mode: { type: 'string', description: 'Sync mode' },
+      direction: { type: 'string', default: 'push', enum: ['push', 'pull'], description: 'Sync direction: push or pull' },
+      mode: { type: 'string', enum: ['additive', 'mirror', 'backup'], description: 'Pull mode: additive (default), mirror or backup' },
       force: { type: 'boolean', default: false, description: 'Force sync even with conflicts' },
       dry_run: { type: 'boolean', default: false, description: 'Preview changes without applying' },
       confirm_deletions: { type: 'boolean', description: 'Confirm before deleting elements' },
@@ -849,13 +856,45 @@ export const PORTFOLIO_OPERATIONS: OperationSchemaMap = {
       options: { type: 'object', description: 'Operation options (force, dry_run, etc.)' },
     },
     returns: { name: 'ElementManagerResult', kind: 'object', description: 'Element management result: { action, element_name, success, message }' },
-    examples: ['{ operation: "portfolio_element_manager", params: { operation: "download", element_name: "MyPersona", element_type: "persona" } }'],
+    examples: ['{ operation: "portfolio_element_manager", params: { operation: "download", element_name: "MyPersona", element_type: "personas" } }'],
   },
 } as const;
 
 // ============================================================================
 // ElementCRUD Operations Schema (Issue #251)
 // ============================================================================
+
+function elementRead() {
+  return {
+    endpoint: 'READ',
+    handler: 'elementCRUD',
+    method: 'getElementDetails',
+    category: CATEGORY.ELEMENT_LIFECYCLE,
+    needsFullInput: true,
+    argBuilder: 'single', // (elementName, elementType, expandMembers?)
+    params: {
+      ...elementIdentity(),
+      fields: {
+        type: TYPE_STRING_OR_STRING_ARRAY,
+        description: DESC.FIELDS_INCLUDE,
+      },
+      expand_members: EXPAND_MEMBERS,
+    },
+  } as const;
+}
+
+function elementIdentity(description: string = DESC.ELEMENT_TYPE): ParamSchema {
+  return {
+    element_name: { type: 'string', required: true, mapTo: 'elementName', description: DESC.ELEMENT_NAME },
+    element_type: {
+      type: 'string',
+      required: true,
+      mapTo: 'elementType',
+      description,
+      sources: [SRC.INPUT_ELEMENT_TYPE_SNAKE, SRC.INPUT_ELEMENT_TYPE_CAMEL, SRC.PARAMS_ELEMENT_TYPE],
+    },
+  };
+}
 
 /**
  * ElementCRUD operations schema - demonstrates input normalization pattern.
@@ -877,18 +916,11 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
     handler: 'elementCRUD',
     method: 'createElement',
     category: CATEGORY.ELEMENT_LIFECYCLE,
-    description: 'Create a new element of any type. Note: Gatekeeper may return a confirmation prompt instead of creating immediately — use confirm_operation to approve, then retry.',
+    description: 'Create a new element of any type. Policy may refuse the operation. The refusal explains why and what to do next.',
     needsFullInput: true,
     argBuilder: 'namedWithType',
     params: {
-      element_name: { type: 'string', required: true, mapTo: 'elementName', description: DESC.ELEMENT_NAME },
-      element_type: {
-        type: 'string',
-        required: true,
-        mapTo: 'elementType',
-        description: 'Element type (persona, skill, template, agent, memory, ensemble)',
-        sources: [SRC.INPUT_ELEMENT_TYPE_SNAKE, SRC.INPUT_ELEMENT_TYPE_CAMEL, SRC.PARAMS_ELEMENT_TYPE],
-      },
+      ...elementIdentity('Element type (persona, skill, template, agent, memory, ensemble)'),
       description: { type: 'string', required: true, description: 'Element description' },
       // Issue #602 resolved: Both 'instructions' and 'content' are first-class fields with distinct semantic roles.
       instructions: { type: 'string', description: 'Behavioral INSTRUCTIONS — written in active/command voice as directives the AI must follow. For personas: "You ARE a security expert. ALWAYS check for vulnerabilities." For skills: "When triggered, ANALYZE code systematically. CHECK security FIRST." For agents: semantic behavioral profile — how the agent should behave (distinct from systemPrompt which is the raw LLM system message). For templates: rendering directives. Optional for memories and ensembles.' },
@@ -917,8 +949,8 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
       // Layer 2 of the 3-layer gatekeeper system. Layer 1 (route policies) provides automatic
       // baseline security for ALL elements. Layer 2 lets you customize per-element access control.
       // Policies are DYNAMIC — they take effect when the element is activated and revert when deactivated.
-      gatekeeper: { type: 'object', description: 'Per-element security policy that controls what operations are allowed when this element is active. Policies are dynamic — activate the element and the policy takes effect; deactivate it and the restrictions revert. This gives users composable security: a "no-web" persona blocks web access while active, a "read-only" skill auto-approves reads but blocks writes, an ensemble can lock down which agents may be executed. Structure: { allow?: string[], confirm?: string[], deny?: string[], scopeRestrictions?: { allowedTypes?: string[], blockedTypes?: string[] }, externalRestrictions?: { description: string, allowPatterns?: string[], confirmPatterns?: string[], denyPatterns?: string[] } }. Use allow/confirm/deny for MCP-AQL operation patterns like "read_*", "edit_*", "execute_agent", or "delete_element". Use externalRestrictions for external tool or hook patterns like "Read:*", "Edit:*", "Bash:git status*", or "Bash:rm *". Priority: deny > confirm > allow > route default. scopeRestrictions limits which element types the policy applies to (e.g. allowedTypes: ["skill", "template"] means the policy only governs operations on those types). If omitted entirely, the element inherits system defaults which already include confirmation for sensitive operations.' },
-      metadata: { type: 'object', description: 'Additional metadata. For ensembles: include elements array. For skills/templates/memories: category can also be passed here. For memories use retentionDays in whole days or retention_policy.default "permanent".' },
+      gatekeeper: { type: 'object', description: 'Per-element security policy that controls what operations are allowed when this element is active. Policies are dynamic — activate the element and the policy takes effect; deactivate it and the restrictions revert. This gives users composable security: a "no-web" persona blocks web access while active, a skill can allow list_elements and deny delete_element, an ensemble can lock down which agents may be executed. Structure: { allow?: string[], confirm?: string[], deny?: string[], scopeRestrictions?: { allowedTypes?: string[], blockedTypes?: string[] }, externalRestrictions?: { description: string, allowPatterns?: string[], confirmPatterns?: string[], denyPatterns?: string[] } }. Use allow/confirm/deny for MCP-AQL operation lists. Use exact names only, such as "list_elements", "edit_element", "execute_agent", or "delete_element". Use externalRestrictions for external tool or hook patterns like "Read:*", "Edit:*", "Bash:git status*", or "Bash:rm *". Priority: deny > confirm > allow > route default. scopeRestrictions limits which element types the policy applies to (e.g. allowedTypes: ["skill", "template"] means the policy only governs operations on those types). If omitted entirely, the element inherits system defaults which already include confirmation for sensitive operations.' },
+      metadata: { type: 'object', description: 'Additional metadata. For ensembles: include elements array. For skills/templates/memories: category can also be passed here. For memories use metadata.maxEntries (integer 1–1000) for capacity, metadata.tags for tags and retentionDays in whole days or retention_policy.default "permanent".' },
     },
     returns: { name: 'Element', kind: 'object', description: 'Created element with name, type, version, file path, and metadata' },
     examples: [
@@ -926,7 +958,7 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
       '{ operation: "create_element", element_type: "persona", params: { element_name: "MyPersona", description: "A helpful assistant", instructions: "You ARE a helpful assistant. ALWAYS provide clear, accurate responses." } }',
       '{ operation: "create_element", element_type: "agent", params: { element_name: "CodeReviewer", description: "Automated code review agent", instructions: "You are methodical and thorough. ALWAYS check security first. Report issues by severity.", goal: { template: "Review {files} for {review_type} issues", parameters: [{ name: "files", type: "string", required: true }, { name: "review_type", type: "string", required: true }], successCriteria: ["Review completed", "Issues documented"] } } }',
       String.raw`{ operation: "create_element", element_type: "skill", params: { element_name: "CodeReview", description: "Reviews code for quality", instructions: "ANALYZE code systematically. CHECK security patterns FIRST. Report findings by severity.", content: "# Code Review Reference\n\n## Common Patterns\n- OWASP Top 10\n- CWE/SANS Top 25" } }`,
-      '{ operation: "create_element", element_type: "skill", params: { element_name: "read-only-review", description: "Review session with write restrictions", instructions: "When active, ALLOW browsing and analysis but REQUIRE confirmation for edits.", gatekeeper: { allow: ["read_*", "list_*", "search_*", "get_*"], confirm: ["create_*", "edit_*", "update_*"], deny: ["delete_*"], externalRestrictions: { description: "Review shell guardrails", allowPatterns: ["Read:*", "Glob:*", "Grep:*", "Edit:*", "Write:*", "Bash:git push*"], confirmPatterns: ["Edit:*", "Write:*", "Bash:git push*"], denyPatterns: ["Bash:rm *", "WebSearch:*"] } } } }',
+      '{ operation: "create_element", element_type: "skill", params: { element_name: "element-review", description: "Review session with write restrictions", instructions: "When active, ALLOW browsing and analysis but REQUIRE confirmation for edits.", gatekeeper: { allow: ["list_elements", "search_elements", "get_element"], confirm: ["create_element", "edit_element"], deny: ["delete_element"], externalRestrictions: { description: "Review shell guardrails", allowPatterns: ["Read:*", "Glob:*", "Grep:*", "Edit:*", "Write:*", "Bash:git push*"], confirmPatterns: ["Edit:*", "Write:*", "Bash:git push*"], denyPatterns: ["Bash:rm *", "WebSearch:*"] } } } }',
       String.raw`{ operation: "create_element", element_type: "template", params: { element_name: "BugReport", description: "Bug report template", content: "## Bug Report\n\n**Summary:** {{summary}}\n**Steps:** {{steps}}\n**Expected:** {{expected}}", instructions: "Render all sections. NEVER omit required fields." } }`,
       // Memory relationship patterns - naming conventions for element-linked memories:
       // agent-{name}-context: Agent execution state and learned behaviors
@@ -946,7 +978,7 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
     handler: 'elementCRUD',
     method: 'listElements',
     category: CATEGORY.ELEMENT_DISCOVERY,
-    description: 'List elements with pagination, filtering, sorting, and aggregation. Returns structured JSON: { items, pagination, sorting, element_type }. Default: page 1, pageSize 20, sorted by name ascending. TIP: If the user wants to browse, explore, or view their portfolio visually, prefer open_portfolio_browser instead — it opens a full web UI with search, filters, and detail views.',
+    description: "List elements with pagination, filtering, sorting, and aggregation. Returns structured JSON: { items, pagination, sorting, element_type }. Default: page 1, pageSize 20, sorted by name ascending. TIP: If the user wants to browse, explore, or view their portfolio visually, prefer the 'open_portfolio_browser' operation instead — it opens a full web UI with search, filters, and detail views.",
     needsFullInput: true,
     argBuilder: 'typeWithParams', // (type, fullParams) for pagination support
     params: {
@@ -996,28 +1028,8 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
     ],
   },
   get_element: {
-    endpoint: 'READ',
-    handler: 'elementCRUD',
-    method: 'getElementDetails',
-    category: CATEGORY.ELEMENT_LIFECYCLE,
-    description: 'Get a specific element by name. TIP: If the user wants to browse or explore multiple elements rather than retrieve one specific element, prefer open_portfolio_browser instead.',
-    needsFullInput: true,
-    argBuilder: 'single', // (elementName, elementType, expandMembers?)
-    params: {
-      element_name: { type: 'string', required: true, mapTo: 'elementName', description: DESC.ELEMENT_NAME },
-      element_type: {
-        type: 'string',
-        required: true,
-        mapTo: 'elementType',
-        description: DESC.ELEMENT_TYPE,
-        sources: [SRC.INPUT_ELEMENT_TYPE_SNAKE, SRC.INPUT_ELEMENT_TYPE_CAMEL, SRC.PARAMS_ELEMENT_TYPE],
-      },
-      fields: {
-        type: TYPE_STRING_OR_STRING_ARRAY,
-        description: DESC.FIELDS_INCLUDE,
-      },
-      expand_members: EXPAND_MEMBERS,
-    },
+    ...elementRead(),
+    description: "Get a specific element by name. TIP: If the user wants to browse or explore multiple elements rather than retrieve one specific element, prefer the 'open_portfolio_browser' operation instead.",
     returns: { name: 'Element', kind: 'object', description: 'Full element details' },
     examples: [
       '{ operation: "get_element", element_type: "ensemble", params: { element_name: "Dev Team", expand_members: true } }',
@@ -1031,28 +1043,8 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
   // will return extended metadata (e.g., relationship graph, stack membership, gatekeeper
   // policy resolution, activation state, reverse dependencies) once that code path is built out.
   get_element_details: {
-    endpoint: 'READ',
-    handler: 'elementCRUD',
-    method: 'getElementDetails',
-    category: CATEGORY.ELEMENT_LIFECYCLE,
-    description: 'Get detailed information about a specific element including extended metadata. TIP: If the user wants to browse or explore multiple elements rather than retrieve one specific element, prefer open_portfolio_browser instead.',
-    needsFullInput: true,
-    argBuilder: 'single', // (elementName, elementType, expandMembers?)
-    params: {
-      element_name: { type: 'string', required: true, mapTo: 'elementName', description: DESC.ELEMENT_NAME },
-      element_type: {
-        type: 'string',
-        required: true,
-        mapTo: 'elementType',
-        description: DESC.ELEMENT_TYPE,
-        sources: [SRC.INPUT_ELEMENT_TYPE_SNAKE, SRC.INPUT_ELEMENT_TYPE_CAMEL, SRC.PARAMS_ELEMENT_TYPE],
-      },
-      fields: {
-        type: TYPE_STRING_OR_STRING_ARRAY,
-        description: DESC.FIELDS_INCLUDE,
-      },
-      expand_members: EXPAND_MEMBERS,
-    },
+    ...elementRead(),
+    description: "Get detailed information about a specific element including extended metadata. TIP: If the user wants to browse or explore multiple elements rather than retrieve one specific element, prefer the 'open_portfolio_browser' operation instead.",
     returns: { name: 'ElementDetails', kind: 'object', description: 'Complete element with all metadata' },
     examples: [
       '{ operation: "get_element_details", element_type: "ensemble", params: { element_name: "Dev Team", expand_members: true } }',
@@ -1069,22 +1061,15 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
     needsFullInput: true,
     argBuilder: 'namedWithType',
     params: {
-      element_name: { type: 'string', required: true, mapTo: 'elementName', description: DESC.ELEMENT_NAME },
-      element_type: {
-        type: 'string',
-        required: true,
-        mapTo: 'elementType',
-        description: DESC.ELEMENT_TYPE,
-        sources: [SRC.INPUT_ELEMENT_TYPE_SNAKE, SRC.INPUT_ELEMENT_TYPE_CAMEL, SRC.PARAMS_ELEMENT_TYPE],
-      },
-      input: { type: 'object', required: true, description: 'Nested object with fields to update (deep-merged with existing element). For memories set metadata.retentionDays in whole days or metadata.retention_policy.default to "permanent". Common fields (all types): instructions, content, description, tags, triggers, category, gatekeeper. Agent fields: goal, activates, tools, systemPrompt (or system_prompt), autonomy, resilience. Ensemble fields: elements (array of { element_name, element_type, role, priority?, activation? } — merges by name; use _remove: true to remove). Gatekeeper: { allow?, confirm?, deny?, scopeRestrictions?: { allowedTypes?, blockedTypes? } } — dynamic security policy that takes effect when the element is active. Snake_case keys are auto-normalized to camelCase.' },
+      ...elementIdentity(),
+      input: { type: 'object', required: true, description: 'Nested object with fields to update (deep-merged with existing element). For memories use metadata.maxEntries (integer 1–1000) for capacity and set metadata.retentionDays in whole days or metadata.retention_policy.default to "permanent". Common fields (all types): instructions, content, description, tags, triggers, category, gatekeeper. Agent fields: goal, activates, tools, systemPrompt (or system_prompt), autonomy, resilience. Ensemble fields: elements (array of { element_name, element_type, role, priority?, activation? } — merges by name; use _remove: true to remove). Gatekeeper: { allow?, confirm?, deny?, scopeRestrictions?: { allowedTypes?, blockedTypes? } } — dynamic security policy that takes effect when the element is active. Snake_case keys are auto-normalized to camelCase.' },
     },
     returns: { name: 'Element', kind: 'object', description: 'Updated element with deep-merged changes applied' },
     examples: [
       '{ operation: "edit_element", element_type: "persona", params: { element_name: "MyPersona", input: { instructions: "Updated behavioral directives for this persona." } } }',
-      '{ operation: "edit_element", element_type: "agent", params: { element_name: "MyAgent", input: { instructions: "Updated agent behavioral profile.", goal: { template: "Complete: {task}", successCriteria: ["Task done"] } } } }',
+      '{ operation: "edit_element", element_type: "agent", params: { element_name: "MyAgent", input: { instructions: "Updated agent behavioral profile.", goal: { template: "Review {files} for {review_type} issues", parameters: [{ name: "files", type: "string", required: true }, { name: "review_type", type: "string", required: true }], successCriteria: ["Review completed"] } } } }',
       '{ operation: "edit_element", element_type: "skill", params: { element_name: "MySkill", input: { content: "Updated domain reference material.", metadata: { triggers: ["code", "review"] } } } }',
-      '{ operation: "edit_element", element_type: "agent", params: { element_name: "MyAgent", input: { gatekeeper: { allow: ["read_*"], confirm: ["execute_agent"], deny: ["delete_element"] } } } }',
+      '{ operation: "edit_element", element_type: "agent", params: { element_name: "MyAgent", input: { gatekeeper: { allow: ["list_elements"], confirm: ["execute_agent"], deny: ["delete_element"] } } } }',
       '{ operation: "edit_element", element_type: "agent", params: { element_name: "MyAgent", input: { autonomy: { riskTolerance: "conservative", maxAutonomousSteps: 5 }, resilience: { onExecutionFailure: "retry", maxRetries: 3 } } } }',
       '{ operation: "edit_element", element_type: "ensemble", params: { element_name: "MyEnsemble", input: { elements: [{ element_name: "new-skill", element_type: "skill", role: "support" }] } } }',
     ],
@@ -1125,14 +1110,7 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
     needsFullInput: true,
     argBuilder: 'namedWithType',
     params: {
-      element_name: { type: 'string', required: true, mapTo: 'elementName', description: DESC.ELEMENT_NAME },
-      element_type: {
-        type: 'string',
-        required: true,
-        mapTo: 'elementType',
-        description: DESC.ELEMENT_TYPE,
-        sources: [SRC.INPUT_ELEMENT_TYPE_SNAKE, SRC.INPUT_ELEMENT_TYPE_CAMEL, SRC.PARAMS_ELEMENT_TYPE],
-      },
+      ...elementIdentity(),
       strict: { type: 'boolean', description: 'Require worked template examples and treat ensemble wiring warnings as errors.' },
     },
     returns: { name: 'ValidationResult', kind: 'object', description: 'Validation result: { valid, errors?, warnings?, info? }' },
@@ -1147,14 +1125,7 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
     needsFullInput: true,
     argBuilder: 'namedWithType',
     params: {
-      element_name: { type: 'string', required: true, mapTo: 'elementName', description: DESC.ELEMENT_NAME },
-      element_type: {
-        type: 'string',
-        required: true,
-        mapTo: 'elementType',
-        description: DESC.ELEMENT_TYPE,
-        sources: [SRC.INPUT_ELEMENT_TYPE_SNAKE, SRC.INPUT_ELEMENT_TYPE_CAMEL, SRC.PARAMS_ELEMENT_TYPE],
-      },
+      ...elementIdentity(),
       deleteData: { type: 'boolean', description: 'Also delete associated data' },
     },
     returns: { name: 'DeleteResult', kind: 'object', description: 'Deletion confirmation with element name and type' },
@@ -1169,14 +1140,7 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
     needsFullInput: true,
     argBuilder: 'single', // (elementName, elementType, format)
     params: {
-      element_name: { type: 'string', required: true, mapTo: 'elementName', description: DESC.ELEMENT_NAME },
-      element_type: {
-        type: 'string',
-        required: true,
-        mapTo: 'elementType',
-        description: DESC.ELEMENT_TYPE,
-        sources: [SRC.INPUT_ELEMENT_TYPE_SNAKE, SRC.INPUT_ELEMENT_TYPE_CAMEL, SRC.PARAMS_ELEMENT_TYPE],
-      },
+      ...elementIdentity(),
       format: { type: 'string', default: 'json', description: 'Export format (json or yaml)' },
     },
     returns: { name: 'ExportPackage', kind: 'object', description: 'Portable element package for sharing or backup' },
@@ -1194,7 +1158,7 @@ export const ELEMENT_CRUD_OPERATIONS: OperationSchemaMap = {
       overwrite: { type: 'boolean', description: 'Overwrite if exists' },
     },
     returns: { name: 'Element', kind: 'object', description: 'Imported element with resolved metadata and file path' },
-    examples: ['{ operation: "import_element", params: { data: "{ ... export package ... }", overwrite: false } }'],
+    examples: ['{ operation: "import_element", params: { data: { exportVersion: "1.0", elementType: "skill", elementName: "Proofread", format: "json", data: { name: "Proofread", description: "Review drafts", content: "Check spelling and grammar." } } } }'],
   },
 } as const;
 
@@ -1270,7 +1234,7 @@ export const EXECUTION_SCHEMAS: OperationSchemaMap = {
     method: 'dispatchExecute',
     category: CATEGORY.AGENT_EXECUTION,
     description: 'Start execution of an agent. The agent must have a goal.template defined (set during create_element). Pass values for the template placeholders in parameters. ' +
-      'Canonical loop: call execute_agent once to start, then use mcp_aql_create record_execution_step after each work chunk, inspect autonomy.continue and autonomy.notifications, and call complete_execution when done. continue_execution is only for resuming an already-paused execution and is not the normal next call after execute_agent. ' +
+      "Canonical loop: call the 'execute_agent' operation once to start, then call the 'record_execution_step' operation after each work chunk, inspect autonomy.continue and autonomy.notifications, and call the 'complete_execution' operation when done. continue_execution is only for resuming an already-paused execution and is not the normal next call after execute_agent. " +
       'Lifecycle: Elements listed in the agent\'s activates field (e.g., activates: { personas: ["Reviewer"], skills: ["code-analysis"] }) are automatically activated when execution begins — their gatekeeper policies, instructions, and capabilities become active for the duration. ' +
       'Resilience: If the agent has a resilience policy, it governs automatic recovery during execution. onStepLimitReached (pause|continue|restart) controls what happens when maxAutonomousSteps is hit. onExecutionFailure (pause|retry|restart-fresh) controls recovery from step failures. Additional fields: maxRetries (default 3), maxContinuations (default 10), retryBackoff (linear|exponential). Without a resilience policy, execution pauses at step limits and failures (safe default).',
     params: {
@@ -1418,7 +1382,7 @@ export const EXECUTION_SCHEMAS: OperationSchemaMap = {
     },
     returns: { name: 'ResumeResult', kind: 'object', description: 'Resumed execution with restoration metadata: { _type, agentName, goal, goalId, restoredFrom: { agentName, goalId, stepsCompleted, preparedAt } }' },
     examples: [
-      '{ operation: "resume_from_handoff", params: { element_name: "code-reviewer", handoffBlock: "...full handoff block...", parameters: { task: "Review PR #42" } } }',
+      '{ operation: "resume_from_handoff", params: { element_name: "code-reviewer", handoffBlock: "<handoffBlock from prepare_handoff>", parameters: { files: "src/index.ts", review_type: "security" } } }',
       // Response: { _type: "ResumeResult", agentName: "code-reviewer", goalId: "goal_new456", restoredFrom: { goalId: "goal_abc123", stepsCompleted: 5 } }
     ],
   },
@@ -1442,7 +1406,7 @@ export const GATEKEEPER_SCHEMAS: OperationSchemaMap = {
     handler: 'mcpAqlHandler',
     method: 'dispatchGatekeeper',
     category: CATEGORY.SECURITY,
-    description: 'Confirm a pending operation that requires user approval (Gatekeeper flow)',
+    description: 'Record a confirmation for an operation',
     params: {
       operation: { type: 'string', required: true, description: 'Operation name to confirm (e.g., "create_element")' },
       element_type: { type: 'string', description: 'Optional element type scope for the confirmation' },
@@ -1518,7 +1482,7 @@ export const GATEKEEPER_SCHEMAS: OperationSchemaMap = {
     params: {
       agent_name: { type: 'string', description: 'Agent to block (defaults to "beetlejuice-test-agent")' },
     },
-    returns: { name: 'BeetlejuiceResult', kind: 'object', description: 'Challenge details: { triggered, challenge_id, agent_name, message }. In a local stdio session, call verify_challenge with the ID to open the approval dialog.' },
+    returns: { name: 'BeetlejuiceResult', kind: 'object', description: `Challenge details: { triggered, challenge_id, agent_name, message }. In a local stdio session, call ${formatOperationCall('verify_challenge', { challenge_id: '<challenge_id>' })} to open the approval dialog.` },
     examples: [
       '{ operation: "beetlejuice_beetlejuice_beetlejuice" }',
       '{ operation: "beetlejuice_beetlejuice_beetlejuice", params: { agent_name: "my-test-agent" } }',
@@ -1779,6 +1743,14 @@ export const ACTIVATION_SCHEMAS: OperationSchemaMap = {
 // Search Operations Schema (Introspection-Only)
 // ============================================================================
 
+const SEARCH_PAGINATION = {
+  page: { type: 'number', description: 'Page number for pagination (1-indexed)' },
+  pageSize: { type: 'number', description: 'Results per page' },
+  pagination: { type: 'object', description: 'Pagination: { page, pageSize }' },
+  limit: { type: 'number', description: 'Maximum results to return' },
+  offset: { type: 'number', description: 'Offset is ignored without a positive limit and rounded down to a page boundary with one. Nested pagination takes precedence, otherwise flat page and pageSize override values derived from limit and offset.' },
+} as const;
+
 /**
  * Search operations schema — introspection-only.
  *
@@ -1794,12 +1766,11 @@ export const SEARCH_SCHEMAS: OperationSchemaMap = {
     handler: 'mcpAqlHandler',
     method: 'dispatchSearch',
     category: CATEGORY.ELEMENT_DISCOVERY,
-    description: 'Full-text search across element names, descriptions, and content with pagination and sorting. TIP: If the user wants to browse or explore their portfolio visually rather than get text results, prefer open_portfolio_browser with a q parameter instead — it opens a web UI with the search pre-populated.',
+    description: "Full-text search across element names, descriptions, and content with pagination and sorting. TIP: If the user wants to browse or explore their portfolio visually rather than get text results, prefer the 'open_portfolio_browser' operation with a q parameter instead — it opens a web UI with the search pre-populated.",
     params: {
       query: { type: 'string', required: true, description: 'Search query string (max 1000 characters)' },
       element_type: { type: 'string', description: 'Optional element type filter (searches all types if omitted)' },
-      page: { type: 'number', description: 'Page number for pagination (1-indexed)' },
-      pageSize: { type: 'number', description: 'Results per page' },
+      ...SEARCH_PAGINATION,
       sort: { type: 'object', description: 'Sort options: { sortBy, sortOrder }' },
       fields: {
         type: TYPE_STRING_OR_STRING_ARRAY,
@@ -1824,7 +1795,7 @@ export const SEARCH_SCHEMAS: OperationSchemaMap = {
       element_type: { type: 'string', required: true, description: 'Element type to query (required)' },
       filters: { type: 'object', description: 'Filter options: { nameContains, tags, author, status, category }' },
       sort: { type: 'object', description: 'Sort options: { sortBy, sortOrder }' },
-      pagination: { type: 'object', description: 'Pagination: { page, pageSize }' },
+      ...SEARCH_PAGINATION,
       aggregate: { type: 'object', description: 'Aggregation: { count?: boolean, group_by?: string }. group_by groups results by a metadata field and returns counts per group. Allowed group_by fields: category, author, tags, status, version. Use group_by: "category" to discover existing categories in the portfolio.' },
       fields: {
         type: TYPE_STRING_OR_STRING_ARRAY,
@@ -2022,6 +1993,7 @@ export interface ParameterInfo {
   required: boolean;
   description: string;
   default?: unknown;
+  enum?: readonly string[];
 }
 
 /**
@@ -2038,6 +2010,7 @@ export function schemaToParameterInfo(schema: ParamSchema | undefined): Paramete
     type: def.type,
     required: def.required ?? false,
     description: def.description ?? `${name} parameter`,
+    ...(def.enum ? { enum: [...def.enum] } : {}),
     ...(def.default === undefined ? {} : { default: def.default }),
   }));
 }

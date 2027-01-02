@@ -21,6 +21,8 @@
  * @module config/configSchema
  */
 
+import { formatOperationCall } from '../utils/operationCall.js';
+
 /**
  * Allowed value shape for a single configuration path. `enum` is used
  * for string-literal unions; `nullable` for `string | null` fields;
@@ -214,7 +216,7 @@ export function validateConfigPath(
     const hint = suggestion ? ` Did you mean '${suggestion}'?` : '';
     return {
       ok: false,
-      error: `Unknown configuration path '${path}'.${hint} Run \`dollhouse_config action: "get"\` to see valid paths, or set DOLLHOUSE_CONFIG_STRICT_PATHS=false to allow unknown paths.`,
+      error: `Unknown configuration path '${path}'.${hint} Run \`${formatOperationCall('dollhouse_config', { action: 'get' })}\` to see valid paths, or set DOLLHOUSE_CONFIG_STRICT_PATHS=false to allow unknown paths.`,
     };
   }
 
