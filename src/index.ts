@@ -1584,6 +1584,9 @@ async function startWebStandaloneMode(): Promise<void> {
   if (!debug) logger.setMinLevel('error');
 
   const noBrowser = process.argv.includes('--no-open');
+
+  // Pre-flight: kill any stale process squatting on our port (#1850).
+  // Finish recovery before container bootstrap can race the stale listener.
   const { resolvedPort, targetPort } = await prepareStandalonePort();
 
   const { container, mcpAqlHandler, memorySink, metricsSink, logManager } = await bootstrapWebContainer();
