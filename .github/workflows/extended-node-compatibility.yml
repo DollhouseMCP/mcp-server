@@ -102,6 +102,12 @@ jobs:
       - name: Build project
         run: npm run build
 
+      - name: Verify CLI information flags
+        if: matrix.node-version == '22.x' || github.event_name == 'schedule'
+        shell: bash
+        timeout-minutes: 5
+        run: npm run test:integration -- --runInBand --runTestsByPath tests/integration/startup/cli-info.test.ts
+
       - name: Cache Jest
         uses: actions/cache@v4
         with:

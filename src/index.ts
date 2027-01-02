@@ -1,34 +1,20 @@
 #!/usr/bin/env node
 
-// Load environment variables from .env files BEFORE anything else
-// This ensures .env.local and .env are loaded for all modules
-import { env } from './config/env.js';
-import { resolveDataDirectory } from './paths/resolveDataDirectory.js';
-import { hasExplicitWebPortfolio, standaloneWebStateDir } from './config/standaloneWebPaths.js';
-import { getProcessRunMode } from './config/transport.js';
-import { FlatLayoutUnavailableError } from './server/RuntimeAdmission.js';
-import { admitHttpRuntime, legacyConsoleRefusal, LegacyConsoleUnavailableError } from './web/legacyConsoleAvailability.js';
-
 import * as path from 'node:path';
 import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { ErrorHandler } from "./utils/ErrorHandler.js";
-import { logger } from "./utils/logger.js";
-import { resolveSessionIdentity } from "./services/sessionIdentity.js";
-import { DollhouseContainer } from "./di/Container.js";
-import {
-  createStreamableHttpRuntime,
-  getStreamableHttpRuntimeOptions,
-  type StreamableHttpRuntimeOptions,
-  type StreamableHttpRuntimeHandle,
-  type McpClientInfo,
+import * as os from "node:os";
+import { cliInfo, writeStdoutAndExit } from './cli/info.js';
+import type { StdioServerTransport as StdioTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { DollhouseContainer } from "./di/Container.js";
+import type {
+  StreamableHttpRuntimeOptions,
+  StreamableHttpRuntimeHandle,
+  McpClientInfo,
 } from './server/StreamableHttpServer.js';
-import { createHttpSession } from './context/HttpSession.js';
-import { ElementType } from "./portfolio/PortfolioManager.js";
 import type { OperationalTelemetry, StartupTimer } from "./telemetry/index.js";
 import { PACKAGE_VERSION } from "./generated/version.js";
-import { joinUrl } from './auth/oauth/url.js';
 import type { IndicatorConfig } from "./config/indicator-config.js";
 import type { IToolHandler } from "./server/index.js";
 import type { ToolRegistry } from "./handlers/ToolRegistry.js";
@@ -44,7 +30,6 @@ import type { SyncHandler } from "./handlers/SyncHandlerV2.js";
 import type { EnhancedIndexHandler } from "./handlers/EnhancedIndexHandler.js";
 import type { ResourceHandler } from './handlers/ResourceHandler.js';
 import type { WebConsoleComposition } from './web-console/WebConsoleRegistrar.js';
-import { BILLING_SERVICE_NAMES } from './billing/BillingServiceNames.js';
 import type { BillingCleanupScheduler } from './billing/BillingCleanup.js';
 import type { ISseStallWatcher } from './server/http/SseStallWatcher.js';
 import type { RuntimeMcpSessionControlService } from './web-console/services/runtime/index.js';
@@ -60,26 +45,59 @@ import type { UserIdentityService } from './services/UserIdentityService.js';
 import type { SessionActivationRegistry } from './state/SessionActivationState.js';
 import type { TlsConfig } from './server/TlsConfig.js';
 import type { PerformanceMonitor } from './utils/PerformanceMonitor.js';
-import { ConfigManager } from "./config/ConfigManager.js";
-import * as os from "node:os";
+import type { ConfigManager } from "./config/ConfigManager.js";
 import type { EnsembleElement } from "./elements/ensembles/types.js";
-import { validateUserId } from './paths/validateUserId.js';
-import { validateUserId as validateDatabaseUserId } from './state/db-persistence-utils.js';
 import type { AuthClaims } from './auth/IAuthProvider.js';
+import type { MemoryUpgradeOperator } from './lifecycle/MemoryUpgradeOperator.js';
+import type { MemoryUpgradeLifecycle } from './lifecycle/MemoryUpgradeLifecycle.js';
+
+function canonicalizePath(target: string): string {
+  if (!target) return '';
+  try {
+    // Native resolution also expands Windows short names.
+    return realpathSync.native(target);
+  } catch {
+    try {
+      return realpathSync(target);
+    } catch {
+      return path.resolve(target);
+    }
+  }
+}
+
+function sameEntryPath(left: string, right: string): boolean {
+  if (!left || !right) return false;
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+// Either side can contain symlinks, especially with --preserve-symlinks-main.
+const rawScriptPath = process.argv[1] ?? '';
+const scriptPath = canonicalizePath(rawScriptPath);
+const modulePath = canonicalizePath(fileURLToPath(import.meta.url));
+if (sameEntryPath(scriptPath, modulePath)) {
+  const output = cliInfo(process.argv.slice(2));
+  if (output) writeStdoutAndExit(output);
+}
+
+// Defer server imports for direct dist/index.js info flags. Jest's cjsCompat.cjs rewrites this exact form to require().
+const runtime = await import('./startupDependencies.js');
+const {
+  env, resolveDataDirectory, hasExplicitWebPortfolio, standaloneWebStateDir, getProcessRunMode,
+  FlatLayoutUnavailableError, admitHttpRuntime, legacyConsoleRefusal, LegacyConsoleUnavailableError,
+  StdioServerTransport, ErrorHandler, logger, resolveSessionIdentity,
+  createStreamableHttpRuntime, getStreamableHttpRuntimeOptions, createHttpSession, ElementType,
+  joinUrl, BILLING_SERVICE_NAMES, validateUserId, validateDatabaseUserId,
+  LifecycleService, installStdioShutdown,
+} = runtime;
+
+type LowLevelMcpServer = {
+  connect(transport: StdioTransport): Promise<void>;
+};
 
 // Transport-aware error handlers.
 // Issue #1948: Process lifecycle managed by LifecycleService singleton.
 // The service is created eagerly here (before DI container) because error
 // handlers must be installed before any async work begins.
-import { LifecycleService } from './lifecycle/LifecycleService.js';
-import { installStdioShutdown } from './lifecycle/StdioShutdown.js';
-import { MemoryUpgradeOperator } from './lifecycle/MemoryUpgradeOperator.js';
-import type { MemoryUpgradeLifecycle } from './lifecycle/MemoryUpgradeLifecycle.js';
-
-type LowLevelMcpServer = {
-  connect(transport: StdioServerTransport): Promise<void>;
-};
-
 const _lifecycleService = new LifecycleService();
 _lifecycleService.installErrorHandlers();
 
@@ -89,7 +107,7 @@ export { _lifecycleService as lifecycleService };
 let memoryUpgradeOperator: MemoryUpgradeOperator | undefined;
 
 function createProcessContainer(): DollhouseContainer {
-  const container = new DollhouseContainer(_lifecycleService);
+  const container = new runtime.DollhouseContainer(_lifecycleService);
   memoryUpgradeOperator?.bindLifecycle(container.resolve<MemoryUpgradeLifecycle>('MemoryUpgradeLifecycle'));
   return container;
 }
@@ -174,7 +192,7 @@ export class DollhouseMCPServer implements IToolHandler {
     // wanting advertise=true in DB mode would set it post-startup via the
     // dollhouse_config tool, then restart for the capability to take effect.
     try {
-      if (ConfigManager.peekResourcesAdvertiseFlag()) {
+      if (runtime.ConfigManager.peekResourcesAdvertiseFlag()) {
         capabilities.resources = {};
         logger.info('[DollhouseMCP] MCP Resources capability advertised (enabled via config)');
       } else {
@@ -793,7 +811,7 @@ export class DollhouseMCPServer implements IToolHandler {
     }
   }
 
-  private async startStdio(transport: StdioServerTransport): Promise<{ deferred: Promise<void> }> {
+  private async startStdio(transport: StdioTransport): Promise<{ deferred: Promise<void> }> {
     logger.debug("DollhouseMCPServer.run() started");
     logger.info("Starting DollhouseMCP server...");
 
@@ -886,19 +904,6 @@ export class DollhouseMCPServer implements IToolHandler {
 
 // Only start the server if this file is being run directly (not imported by tests)
 // Handle different execution methods (direct, npx, CLI)
-//
-// Bug fix: npx creates symlinks in .bin/ (e.g. .bin/mcp-server → dist/index.js).
-// Node.js keeps the symlink path in process.argv[1], so without resolving it,
-// isDirectExecution missed the dist/index.js suffix and the server never started.
-const rawScriptPath = process.argv[1] ?? '';
-let scriptPath = rawScriptPath ? path.normalize(rawScriptPath) : '';
-try {
-  scriptPath = realpathSync(scriptPath);
-} catch {
-  if (env.DOLLHOUSE_DEBUG) {
-    console.error(`[DEBUG] Symlink resolution failed for ${rawScriptPath} — using original path`);
-  }
-}
 const isDirectExecution =
   scriptPath.endsWith(`${path.sep}dist${path.sep}index.js`) ||
   scriptPath.endsWith(`${path.sep}src${path.sep}index.ts`);
@@ -1550,18 +1555,7 @@ function standalonePortfolioDir(container?: DollhouseContainer): string {
   });
 }
 
-/**
- * Start DollhouseMCP in standalone --web mode.
- * Runs the portfolio web UI without an MCP transport connection.
- */
-async function startWebStandaloneMode(): Promise<void> {
-  const portArg = process.argv.find(a => a.startsWith('--port='));
-  const cliPort = portArg ? Number.parseInt(portArg.split('=')[1], 10) : undefined;
-  const noBrowser = process.argv.includes('--no-open');
-
-  // Pre-flight: kill any stale process squatting on our port (#1850)
-  const resolvedPort = cliPort || await resolvePortFromConfig();
-  const targetPort = resolvedPort || env.DOLLHOUSE_WEB_CONSOLE_PORT;
+async function recoverStandalonePort(targetPort: number): Promise<void> {
   try {
     const { recoverStalePort } = await import('./web/console/StaleProcessRecovery.js');
     if (await recoverStalePort(targetPort)) {
@@ -1570,6 +1564,30 @@ async function startWebStandaloneMode(): Promise<void> {
   } catch (err) {
     console.error(`[DollhouseMCP] Pre-flight port recovery failed: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+async function prepareStandalonePort() {
+  const portArg = process.argv.find(a => a.startsWith('--port='));
+  const cliPort = portArg ? Number.parseInt(portArg.split('=')[1], 10) : undefined;
+  const resolvedPort = cliPort || await resolvePortFromConfig();
+  const targetPort = resolvedPort || env.DOLLHOUSE_WEB_CONSOLE_PORT;
+  await recoverStandalonePort(targetPort);
+  return { resolvedPort, targetPort };
+}
+
+/**
+ * Start DollhouseMCP in standalone --web mode.
+ * Runs the portfolio web UI without an MCP transport connection.
+ */
+async function startWebStandaloneMode(): Promise<void> {
+  const debug = env.DOLLHOUSE_DEBUG || env.ENABLE_DEBUG;
+  if (!debug) logger.setMinLevel('error');
+
+  const noBrowser = process.argv.includes('--no-open');
+
+  // Pre-flight: kill any stale process squatting on our port (#1850).
+  // Finish recovery before container bootstrap can race the stale listener.
+  const { resolvedPort, targetPort } = await prepareStandalonePort();
 
   const { container, mcpAqlHandler, memorySink, metricsSink, logManager } = await bootstrapWebContainer();
   const portfolioDir = standalonePortfolioDir(container);
@@ -1688,7 +1706,7 @@ async function main(): Promise<void> {
     if (runMode !== 'streamable-http') {
       throw new Error('Memory upgrade control requires streamable HTTP mode; stdio and --web are unsupported');
     }
-    memoryUpgradeOperator = await MemoryUpgradeOperator.prepare(controlDirectory);
+    memoryUpgradeOperator = await runtime.MemoryUpgradeOperator.prepare(controlDirectory);
     await memoryUpgradeOperator.listen();
     if (memoryUpgradeOperator.controlOnly) {
       const closeControlOnly = () => {
@@ -1702,9 +1720,6 @@ async function main(): Promise<void> {
     }
   }
   if (runMode === 'web') {
-    if (!env.DOLLHOUSE_DEBUG && !env.ENABLE_DEBUG) {
-      logger.setMinLevel('error');
-    }
     return startWebStandaloneMode();
   }
 
@@ -1719,7 +1734,7 @@ async function main(): Promise<void> {
 }
 
 if ((isDirectExecution || isNpxExecution || isCliExecution) && (!isTest || isTestMode)) {
-  main().catch(err => { // NOSONAR — top-level await breaks Jest CJS transform; .catch() is required here
+  main().catch(err => { // NOSONAR — cjsCompat.cjs rewrites top-level imports only, so await main() would break CJS tests.
     console.error('[DollhouseMCP] Server startup failed:', err instanceof Error ? err.message : err);
     process.exit(1);
   });

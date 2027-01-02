@@ -8,9 +8,9 @@
  * 4. startWebServer is called with full sinks
  *
  * These tests read the source of index.ts and verify structural invariants
- * by searching for key patterns. The web mode logic lives across two
- * functions: startWebStandaloneMode() (pre-flight + server) and
- * bootstrapWebContainer() (container setup + sinks).
+ * by searching for key patterns. startWebStandaloneMode() awaits
+ * prepareStandalonePort() and its recoverStandalonePort() pre-flight
+ * before bootstrapWebContainer() sets up the container and sinks.
  */
 
 import { describe, it, expect } from '@jest/globals';
@@ -23,7 +23,7 @@ const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '../../');
 
 /**
- * Extract a named function's full text from source.
+ * Extract a named function or catch block, including its signature.
  * Handles TypeScript return type annotations that contain braces
  * by finding the function body start after the signature's `: Type {`.
  */
@@ -85,28 +85,37 @@ describe('Standalone --web mode (#1850)', () => {
 
   describe('Pre-flight zombie kill', () => {
     it('calls recoverStalePort before container bootstrap', () => {
-      const fn = getWebStandaloneFunction(indexSource);
-      const recoverIdx = fn.indexOf('recoverStalePort(targetPort)');
-      const bootstrapIdx = fn.indexOf('bootstrapWebContainer()');
-      expect(recoverIdx).toBeGreaterThan(-1);
+      const start = getWebStandaloneFunction(indexSource);
+      const prepare = extractFunction(indexSource, 'async function prepareStandalonePort()');
+      const recover = extractFunction(indexSource, 'async function recoverStandalonePort(targetPort: number)');
+
+      const prepareIdx = start.search(/^\s*const \{ resolvedPort, targetPort \} = await prepareStandalonePort\(\)/m);
+      const bootstrapIdx = start.indexOf('await bootstrapWebContainer()');
+      expect(prepareIdx).toBeGreaterThan(-1);
       expect(bootstrapIdx).toBeGreaterThan(-1);
-      expect(recoverIdx).toBeLessThan(bootstrapIdx);
+      expect(prepareIdx).toBeLessThan(bootstrapIdx);
+
+      const recoverIdx = prepare.search(/^\s*await recoverStandalonePort\(targetPort\)/m);
+      expect(recoverIdx).toBeGreaterThan(-1);
+      expect(recoverIdx).toBeLessThan(prepare.indexOf('return { resolvedPort, targetPort }'));
+      expect(recover).toMatch(/^\s*if \(await recoverStalePort\(targetPort\)\)/m);
     });
 
     it('logs recovery failures instead of swallowing them', () => {
-      const fn = getWebStandaloneFunction(indexSource);
-      const preflightStart = fn.indexOf('Pre-flight: kill any stale');
-      const preflightEnd = fn.indexOf('bootstrapWebContainer()');
-      const preflightSection = fn.slice(preflightStart, preflightEnd);
-      expect(preflightSection).toContain('console.error');
-      expect(preflightSection).toContain('Pre-flight port recovery failed');
+      const recover = extractFunction(indexSource, 'async function recoverStandalonePort(targetPort: number)');
+      const handler = extractFunction(recover, 'catch (err)');
+      expect(handler).toMatch(/^\s*console\.error\([^\n]*Pre-flight port recovery failed/m);
+      expect(handler).toContain('err instanceof Error ? err.message : String(err)');
     });
 
     it('uses the CLI port flag when provided', () => {
-      const fn = getWebStandaloneFunction(indexSource);
-      expect(fn).toContain('const resolvedPort = cliPort || await resolvePortFromConfig()');
-      expect(fn).toContain('const targetPort = resolvedPort || env.DOLLHOUSE_WEB_CONSOLE_PORT');
-      expect(fn).toContain('port: resolvedPort');
+      const prepare = extractFunction(indexSource, 'async function prepareStandalonePort()');
+      expect(prepare).toContain("a.startsWith('--port=')");
+      expect(prepare).toContain('const resolvedPort = cliPort || await resolvePortFromConfig()');
+      expect(prepare).toContain('const targetPort = resolvedPort || env.DOLLHOUSE_WEB_CONSOLE_PORT');
+
+      const start = getWebStandaloneFunction(indexSource);
+      expect(start).toMatch(/await startWebServer\(\{[^}]*\n\s*port: resolvedPort,/);
     });
   });
 
